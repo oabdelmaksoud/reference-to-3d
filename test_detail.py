@@ -631,6 +631,7 @@ link x.Color -> out.Surface
         self.assertEqual(auto_rig.detect_category(prop_pts), "prop")
         self.assertEqual(auto_rig.detect_category(prop_pts, ["Penguin_Wing_L", "Penguin_Body"]), "avian")
         self.assertEqual(auto_rig.detect_category(prop_pts, ["Basil_HeadAndEars", "Basil_Boots"]), "biped_ears")
+        self.assertNotEqual(auto_rig.detect_category(prop_pts, ["Brass_Gear", "Beard"]), "biped_ears")
 
         # Standing humanoid box-like point cloud with leg split and solid crown
         rng = np.random.default_rng(19)
@@ -733,6 +734,49 @@ link x.Color -> out.Surface
         w_sh = auto_rig.compute_capsule_skin_weights(skirt_vs_hand, skel_pb, part_hint="08_Teal_Coat")
         self.assertAlmostEqual(float(w_sh[0, arm_cols].sum()), 0.0, places=5)
         self.assertGreater(float(w_sh[1, arm_cols].sum()), 0.85)
+
+    def test_ears_at_the_side_of_the_head_are_human_and_others_are_animal(self):
+        cases = (
+            # head bottom, head top, ear bottom, ear top, figure top, category
+            ("doll", 0.60, 1.00, 0.68, 0.80, 1.00, "humanoid"),
+            ("adult", 1.50, 1.86, 1.62, 1.72, 1.86, "humanoid"),
+            ("upright", 0.60, 0.85, 0.80, 1.00, 1.00, "biped_ears"),
+            ("upright under a tall hat", 0.60, 0.85, 0.80, 1.00, 1.40, "biped_ears"),
+            ("floppy", 0.60, 1.00, 0.60, 0.89, 1.00, "biped_ears"),
+            ("long, set low", 0.60, 1.00, 0.45, 0.80, 1.00, "biped_ears"),
+        )
+        for name, head_low, head_top, ear_low, ear_top, top, expected in cases:
+            with self.subTest(name):
+                bounds = {
+                    "Head": ((-0.15, -0.1, head_low), (0.15, 0.1, head_top)),
+                    "Ear_L": ((0.1, -0.02, ear_low), (0.18, 0.02, ear_top)),
+                }
+                points = np.array([[-0.2, -0.1, 0.0], [0.2, 0.1, top]])
+                self.assertEqual(auto_rig.detect_category(points, list(bounds), bounds), expected)
+
+    def test_skeleton_stays_centered_when_one_part_sticks_out_sideways(self):
+        bounds = {
+            "Head": ((-0.15, -0.1, 0.6), (0.15, 0.1, 1.0)),
+            "Hand_L": ((0.17, -0.05, 0.3), (0.22, 0.05, 0.4)),
+            "Hand_R": ((-0.22, -0.05, 0.3), (-0.17, 0.05, 0.4)),
+            "Boot_L": ((0.02, -0.1, 0.0), (0.12, 0.1, 0.1)),
+            "Boot_R": ((-0.12, -0.1, 0.0), (-0.02, 0.1, 0.1)),
+            "Scarf": ((-0.40, -0.1, 0.5), (0.12, 0.1, 0.6)),
+        }
+        points = np.array([corner for pair in bounds.values() for corner in pair])
+        skel = auto_rig.fit_skeleton(points, category="humanoid", part_bounds=bounds)
+        self.assertAlmostEqual(float(skel.heads[0, 0]), 0.0, places=6)
+
+    def test_skeleton_stays_centered_when_limbs_are_modeled_on_one_side_only(self):
+        bounds = {
+            "Head": ((-0.15, -0.1, 0.6), (0.15, 0.1, 1.0)),
+            "Torso": ((-0.15, -0.1, 0.0), (0.15, 0.1, 0.6)),
+            "Arm_L": ((0.15, -0.05, 0.3), (0.35, 0.05, 0.5)),
+            "Hand_L": ((0.35, -0.05, 0.3), (0.45, 0.05, 0.4)),
+        }
+        points = np.array([corner for pair in bounds.values() for corner in pair])
+        skel = auto_rig.fit_skeleton(points, category="humanoid", part_bounds=bounds)
+        self.assertAlmostEqual(float(skel.heads[0, 0]), 0.0, places=6)
 
     def test_segment_parts_uv_seam_weld_and_spatial_knn_hardening(self):
         """Verify UV-seam-welded adjacency, locked_labels preservation, and 3D k-NN speckle cleanup."""

@@ -68,15 +68,84 @@ class SkeletonSpec:
     regions: List[str]  # anatomical region tags for bleed-free skinning
 
 
+PartBounds = Dict[str, Tuple[Sequence[float], Sequence[float]]]
+TORSO_PARTS = ("overall", "torso", "body", "coat", "bodice", "dungaree")
+SLEEVE_PARTS = ("sleeve", "arm")
+HAND_PARTS = ("mitt", "glove", "hand")
+BOOT_PARTS = ("boot", "shoe", "foot", "feet")
+# An ear is an animal's if its top is at least this far up the head, or if it is at least this long,
+# both in head heights. Human ears end near the brow and are about a third of the head.
+ANIMAL_EAR_TOP = 0.70
+ANIMAL_EAR_LENGTH = 0.50
+
+
+def _has_animal_ears(part_names: Sequence[str], part_bounds: Optional[PartBounds]) -> bool:
+    """Tell whether a part named "ear" (as a word, so not "Gear") is an animal's ear.
+
+    Without the bounds of the ears and the head to compare, any ear counts as an animal's.
+    """
+    ears = [n for n in part_names
+            if re.search(r"(?<![a-z])(left|right)?ears?(?![a-z])", re.sub(r"(?<=[a-z])(?=[A-Z])", "_", n).lower())]
+    boxes = [part_bounds[n] for n in ears if n in (part_bounds or {})]
+    head = _match_bounds(part_bounds or {}, ("head",), exclude=("hat",))
+    if not boxes or head is None:
+        return bool(ears)
+    bottom, height = float(head[0][2]), max(float(head[1][2] - head[0][2]), 1e-9)
+    return any(
+        float(high[2]) >= bottom + ANIMAL_EAR_TOP * height
+        or float(high[2]) - float(low[2]) >= ANIMAL_EAR_LENGTH * height
+        for low, high in boxes
+    )
+
+
+def _match_bounds(
+    part_bounds: PartBounds, keys: Sequence[str], exclude: Sequence[str] = ()
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Return the box around all parts whose name contains one of ``keys``."""
+    boxes = [box for name, box in part_bounds.items()
+             if "fibers" not in name.lower()
+             and any(k in name.lower() for k in keys) and not any(k in name.lower() for k in exclude)]
+    if not boxes:
+        return None
+    lows, highs = zip(*boxes)
+    return np.min(np.asarray(lows, dtype=np.float64), axis=0), np.max(np.asarray(highs, dtype=np.float64), axis=0)
+
+
+def _body_center_x(v: np.ndarray, part_bounds: Optional[PartBounds]) -> float:
+    """Return the left-right center of a biped.
+
+    The median over body regions ignores a scarf end, bag or raised arm that sticks out to one side.
+    Limbs modeled on one side only say nothing about the center, so they are left out.
+    """
+    bounds = part_bounds or {}
+    core = [b for b in (_match_bounds(bounds, ("head",), ("hat",)), _match_bounds(bounds, TORSO_PARTS)) if b]
+    limbs = [b for b in (_match_bounds(bounds, keys) for keys in (SLEEVE_PARTS, HAND_PARTS, BOOT_PARTS)) if b]
+    centers = [0.5 * float(low[0] + high[0]) for low, high in core]
+    if centers:
+        middle = float(np.median(centers))
+        limbs = [(low, high) for low, high in limbs if low[0] < middle < high[0]]
+    centers += [0.5 * float(low[0] + high[0]) for low, high in limbs]
+    if len(centers) < 3:
+        # Measure the feet and the head from the points instead, where there are enough of them.
+        slices = [_slice_x_extent(v, z_lo, z_hi, math.nan) for z_lo, z_hi in ((0.0, 0.10), (0.80, 1.0))]
+        centers += [0.5 * (low + high) for low, high in slices if not math.isnan(low)]
+        if not core:
+            centers.append(0.5 * float(v[:, 0].min() + v[:, 0].max()))
+    return float(np.median(centers))
+
+
 def detect_category(
     vertices: np.ndarray,
     part_names: Optional[Sequence[str]] = None,
+    part_bounds: Optional[PartBounds] = None,
 ) -> str:
     """Heuristically classify a 3D mesh into humanoid, biped_ears, quadruped, avian, or prop."""
     names_low = " ".join(part_names or ()).lower()
     if any(k in names_low for k in ("wing", "beak", "flipper", "penguin", "bird", "feather")):
         return "avian"
-    if any(k in names_low for k in ("ear", "bunny", "rabbit", "fox", "cat_ear", "mascot")):
+    if any(k in names_low for k in ("bunny", "rabbit", "fox", "mascot")):
+        return "biped_ears"
+    if _has_animal_ears(part_names or (), part_bounds):
         return "biped_ears"
     if any(k in names_low for k in ("paw", "hoof", "quadruped", "dog", "horse", "dragon")):
         return "quadruped"
@@ -138,7 +207,7 @@ def fit_skeleton(
     vertices: np.ndarray,
     category: str = "auto",
     part_names: Optional[Sequence[str]] = None,
-    part_bounds: Optional[Dict[str, Tuple[Sequence[float], Sequence[float]]]] = None,
+    part_bounds: Optional[PartBounds] = None,
 ) -> SkeletonSpec:
     """Fit a category-appropriate 3D skeleton dynamically to the mesh geometry (Z up, front -Y).
 
@@ -147,7 +216,7 @@ def fit_skeleton(
     boot ankle) are locked directly to exact inter-part boundaries instead of global ratios.
     """
     v = np.asarray(vertices, dtype=np.float64)
-    cat = detect_category(v, part_names) if category == "auto" else str(category).lower()
+    cat = detect_category(v, part_names, part_bounds) if category == "auto" else str(category).lower()
     if cat not in CATEGORIES:
         raise ValueError(f"Unknown category '{cat}'. Expected one of {CATEGORIES} or 'auto'.")
 
@@ -162,6 +231,7 @@ def fit_skeleton(
     bones: List[Tuple[str, int, Sequence[float], Sequence[float], str]] = []
 
     if cat in ("humanoid", "biped_ears"):
+        cx = _body_center_x(v, part_bounds)
         # Measure actual torso/arm/leg proportions from the mesh
         has_ears = (cat == "biped_ears")
         # Stylized characters with tall ears/hats have torso/head slightly lower in normalized Z
@@ -197,24 +267,11 @@ def fit_skeleton(
 
         # Part-aware exact anatomical seam calibration for modular characters
         if part_bounds:
-            def _match_bounds(keys: Tuple[str, ...], exclude: Tuple[str, ...] = ()) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-                lo_l, hi_l = [], []
-                for pname, (pmin, pmax) in part_bounds.items():
-                    pl = pname.lower()
-                    if ".fibers" in pl or "fibers" in pl:
-                        continue
-                    if any(k in pl for k in keys) and not any(ek in pl for ek in exclude):
-                        lo_l.append(np.asarray(pmin, dtype=np.float64))
-                        hi_l.append(np.asarray(pmax, dtype=np.float64))
-                if not lo_l:
-                    return None
-                return np.min(lo_l, axis=0), np.max(hi_l, axis=0)
-
-            b_head = _match_bounds(("head",), exclude=("hat",))
-            b_torso = _match_bounds(("overall", "torso", "body", "coat", "bodice", "dungaree"))
-            b_sleeve = _match_bounds(("sleeve", "arm"))
-            b_hand = _match_bounds(("mitt", "glove", "hand"))
-            b_boot = _match_bounds(("boot", "shoe", "foot", "feet"))
+            b_head = _match_bounds(part_bounds, ("head",), exclude=("hat",))
+            b_torso = _match_bounds(part_bounds, TORSO_PARTS)
+            b_sleeve = _match_bounds(part_bounds, SLEEVE_PARTS)
+            b_hand = _match_bounds(part_bounds, HAND_PARTS)
+            b_boot = _match_bounds(part_bounds, BOOT_PARTS)
 
             if b_torso is not None:
                 # Anchor torso depth centerline (cy) to the actual torso rather than overall bbox,
@@ -416,8 +473,11 @@ BRANCH_LEVELS = tuple(np.linspace(0.09, -0.06, 11))
 BRANCH_BLEND = 0.015
 # Half-width of the band around the midline where left and right limbs fade out, in skeleton sizes.
 MIDLINE_BLEND = 0.055
+# A piece that crosses the midline by up to this share of its width still belongs to one side.
+MIDLINE_OVERLAP = 0.10
 # How close, in skeleton sizes, a patch or panel must be to a surface to move with it.
 HOST_REACH = 0.004
+
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
@@ -439,8 +499,9 @@ def _leg_distance_share(vx: np.ndarray, d2: np.ndarray, skel: SkeletonSpec) -> n
 def _arm_share(vx: np.ndarray, nearness: np.ndarray, hold: np.ndarray, skel: SkeletonSpec) -> np.ndarray:
     """Return how far each point follows the arm (1) rather than the leg (0).
 
-    ``hold`` (from :func:`choose_piece_limbs`) overrides the blend by position as it nears -1 or 1.
+    ``hold`` (from :func:`choose_piece_limbs`) overrides the blend by position as it firms up.
     """
+    hold = hold[:, 0]
     hip_x = abs(float(skel.heads[skel.bone_names.index("thigh_L"), 0] - skel.heads[0, 0]))
     by_position = np.maximum(
         _smoothstep(*ARM_LEG_BLEND, nearness),
@@ -457,13 +518,16 @@ def choose_piece_limbs(
     points: np.ndarray, pieces: np.ndarray, skel: SkeletonSpec,
     welded: Optional[np.ndarray] = None, edges: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Return how firmly each point is held to one limb: 1 for the arm, -1 for the leg, 0 to blend.
+    """Return a row per point: how firmly it is held to one limb, and the side of that limb.
+
+    The first column is 1 for the arm, -1 for the leg and 0 to blend. The second is 1 for left (+X),
+    -1 for right and 0 for neither.
 
     A piece off the midline (mitt, cuff, pouch, boot) moves with one limb, because blending from
     leg to arm inside it would tear it. A piece that reaches the midline spans several limbs, but
     below the hips its sleeves and legs are separate branches, and each branch moves with its own limb.
     """
-    hold = np.zeros(len(points))
+    hold = np.zeros((len(points), 2))
     if skel.category not in ("humanoid", "biped_ears") or not len(points):
         return hold
     scale = _skeleton_scale(skel)
@@ -471,8 +535,9 @@ def choose_piece_limbs(
     nearness = _leg_distance_share(vx, _point_to_segment_dist2(points, skel.heads, skel.tails), skel)
     spans_limbs = np.zeros(len(points), dtype=bool)
     for idx in surface_pieces.members_by_piece(pieces).values():
-        if np.abs(vx[idx]).min() > MIDLINE_BLEND * scale:
-            hold[idx] = 1.0 if np.median(nearness[idx]) > 0.5 else -1.0
+        one_sided = vx[idx].min() > 0.0 or vx[idx].max() < 0.0
+        if one_sided and np.abs(vx[idx]).min() > MIDLINE_BLEND * scale:
+            hold[idx] = (1.0 if np.median(nearness[idx]) > 0.5 else -1.0, np.sign(vx[idx[0]]))
         else:
             spans_limbs[idx] = True
     if welded is None or edges is None:
@@ -490,11 +555,14 @@ def choose_piece_limbs(
         branches = surface_pieces.connected_pieces(same_place, local[edges])
         for members in surface_pieces.members_by_piece(branches).values():
             idx = idx_below[members]
-            if vx[idx].min() < 0.0 < vx[idx].max():
+            left, right = max(vx[idx].max(), 0.0), max(-vx[idx].min(), 0.0)
+            if min(left, right) > MIDLINE_OVERLAP * (left + right):
                 continue
             limb = 1.0 if np.median(nearness[idx]) > 0.5 else -1.0
             firmness = 1.0 - _smoothstep(top - BRANCH_BLEND * scale, top, points[idx, 2])
-            hold[idx] = np.where(firmness > np.abs(hold[idx]), limb * firmness, hold[idx])
+            firmer = firmness > np.abs(hold[idx, 0])
+            hold[idx[firmer], 0] = limb * firmness[firmer]
+            hold[idx[firmer], 1] = 1.0 if left > right else -1.0
     return hold
 
 
@@ -559,12 +627,16 @@ def compute_capsule_skin_weights(
     # Lateral Left (+X) / Right (-X) C1-smooth bleed barrier: both value AND derivative
     # vanish cleanly at x=cx so the crotch/midline anchors smoothly to hips/spine with
     # zero left-vs-right leg tug-of-war or 4-way tie cliffs.
+    # A held piece keeps the limb on its own side right up to x=cx, and in any sliver that crosses it.
     mid_blend = MIDLINE_BLEND * scale
+    if hold is None:
+        hold = np.zeros((n_v, 2))
+    held = np.abs(hold[:, 0])
     for bi, reg in enumerate(skel.regions):
-        if reg.endswith("_L") or reg in ("leg_FL", "leg_BL"):
-            raw[:, bi] *= _smoothstep(0.0, mid_blend, vx).astype(np.float32)
-        elif reg.endswith("_R") or reg in ("leg_FR", "leg_BR"):
-            raw[:, bi] *= _smoothstep(0.0, mid_blend, -vx).astype(np.float32)
+        sgn = 1.0 if reg.endswith("_L") or reg in ("leg_FL", "leg_BL") else -1.0
+        if sgn > 0.0 or reg.endswith("_R") or reg in ("leg_FR", "leg_BR"):
+            by_position = _smoothstep(0.0, mid_blend, sgn * vx)
+            raw[:, bi] *= (by_position * (1.0 - held) + held * (hold[:, 1] == sgn)).astype(np.float32)
 
     # Purely spatial continuous gates (function ONLY of (x, y, z) -> 100% seam-continuous!)
     if skel.category in ("humanoid", "biped_ears"):
@@ -634,10 +706,8 @@ def compute_capsule_skin_weights(
         #    Below the knee legs keep their weight, so wide boots stay with the leg.
         nearness = _leg_distance_share(vx, d2, skel)
         leg_kept = 1.0 - g_above_boot
-        if hold is None:
-            hold = np.zeros(n_v)
         share = _arm_share(vx, nearness, hold, skel)
-        leg_kept = leg_kept * (1.0 - np.maximum(hold, 0.0))
+        leg_kept = leg_kept * (1.0 - np.maximum(hold[:, 0], 0.0))
         is_arm = np.array([reg.startswith("arm_") for reg in skel.regions])
         is_leg = np.array([reg.startswith("leg_") for reg in skel.regions])
         leg_side = raw.astype(np.float64) * ~is_arm
@@ -1508,8 +1578,8 @@ def _choose_limbs_per_mesh(meshes: Sequence[Any], primary: Sequence[Any], skel: 
         def hold_of_host(host: int, idx: np.ndarray) -> np.ndarray:
             """Return the host's hold where it is nearest to each of these points."""
             on_host = members[host]
-            if np.ptp(hold[on_host]) == 0.0:
-                return np.full(len(idx), hold[on_host[0]])
+            if not np.ptp(hold[on_host], axis=0).any():
+                return np.tile(hold[on_host[0]], (len(idx), 1))
             if host not in trees:
                 trees[host] = surface_pieces.point_tree(surface.points[on_host])
             return hold[on_host[[trees[host].find(p)[1] for p in surface.points[idx].tolist()]]]
@@ -1518,7 +1588,8 @@ def _choose_limbs_per_mesh(meshes: Sequence[Any], primary: Sequence[Any], skel: 
             own, other = (_arm_share(vx[idx], nearness[idx], h, skel) for h in (hold[idx], hold_of_host(host, idx)))
             return np.abs(own - other) > 0.05
 
-        separate = [p for p, idx in members.items() if np.abs(vx[idx]).min() > MIDLINE_BLEND * scale]
+        separate = [p for p, idx in members.items()
+                    if (vx[idx].min() > 0.0 or vx[idx].max() < 0.0) and np.abs(vx[idx]).min() > MIDLINE_BLEND * scale]
         for piece, host in surface_pieces.find_host_pieces(
             surface, welded, pieces, separate, would_crack, HOST_REACH * scale
         ):
@@ -1530,7 +1601,7 @@ def _choose_limbs_per_mesh(meshes: Sequence[Any], primary: Sequence[Any], skel: 
         if o.name not in holds and len(o.data.vertices):
             host = spans.get(re.sub(r"[._]?(wool_?)?fibers.*$", "", o.name, flags=re.IGNORECASE), slice(0, len(hold)))
             near = surface_pieces.nearest_point_on(surface, surface_pieces.world_points(o), host, 0.03 * scale)
-            holds[o.name] = np.where(near >= 0, hold[near], 0.0)
+            holds[o.name] = np.where(near[:, None] >= 0, hold[near], 0.0)
     return holds
 
 

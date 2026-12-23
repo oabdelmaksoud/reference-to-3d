@@ -61,13 +61,14 @@ def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
     if "Alpha" in bs:
         bs["Alpha"].default_value = float(alpha)
     if "Sheen Weight" in bs:
-        bs["Sheen Weight"].default_value = sheen
+        # The glTF exporter writes the tint and drops the weight, so the tint carries the strength.
+        bs["Sheen Weight"].default_value = 1.0 if sheen else 0.0
     if "Sheen Roughness" in bs:
         bs["Sheen Roughness"].default_value = 0.80
     if "Sheen Tint" in bs:
-        # Warm soft grazing wool tint — NEVER pre-multiply by sheen weight.
+        # Warm soft grazing wool tint.
         warm = (0.95, 0.92, 0.88)
-        sheen_rgb = tuple(0.30 * v + 0.70 * w for v, w in zip(tint[:3], warm))
+        sheen_rgb = tuple(sheen * (0.30 * v + 0.70 * w) for v, w in zip(tint[:3], warm))
         bs["Sheen Tint"].default_value = (*sheen_rgb, 1.0)
     if effective_alpha_mode == "BLEND" and hasattr(mat, "blend_method"):
         mat.blend_method = "BLEND"

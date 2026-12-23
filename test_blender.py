@@ -123,6 +123,28 @@ class AnimationAxes(BlenderCase):
                 np.testing.assert_allclose(low[lifted], floor, atol=1e-3)  # no higher than needed
 
 
+class MaterialExport(unittest.TestCase):
+    def test_sheen_strength_survives_glb_export(self):
+        import detail
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.mesh.primitive_uv_sphere_add()
+        bpy.context.object.data.materials.append(detail.material("Wool", "202020", sheen=0.1))
+
+        def strength():
+            nodes = bpy.data.materials["Wool"].node_tree.nodes
+            inputs = next(n for n in nodes if n.type == "BSDF_PRINCIPLED").inputs
+            return inputs["Sheen Weight"].default_value * max(inputs["Sheen Tint"].default_value[:3])
+
+        before = strength()
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "wool.glb")
+            bpy.ops.export_scene.gltf(filepath=path)
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            bpy.ops.import_scene.gltf(filepath=path)
+        self.assertLess(before, 0.1)
+        self.assertAlmostEqual(strength(), before, places=3)
+
+
 class LimbSkinning(BlenderCase):
     def test_thighs_follow_legs_not_nearby_hands(self):
         beside_hip = ((0.34, 0, 0.76), (0.12, 0.12, 0.12))
@@ -284,6 +306,36 @@ class LimbSkinning(BlenderCase):
                 self.assertLess(self.limb_weights(jacket, skel, "leg_")[ends].max(), 0.05)
                 for glove in gloves:
                     self.assertLess(self.limb_weights(glove, skel, "leg_").max(), 0.05)
+
+    def test_legs_close_together_do_not_tear(self):
+        # The inner thighs almost touch, then overlap across the midline.
+        for leg_x in (0.095, 0.086):
+            with self.subTest(leg_x=leg_x):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                parts = self.body(leg_x=leg_x)
+                # A scarf end that sticks out to one side.
+                parts["Scarf"] = add_ellipsoid("Scarf", (-0.3, 0.1, 1.4), (0.2, 0.02, 0.03))
+                arm, skel, clips = auto_rig.build_rig_and_animations_in_blender(
+                    list(parts.values()), category="humanoid", clips=["walk", "run"])
+                for side, other in (("L", "R"), ("R", "L")):
+                    leg = parts[f"Leg_{side}"]
+                    report = auto_rig.audit_rig_deformation(arm, [leg], clips)
+                    self.assertLess(report["max_p99_edge_stretch"], 1.6, leg.name)
+                    self.assertLess(self.limb_weights(leg, skel, f"leg_{other}").max(), 0.01, leg.name)
+
+    def test_box_torso_follows_both_sides_equally(self):
+        # The box has no vertex near the midline, but it still spans both sides.
+        parts = self.body()
+        bpy.data.objects.remove(parts["Torso"])
+        bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1.15))
+        parts["Torso"] = torso = bpy.context.object
+        torso.name, torso.scale = "Torso", (0.24, 0.16, 0.36)
+        bpy.context.view_layer.update()
+        _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            list(parts.values()), category="humanoid", clips=["idle"])
+        for limb in ("arm", "leg"):
+            left, right = (float(self.limb_weights(torso, skel, f"{limb}_{side}").max()) for side in "LR")
+            self.assertAlmostEqual(left, right, places=3, msg=limb)
 
     def one_mesh(self, name, *parts):
         bpy.ops.object.select_all(action="DESELECT")
