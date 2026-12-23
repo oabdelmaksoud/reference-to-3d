@@ -38,6 +38,16 @@ For example, treat a backpack as a soft shell with rigid buckles and swept strap
 - Use Principled BSDF nodes. Use sRGB for base color and non-color data for normals and packed masks. For glTF ORM pack occlusion in R, roughness in G and metallic in B. Treat paint as dielectric even over metal. Give glass an interior and check transmission support. For stylized work preserve intentional flat shading and palette limits. Bake unsupported node networks to UV maps and check seams, padding and texture scale.
 - Inspect the back, underside and inside openings. Check winding, duplicate faces, shading, support contact, material boundaries and clipping. Toggle removable parts and recolor one material to catch unwanted sharing. For animation, test extreme poses and transitions. For printing, validate manifoldness, wall thickness and units in the intended slicer separately.
 
+## High-detail reference work
+
+For a close-up, production master, Red Scarf quality request or detailed reference, read [DETAIL.md](DETAIL.md) and execute its workflow. Treat the three basic examples as blockouts. Build a fresh subject from the supplied evidence. Never substitute an example with a palette change.
+
+1. List visible parts and count recurring features from the reference. Identify at least one defining feature at full view, mid-distance and macro scale. Fit measured front and side sections with sections.py where appropriate. Use bespoke geometry for non-elliptical shapes, cavities and mechanical interfaces.
+2. Build a proof at reduced sampling density. Compare a matched-camera render with the original. When reliable outlines exist, run compare_masks.py on aligned masks with a preselected threshold. Fix proportion errors before surface work. Check internal landmarks even when silhouettes agree.
+3. Use detail.py on the relevant parts. Create real silhouette relief, independent trim, seams or displaced ridges, then UV-scale material-specific tiles from surfaces.py. For textiles measure stitch pitch, model separate loops and attach tapered fibers. For rigid and organic objects reproduce the equivalent visible machining, grain, pores, veins or other evidence. Preserve smooth surfaces where the design calls for them.
+4. Use studies.py as an executable benchmark. For comparable full-size wool masters start with 110,000 ribbons and 8192 color plus 4096 normal and ORM maps. Adapt density to surface area, material and viewing distance. Document deviations. Avoid fiber geometry on hard objects. Keep the source modular.
+5. Supply a macro focus and expected map and ribbon counts through the builder return dictionary. Reopen the GLB through studio.py. Review report.json, full views, a representative close-up for each dominant material and matched-camera comparisons. Correct lost tint, floating detail, clipping and pattern stretching, then rebuild. Report structural and visual acceptance independently. If a check was unavailable, identify it explicitly.
+
 ## Execute and verify
 
 Use Blender directly or write a trusted Python builder alongside the project. Read examples.py for three unrelated construction techniques. Implement build() to create the requested mesh objects in an empty scene. Use the bundled studio.py from this skill directory with absolute paths when working elsewhere.
