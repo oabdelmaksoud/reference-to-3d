@@ -16,12 +16,14 @@ For each visible part record the source view, real or assumed scale, dimensions,
 For example, a sleeve with 32 stitches around a 90 mm diameter has a pitch near 8.84 mm. Use circumference divided by count. The diameter here belongs to the support surface. Account for the raised loops when fitting the outer silhouette.
 
 1. Rectify the front and side views. Align their baselines. For each height, measure left and right X from the front and front and back Y from the side. Blender uses Z up and negative Y forward here. If a 200 mm span covers 800 pixels, each pixel measures 0.00025 m in that plane.
-2. Copy [sleeve.csv](sleeve.csv) and replace the rows with those measurements in metres. Use increasing heights. Add rows at changes of curvature. Each row is a single ellipse that can shift off center. Keep separate outlines for branches, limbs, handles and cavities. This builder produces an open surface. Add rims, caps or lining as needed.
+2. Copy [sleeve.csv](sleeve.csv) and replace the rows with those measurements in metres. Use increasing heights. Add rows at changes of curvature. Each row is a single ellipse that can shift off center. If you only have **one reference view** (front photo or sketch), provide a 3-column CSV (`z,left,right`) and pass a `depth_ratio` argument (e.g. `0.85` for a torso or `1.0` for a circular sleeve) to `sections.measured_single_view()` or `sections.py`. Keep separate outlines for branches, limbs, handles and cavities. This builder produces an open surface. Add rims, caps or lining as needed.
 3. Run a small texture trial. Replace the CSV, hexadecimal tint and pitch with your own. Switch from knit to smooth for an undecorated skin. For a finished textile rerun with a new tile directory and size 8192.
 
 ~~~sh
 python surfaces.py tiles/sample wool --size 1024
 blender -b --factory-startup --python-exit-code 1 -P studio.py -- sections.py out/sleeve sleeve.csv tiles/sample knit a52b24 .009
+# Single-view CSV (z,left,right) with explicit depth_ratio=0.85 and matched camera pass:
+blender -b --factory-startup --python-exit-code 1 -P studio.py -- sections.py out/sleeve_1v front_only.csv tiles/sample knit a52b24 .009 0.85 --match-view 0,0,50
 ~~~
 
 ## Handle other shapes
@@ -30,8 +32,9 @@ Write a new builder that exports build() and imports the helpers as shown in [st
 
 - **Arbitrary patches.** Define fn(u,v) returning XYZ arrays with the same leading dimensions as u and v. Use surface(name, fn, mat, nu, nv, repeat) for a UV grid. Check normals with the right-hand rule from u to v. Increase sampling until the silhouette stabilizes at the target zoom. Use measured(path) from sections.py as one possible function.
 - **Cables, piping, trim, hair and seams.** Use sweep(path, radius, sides) to get points, triangles and UVs. Pass them to mesh(name, points, faces, mat). Supply a radius per point for taper. For a closed path repeat its first point and set closed=True. Cap open ends separately. Use combine(name, patches, mat) for repeated paths sharing a material.
+- **Cables, piping, trim, hair and seams.** Use `sweep(path, radius, sides, closed=False, cap=False)` to get points, triangles and UVs. Pass them to `mesh(name, points, faces, mat)`. Supply a radius per point for taper. For a closed path repeat its first point and set `closed=True`; for an open solid rod or pin set `cap=True` to generate outward-oriented end caps automatically. Use `combine(name, patches, mat)` for repeated paths sharing a material.
 - **Precision mechanical props & hardware.** For clockwork keys, gears, chains, sewing pins, eyelets and turned collars, use the watertight procedural helpers in `detail.py`: `lathe(name, origin, axis, profile_rz, mat)`, `torus(name, center, normal, major_r, minor_r, mat)`, `gear(name, center, normal, outer_r, mat, teeth, spokes)`, `chain(name, start, end, mat, links)` and `pin(name, base, direction, shaft_mat, head_mat)`. Never leave thin metal hardware fused into a sculpted organic base.
-- **Woven detail & fibers.** Use `knit(name, fn, mat, rows, pitch, radius)` on a smooth surface periodic in `u`. Start around `0.26 * pitch` for yarn radius. Use `fibers(obj, mat, count, length, width, seed, outward_bias=0.35, vertex_gradient=True)` on selected wool meshes with applied scale. Outward bias avoids wasting strands on hidden loop backsides, and the neutral root-to-tip vertex color gradient (`COLOR_0`) preserves full recolorability. Use visible tactile widths (`0.0003–0.0005 m` at figure scale) so strands survive Cycles denoising at 48 macro samples.
+- **Woven detail & fibers.** Use `knit(name, fn, mat, rows, pitch, radius)` on a smooth surface periodic in `u`. Start around `0.26 * pitch` for yarn radius. Use `fibers(obj, mat, count, length, width, seed, outward_bias=0.35, vertex_gradient=True)` on selected wool meshes with applied scale, and pass `vertex_color=True` to `detail.material()` so the neutral root-to-tip gradient (`COLOR_0`) renders identically in Cycles and glTF while keeping full recolorability. Use visible tactile widths (`0.0003–0.0005 m` at figure scale) so strands survive Cycles denoising at 48 macro samples.
 - **Surface tile library (resolution-invariant).** Generate seamless PBR tiles with `surfaces.py` across all eight kinds: `wool`, `burlap` (spotless over-under plain weave), `organza` (sheer woven silk gauze with `alpha.png`), `brushed`, `ceramic`, `stone`, `leather` and `wood`. Normal derivatives scale automatically with `--size` (512 to 8192) and ORM occlusion strictly darkens recessed valleys (`mid < 0`). Pass `alpha_mode="BLEND", double_sided=True` to `detail.material()` for translucent organza/tulle over a modeled opaque inner lining.
 - **Close-ups.** Return a dictionary from build(), for example dict(focus=(0,-.04,.02), width=.035, direction=(1,-2,1), maps=8192, fibers=0). The focus is world XYZ, width is the macro frame width in metres and direction points from the target toward the camera. Set maps to the required color resolution for the standard tile set and fibers to the expected ribbon count. Omit irrelevant keys.
 
@@ -44,6 +47,11 @@ python surfaces.py tiles/wool wool --size 8192
 blender -b --factory-startup --python-exit-code 1 -P studio.py -- studies.py out/bird bird tiles/wool master
 python surfaces.py tiles/brass brushed --size 8192
 blender -b --factory-startup --python-exit-code 1 -P studio.py -- studies.py out/dial dial tiles/brass master
+# v2 Hybrid Precision study (burlap + translucent organza BLEND + brass gear/key/chain + pin):
+python surfaces.py tiles/charm/burlap burlap --size 4096
+python surfaces.py tiles/charm/organza organza --size 4096
+python surfaces.py tiles/charm/brass brushed --size 4096
+blender -b --factory-startup --python-exit-code 1 -P studio.py -- studies.py out/charm charm tiles/charm master --id-map
 ~~~
 
 The penguin reuses the proportions of the smooth example. It adds separate stitch courses, surface fibers and glossy eyes. The dial uses crossed machined ridges, individual inlays, beveled rims and brushed brass. Both produce master.blend, model.glb, report.json, four views and macro.png.
@@ -59,11 +67,17 @@ The penguin reuses the proportions of the smooth example. It adds separate stitc
 ## Review before delivery
 
 Read `report.json`. The studio checks round-trip geometry, material names and, for materials made with `detail.material`, exact IEC sRGB-to-linear tint and packed ORM map connections. Pass `--id-map` to `studio.py` to generate a high-contrast material segmentation pass (`id_map.png`) that immediately exposes unintended material sharing or boundary bleed.
+Read `report.json`. The studio checks round-trip geometry, material names and, for materials made with `detail.material`, exact IEC sRGB-to-linear tint, packed ORM map connections, `alphaMode=BLEND` translucency and `doubleSided` flags. Pass `--id-map` to `studio.py` to generate a high-contrast material segmentation pass (`id_map.png`) that immediately exposes unintended material sharing or boundary bleed.
 
-For a single matched binary mask pair, run `compare_masks.py`. For full 4- or 8-angle turnaround sheets (including studio or vignetted parchment backgrounds), pass `--turntable8` to `studio.py` and run `multiview_qa.py`:
+For a single matched binary mask pair, run `compare_masks.py`. For **single-view references** (1 photo/sketch) or **full 4- or 8-angle turnaround sheets** (including studio or vignetted parchment backgrounds), render with `--match-view` or `--turntable8` and run `multiview_qa.py`:
 
 ~~~sh
 python compare_masks.py reference-mask.png render-mask.png difference.png --minimum 0.95
+# 1-view reference photo/sketch QA:
+python multiview_qa.py reference.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82 --report out/v01/qa.json
+# Full turnaround sheet auto-crop QA (e.g. 2x4 = 8 views):
+python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
+# Pre-sliced reference folder QA:
 python multiview_qa.py refs/ out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
 ~~~
 

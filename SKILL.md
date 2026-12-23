@@ -55,14 +55,25 @@ For complex characters, props and multi-material assemblies where >95% reference
 4. **Pillar 4 — Modular Multi-Layer Hierarchy & Full-Spectrum Tintability.** Keep every customizable component on its own named mesh and material (never key materials by hex string). Parent wool fiber meshes under their parent part (`<Part>.fibers` or `<Part>_WoolFibers`) so hiding or recoloring a part stays synchronized. Use neutral/luminance-normalized albedo maps multiplied by `baseColorFactor` so a single-click tint change preserves full 8K micro-detail across any hue.
 5. **Pillar 5 — Automated Multi-View Quantitative QA Gate.** Reopen the exported GLB through `studio.py` with `--id-map` (and `--turntable8` for turnaround sheets). Inspect `report.json`, 50 mm perspective `hero.png`, 85 mm 48-sample `macro.png`, `id_map.png` (confirm zero unintended material sharing or bleed), and run `multiview_qa.py` (or `compare_masks.py`) against matched reference views. Fix any proportion, color-delta, floating or clipping defect before delivery. Report structural and visual acceptance independently.
 
+### Single-View Reference Protocol (1 Photo or 1 Sketch)
+
+When the user supplies **only a single reference image** (front photo, 3/4 concept art or product shot) instead of a multi-angle turnaround, keep the exact same 5-Pillar quality bar while making every depth assumption explicit and reversible:
+
+1. **Recover camera angle before sculpting.** Estimate the reference's yaw (`azimuth`), pitch (`elevation`) and focal length (`lens` or `ortho`) from horizon lines, foreshortening or elliptical rims. Pass `--match-view AZ,EL,LENS` (or return `match_view=dict(azimuth=..., elevation=..., lens=...)` from `build()`) so `studio.py` renders `matched.png` on a clean white background at the exact reference viewpoint.
+2. **Reconstruct plausible 3D depth—never flat extrusions.** For symmetric or revolved sections, measure `z,left,right` from the single view and pass a documented `depth_ratio` to `sections.measured_single_view()` (e.g. `1.0` for circular limbs/vessels, `0.65–0.85` for torsos, coats or cushions). Infer believable back and underside structure (closed collar wraps, hair buns, rear seams, hinge returns, soles and mounting tabs) so the asset holds up from all 360°.
+3. **Keep inferred hardware modular.** Put any inferred rear/hidden components (clasp, back key, rear pocket, underside plate) on separate named meshes so the user can adjust or remove them without rebuilding the visible front.
+4. **Verify both the matched view and unseen angles.** Run `multiview_qa.py` directly on the single reference image (`python multiview_qa.py reference.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82`) AND visually inspect `side.png`, `back.png` and `hero.png` to confirm natural depth, ground contact and zero collapsed profiles.
+5. **Log every inference clearly.** In your delivery note, separate *directly observed features* from *inferred depth ratios and back-side details* so the user can refine any assumption in one quick pass.
+
 ## Execute and verify
 
 Use Blender directly or write a trusted Python builder alongside the project. Read examples.py for three unrelated construction techniques. Implement build() to create the requested mesh objects in an empty scene. Use the bundled studio.py from this skill directory with absolute paths when working elsewhere.
 
 ~~~sh
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- my_builder.py out/v01 --id-map
+blender -b --factory-startup --python-exit-code 1 -P studio.py -- my_builder.py out/v01 --id-map --match-view 0,0,50
 blender -b --factory-startup --python-exit-code 1 -P studio.py -- existing.glb out/review --id-map --turntable8
-python multiview_qa.py refs/ out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
+python multiview_qa.py reference.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82 --report out/v01/qa.json
+python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
 ~~~
 
 Use a new destination each run. Review scripts before execution. Never run untrusted Python from reference files. Convert curves, instances and procedural geometry to ordinary meshes on an export copy if needed. The helper targets static mesh studies. For rigs, animation, large scenes or special shaders use a dedicated exporter and target-specific tests. If Blender is unavailable, report which steps remain untested.
