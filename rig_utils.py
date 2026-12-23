@@ -110,22 +110,44 @@ def normalize_skin_weights(
     *,
     max_influences: int = 4,
     min_weight: float = 1e-3,
+    soft_top_k: bool = False,
 ) -> np.ndarray:
-    """Prune tiny bleed weights, enforce glTF top-K bone influences, and normalize rows to 1."""
+    """Prune tiny bleed weights, enforce glTF top-K bone influences, and normalize rows to 1.
+
+    When ``soft_top_k=True``, subtracts the exact ``(K+1)``-th largest raw weight per vertex
+    before clamping at zero (``w_i' = max(0, w_i - w_{(K+1)})``), guaranteeing at most ``K``
+    non-zero influences while remaining strictly ``C^0``-continuous across rank-K swaps (no
+    step-function tearing cliffs across dense mesh edges).
+    """
     w = np.maximum(np.asarray(weights, dtype=np.float32), 0.0).copy()
     if w.ndim != 2:
         raise ValueError(f"Expected 2D skin weight matrix (V, B), got {w.shape}.")
     n_v, n_b = w.shape
-    w[w < float(min_weight)] = 0.0
+    if not soft_top_k:
+        w[w < float(min_weight)] = 0.0
 
     k = min(int(max_influences), n_b)
     if k < n_b:
-        # Keep only the top-K bone weights per vertex
-        order = np.argsort(-w, axis=1)
-        keep = np.zeros_like(w, dtype=bool)
-        rows = np.arange(n_v)[:, None]
-        keep[rows, order[:, :k]] = True
-        w = np.where(keep, w, 0.0)
+        if soft_top_k:
+            part = np.partition(w, n_b - k - 1, axis=1)
+            thresh = part[:, n_b - k - 1 : n_b - k]
+            w_soft = np.maximum(w - thresh, 0.0)
+            # Rare exact tie where top-(K+1) weights are identical -> fall back to hard top-K
+            tied = (w_soft.sum(axis=1) <= 1e-8) & (w.sum(axis=1) > 1e-8)
+            if tied.any():
+                sub = w[tied]
+                order = np.argsort(-sub, axis=1)
+                keep = np.zeros_like(sub, dtype=bool)
+                keep[np.arange(len(sub))[:, None], order[:, :k]] = True
+                w_soft[tied] = np.where(keep, sub, 0.0)
+            w = w_soft
+        else:
+            # Keep only the top-K bone weights per vertex
+            order = np.argsort(-w, axis=1)
+            keep = np.zeros_like(w, dtype=bool)
+            rows = np.arange(n_v)[:, None]
+            keep[rows, order[:, :k]] = True
+            w = np.where(keep, w, 0.0)
 
     row_sum = w.sum(axis=1, keepdims=True)
     # Any completely zero vertex falls back to root bone 0 so glTF skinning stays valid.
@@ -133,7 +155,16 @@ def normalize_skin_weights(
     if zero_rows.any() and n_b > 0:
         w[zero_rows, 0] = 1.0
         row_sum = w.sum(axis=1, keepdims=True)
-    return w / np.maximum(row_sum, 1e-8)
+    out = w / np.maximum(row_sum, 1e-8)
+    if soft_top_k and float(min_weight) > 0.0:
+        out[out < float(min_weight)] = 0.0
+        rs2 = out.sum(axis=1, keepdims=True)
+        z2 = (rs2[:, 0] <= 1e-8)
+        if z2.any() and n_b > 0:
+            out[z2, 0] = 1.0
+            rs2 = out.sum(axis=1, keepdims=True)
+        out = out / np.maximum(rs2, 1e-8)
+    return out
 
 
 def build_armature(

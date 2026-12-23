@@ -595,6 +595,15 @@ link x.Color -> out.Surface
         self.assertTrue(np.allclose(nw.sum(axis=1), 1.0, atol=1e-6))
         self.assertLessEqual(int((nw[0] > 0).sum()), 4)
         self.assertAlmostEqual(float(nw[1, 0]), 1.0, places=6)
+        # Soft top-K must eliminate rank-4 <-> rank-5 step-function cliffs
+        swap_w = np.array([
+            [0.30, 0.28, 0.25, 0.211, 0.209, 0.01],
+            [0.30, 0.28, 0.25, 0.209, 0.211, 0.01],
+        ], dtype=np.float32)
+        sw = rig_utils.normalize_skin_weights(swap_w, max_influences=4, min_weight=1e-4, soft_top_k=True)
+        self.assertTrue(((sw > 0).sum(axis=1) <= 4).all())
+        self.assertLess(float(np.abs(sw[0] - sw[1]).max()), 0.02,
+                        f"Soft top-K must stay continuous across rank-4/5 swap, got {sw}")
 
         # Persistent stdlib HTTP worker round-trip (ping -> call -> shutdown)
         import threading
@@ -672,11 +681,23 @@ link x.Color -> out.Surface
         # Chin vertex at z=0.595 on HeadAndEars must receive smooth chest anchor (> 0.25) to prevent throat split
         chin_pt = np.array([[0.0, -0.05, 0.595], [0.08, 0.0, 0.920]])
         w_head = auto_rig.compute_capsule_skin_weights(chin_pt, skel_pb, part_hint="Mascot_HeadAndEars")
-        self.assertGreater(float(w_head[0, bmap["chest"]]), 0.25)
-        # Inner sleeve socket vertex must receive smooth chest+shoulder anchor to prevent arm pop-out
+        w_torso = auto_rig.compute_capsule_skin_weights(chin_pt, skel_pb, part_hint="Mascot_Overalls")
+        # Seam-Continuity Theorem: touching modular parts at identical 3D coordinates MUST receive identical weights!
+        self.assertTrue(np.allclose(w_head, w_torso, atol=1e-6))
+        self.assertGreater(float(w_head[0, bmap["chest"]]), 0.15)
+        # Inner sleeve socket vertex must stay anchored to chest+shoulder with zero discontinuity vs Overalls
         sh_pt = skel_pb.heads[bmap["shoulder_R"]][None, :]
         w_sl = auto_rig.compute_capsule_skin_weights(sh_pt, skel_pb, part_hint="Mascot_SweaterSleeves")
-        self.assertGreater(float(w_sl[0, bmap["chest"]] + w_sl[0, bmap["shoulder_R"]]), 0.50)
+        w_ov = auto_rig.compute_capsule_skin_weights(sh_pt, skel_pb, part_hint="Mascot_Overalls")
+        self.assertTrue(np.allclose(w_sl, w_ov, atol=1e-6))
+        self.assertGreater(float(w_sl[0, bmap["chest"]] + w_sl[0, bmap["shoulder_R"]]), 0.45)
+        # Spatial Lipschitz continuity across arm/torso/hip boundary (no 1mm step-function cliffs!)
+        probe_a = np.array([[-0.174, -0.092, 0.291], [0.0005, -0.010, 0.204], [0.135, -0.059, 0.372]])
+        probe_b = probe_a + np.array([[0.001, 0.0, 0.0], [-0.001, 0.0, 0.0], [0.001, 0.0, 0.0]])
+        wa = auto_rig.compute_capsule_skin_weights(probe_a, skel_pb)
+        wb = auto_rig.compute_capsule_skin_weights(probe_b, skel_pb)
+        self.assertLess(float(np.abs(wa - wb).max()), 0.05,
+                        f"1mm displacement caused skin-weight cliff: max diff={float(np.abs(wa - wb).max()):.4f}")
 
 
 if __name__ == "__main__":

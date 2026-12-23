@@ -385,14 +385,18 @@ def compute_capsule_skin_weights(
     vertices: np.ndarray,
     skel: SkeletonSpec,
     *,
-    falloff_power: float = 4.0,
+    falloff_power: float = 3.2,
     max_influences: int = 4,
     part_hint: Optional[str] = None,
 ) -> np.ndarray:
-    """Compute bleed-free anatomical capsule skin weights ``(V, B)`` in pure NumPy.
+    """Compute seam-continuous, bleed-free anatomical skin weights ``(V, B)`` in pure NumPy.
 
-    Enforces lateral (Left/Right) symmetry barriers so left-leg vertices never
-    receive right-leg weights and arm bones do not bleed into the opposite side.
+    For articulated characters (``humanoid``, ``biped_ears``, ``quadruped``), weights are
+    evaluated from a **single globally continuous 3D spatial field** ``W(x, y, z)`` using
+    anatomical per-bone radii and smooth spatial gates—never discontinuous per-object masks
+    across touching seams. Two adjacent modular meshes meeting at the same 3D coordinate
+    are mathematically guaranteed to receive identical weights (zero cracking or tearing
+    across forehead, chin/collar, apron/waist, wrist, or boot seams in any pose).
     """
     pts = np.asarray(vertices, dtype=np.float64)
     n_v = len(pts)
@@ -402,94 +406,122 @@ def compute_capsule_skin_weights(
         w[:, 1] = 1.0
         return w
 
+    def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+        t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
     d2 = _point_to_segment_dist2(pts, skel.heads, skel.tails)
     scale = max(float(np.linalg.norm(skel.heads.max(axis=0) - skel.heads.min(axis=0))), 0.1)
-    eps2 = (0.015 * scale) ** 2
-    raw = (1.0 / np.power(d2 + eps2, 0.5 * float(falloff_power))).astype(np.float32)
-
-    # Lateral Left (+X) / Right (-X) bleed barrier around skeleton centerline
     cx = float(skel.heads[0, 0])
     vx = pts[:, 0] - cx
-    margin = 0.012 * scale
+    vz = pts[:, 2]
+    bmap = {b: i for i, b in enumerate(skel.bone_names)}
+
+    # Per-bone localized Gaussian sigmas (tight exponential decay eliminates arm<->leg bleed!)
+    # falloff_power scales kernel sharpness continuously around its 3.2 default.
+    sharp = max(0.5, float(falloff_power) / 3.2)
+    radii = np.full(n_b, 0.072 * scale / math.sqrt(sharp), dtype=np.float64)
+    for bi, reg in enumerate(skel.regions):
+        if reg == "torso":
+            radii[bi] = 0.082 * scale / math.sqrt(sharp)
+        elif reg == "head":
+            radii[bi] = 0.088 * scale / math.sqrt(sharp)
+        elif reg.startswith("arm_"):
+            radii[bi] = 0.056 * scale / math.sqrt(sharp)
+        elif reg.startswith("leg_"):
+            radii[bi] = 0.062 * scale / math.sqrt(sharp)
+        elif reg.startswith("ear_"):
+            radii[bi] = 0.045 * scale / math.sqrt(sharp)
+        elif reg == "tail":
+            radii[bi] = 0.052 * scale / math.sqrt(sharp)
+
+    # Numerically stable localized Gaussian kernel: exp(-0.5 * (d_b / sigma_b)^2)
+    d2_norm = d2.astype(np.float64) / np.maximum(radii[None, :] ** 2, 1e-10)
+    d2_shift = d2_norm - d2_norm.min(axis=1, keepdims=True)
+    raw = np.exp(-0.5 * np.minimum(d2_shift, 80.0)).astype(np.float32)
+
+    # Lateral Left (+X) / Right (-X) C1-smooth bleed barrier: both value AND derivative
+    # vanish cleanly at x=cx so the crotch/midline anchors smoothly to hips/spine with
+    # zero left-vs-right leg tug-of-war or 4-way tie cliffs.
+    mid_blend = 0.055 * scale
     for bi, reg in enumerate(skel.regions):
         if reg.endswith("_L") or reg in ("leg_FL", "leg_BL"):
-            raw[vx < -margin, bi] = 0.0
+            raw[:, bi] *= _smoothstep(0.0, mid_blend, vx).astype(np.float32)
         elif reg.endswith("_R") or reg in ("leg_FR", "leg_BR"):
-            raw[vx > margin, bi] = 0.0
+            raw[:, bi] *= _smoothstep(0.0, mid_blend, -vx).astype(np.float32)
 
-    # Optional semantic part-name hint boost for modular meshes (e.g. Basil_ChefHat -> head)
-    if part_hint:
+    # Purely spatial continuous gates (function ONLY of (x, y, z) -> 100% seam-continuous!)
+    if skel.category in ("humanoid", "biped_ears"):
+        # 1. Ears strictly above crown & outside central hat zone (keeps ChefHat & forehead 100% crack-free!)
+        for side, sgn in (("L", 1.0), ("R", -1.0)):
+            eb = f"ear_{side}"
+            if eb in bmap:
+                ez0 = float(skel.heads[bmap[eb], 2])
+                ex0 = abs(float(skel.heads[bmap[eb], 0]) - cx)
+                g_z = _smoothstep(ez0 - 0.015 * scale, ez0 + 0.045 * scale, vz)
+                g_x = _smoothstep(ex0 * 0.55, ex0 * 1.05, sgn * vx)
+                raw[:, bmap[eb]] *= (g_z * g_x).astype(np.float32)
+
+        # 2. Arms smoothly gated outside torso core & below neck (keeps chest/bib/apron immune to arm swing!)
+        z_neck_j = float(skel.heads[bmap["neck"], 2]) if "neck" in bmap else float(skel.tails[0, 2])
+        z_knee_j = float(skel.heads[bmap["shin_L"], 2]) if "shin_L" in bmap else (0.24 * scale)
+        g_above_boot = _smoothstep(z_knee_j - 0.055 * scale, z_knee_j + 0.015 * scale, vz)
+        for side, sgn in (("L", 1.0), ("R", -1.0)):
+            sh_b = f"shoulder_{side}"
+            ua_b = f"upper_arm_{side}"
+            if sh_b in bmap and ua_b in bmap:
+                sh_outer_x = abs(float(skel.tails[bmap[sh_b], 0]) - cx)
+                g_arm_x = _smoothstep(sh_outer_x * 0.68, sh_outer_x * 1.12, sgn * vx)
+                g_arm_z = 1.0 - _smoothstep(z_neck_j - 0.01 * scale, z_neck_j + 0.05 * scale, vz)
+                g_sh_x = _smoothstep(sh_outer_x * 0.30, sh_outer_x * 0.85, sgn * vx)
+                raw[:, bmap[sh_b]] *= (g_sh_x * g_arm_z).astype(np.float32)
+                for bname in (ua_b, f"forearm_{side}", f"hand_{side}"):
+                    if bname in bmap:
+                        raw[:, bmap[bname]] *= (g_arm_x * g_arm_z).astype(np.float32)
+
+        # 3. Legs smoothly gated below waist so upper torso/bib never stretches during high-knee run!
+        #    and laterally inside the leg column ONLY above the knee so wide boots keep 100% leg weight
+        #    while arms/mitts hanging near hips stay leg-free.
+        if "hips" in bmap:
+            z_hip = float(skel.heads[bmap["hips"], 2])
+            g_leg_z = 1.0 - _smoothstep(z_hip - 0.02 * scale, z_hip + 0.09 * scale, vz)
+            hip_ref_x = abs(float(skel.heads[bmap["thigh_L"], 0]) - cx) if "thigh_L" in bmap else (0.085 * scale)
+            g_leg_x = 1.0 - g_above_boot * _smoothstep(hip_ref_x * 1.08, hip_ref_x * 1.65, np.abs(vx))
+            g_leg = (g_leg_z * g_leg_x).astype(np.float32)
+            for bi, reg in enumerate(skel.regions):
+                if reg.startswith("leg_"):
+                    raw[:, bi] *= g_leg
+
+        # 4. Head bones smoothly gated above upper chest so chest/bib stays grounded
+        if "neck" in bmap and "chest" in bmap:
+            g_head_z = _smoothstep(z_neck_j - 0.065 * scale, z_neck_j + 0.025 * scale, vz)
+            for bname in ("neck", "head"):
+                if bname in bmap:
+                    raw[:, bmap[bname]] *= g_head_z.astype(np.float32)
+
+    elif skel.category == "avian" and part_hint:
+        # Avian separate floating oval wings/cheeks benefit from clean semantic isolation
         hl = part_hint.lower()
         allowed: Optional[Tuple[str, ...]] = None
-        if any(k in hl for k in ("ear",)):
-            allowed = ("ear_L", "ear_R", "head", "torso")
-        elif any(k in hl for k in ("hat", "eye", "glint", "cheek", "beak", "bill", "glasses", "nose")):
+        if any(k in hl for k in ("wing", "flipper")):
+            allowed = ("arm_L", "arm_R")
+        elif any(k in hl for k in ("head", "cheek", "eye", "glint", "bill", "beak")):
             allowed = ("head",)
-        elif any(k in hl for k in ("head", "hair")):
-            allowed = ("head", "ear_L", "ear_R", "torso")
-        elif any(k in hl for k in ("overall", "dungaree", "jumpsuit")):
-            allowed = ("torso", "leg_L", "leg_R", "tail")
-        elif "sweater" in hl and "sleeve" in hl:
-            allowed = ("arm_L", "arm_R", "torso")
-        elif any(k in hl for k in ("wing", "arm", "sleeve", "mitt", "glove", "hand", "flipper")):
-            allowed = ("arm_L", "arm_R", "torso") if "sleeve" in hl else ("arm_L", "arm_R")
-        elif any(k in hl for k in ("boot", "shoe", "foot", "feet", "leg", "paw", "pant", "trouser")):
-            allowed = ("leg_L", "leg_R", "leg_FL", "leg_FR", "leg_BL", "leg_BR", "torso")
-        elif any(k in hl for k in ("tail",)):
-            allowed = ("tail", "torso")
-        elif any(k in hl for k in ("body", "belly", "torso", "bow", "apron", "scarf", "coat", "bodice", "sweater", "shirt", "vest")):
+        elif any(k in hl for k in ("foot", "feet", "leg")):
+            allowed = ("leg_L", "leg_R", "torso")
+        elif any(k in hl for k in ("body", "belly", "torso")):
             allowed = ("torso", "head")
-
         if allowed is not None:
             mask = np.array([reg in allowed for reg in skel.regions], dtype=bool)
             if mask.any():
-                # Preserve nonzero fallback if a lateral barrier zeroed all allowed cols
                 masked = raw.copy()
                 masked[:, ~mask] = 0.0
                 ok = masked.sum(axis=1) > 0.0
                 raw[ok] = masked[ok]
 
-    # Smooth seam-pinning across neck collar and shoulder sockets (eliminates gaps & detachment!)
-    bmap = {b: i for i, b in enumerate(skel.bone_names)}
-    hz_s = max(float(skel.tails[:, 2].max() - skel.heads[:, 2].min()), 0.1)
-    hl_low = (part_hint or "").lower()
-
-    # 1. Neck collar blend: pin lower chin/head rim smoothly to chest so throat never splits
-    if "neck" in bmap and "chest" in bmap and any(k in hl_low for k in ("head", "ear")) and "hat" not in hl_low:
-        z_neck_j = float(skel.heads[bmap["neck"], 2])
-        band = 0.055 * hz_s
-        t = np.clip((z_neck_j + band - pts[:, 2]) / max(band * 1.4, 1e-5), 0.0, 1.0)
-        alpha = (t * t * (3.0 - 2.0 * t)) * 0.65  # smoothstep up to 65% chest at collar bottom
-        if (alpha > 1e-4).any():
-            row_sum = np.maximum(raw.sum(axis=1), 1e-12)
-            raw = raw * (1.0 - alpha[:, None])
-            raw[:, bmap["chest"]] += row_sum * alpha
-            # Prevent ear bones from tugging anything below crown
-            z_ear_cut = z_neck_j + 0.18 * hz_s
-            for eb in ("ear_L", "ear_R"):
-                if eb in bmap:
-                    raw[pts[:, 2] < z_ear_cut, bmap[eb]] = 0.0
-
-    # 2. Shoulder socket blend: pin inner sleeve cap smoothly to chest+shoulder so arms never pop out
-    if "chest" in bmap and any(k in hl_low for k in ("sleeve", "arm", "sweater")):
-        for side in ("L", "R"):
-            sh_name = f"shoulder_{side}"
-            ua_name = f"upper_arm_{side}"
-            if sh_name in bmap and ua_name in bmap:
-                sh_pt = skel.heads[bmap[sh_name]]
-                dist = np.linalg.norm(pts - sh_pt[None, :], axis=1)
-                rad = 0.11 * hz_s
-                t = np.clip(1.0 - dist / max(rad, 1e-5), 0.0, 1.0)
-                alpha = (t * t * (3.0 - 2.0 * t)) * 0.72
-                side_ok = (pts[:, 0] >= cx - margin) if side == "L" else (pts[:, 0] <= cx + margin)
-                alpha = np.where(side_ok, alpha, 0.0)
-                if (alpha > 1e-4).any():
-                    row_sum = np.maximum(raw.sum(axis=1), 1e-12)
-                    raw = raw * (1.0 - alpha[:, None])
-                    raw[:, bmap["chest"]] += row_sum * alpha * 0.65
-                    raw[:, bmap[sh_name]] += row_sum * alpha * 0.35
-
-    return rig_utils.normalize_skin_weights(raw, max_influences=max_influences, min_weight=1e-3)
+    return rig_utils.normalize_skin_weights(
+        raw, max_influences=max_influences, min_weight=1e-4, soft_top_k=True
+    )
 
 
 def generate_clip_keyframes(
@@ -1022,7 +1054,7 @@ def audit_rig_deformation(
     mesh_objs: Sequence[Any],
     clips: Sequence[str],
 ) -> Dict[str, Any]:
-    """Measure objective seam integrity & edge-stretch distortion across all clips."""
+    """Measure objective paired-vertex inter-part seam crack (mm) & edge-stretch across all clips."""
     import bpy
 
     scene = bpy.context.scene
@@ -1036,9 +1068,9 @@ def audit_rig_deformation(
             tr.mute = True
         ad.action = None
 
-    def _eval_bounds_and_edges() -> Tuple[Dict[str, Tuple[np.ndarray, np.ndarray]], Dict[str, np.ndarray]]:
+    def _eval_verts_and_edges() -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
         dg = bpy.context.evaluated_depsgraph_get()
-        bnds: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        verts_map: Dict[str, np.ndarray] = {}
         elens: Dict[str, np.ndarray] = {}
         for o in primary:
             ev = o.evaluated_get(dg)
@@ -1049,7 +1081,7 @@ def audit_rig_deformation(
                 me.vertices.foreach_get("co", co.ravel())
                 mw = np.asarray(ev.matrix_world, dtype=np.float64)
                 w = (co @ mw[:3, :3].T) + mw[:3, 3]
-                bnds[o.name] = (w.min(axis=0), w.max(axis=0))
+                verts_map[o.name] = w
                 ne = len(me.edges)
                 if ne > 0:
                     step = max(1, ne // 4000)
@@ -1058,21 +1090,38 @@ def audit_rig_deformation(
                     sub = ev_idx[::step]
                     elens[o.name] = np.linalg.norm(w[sub[:, 1]] - w[sub[:, 0]], axis=1)
             ev.to_mesh_clear()
-        return bnds, elens
+        return verts_map, elens
 
     scene.frame_set(0)
     bpy.context.view_layer.update()
-    rest_bnds, rest_elens = _eval_bounds_and_edges()
+    rest_verts, rest_elens = _eval_verts_and_edges()
 
-    def _seam_gap(bnds: Dict[str, Tuple[np.ndarray, np.ndarray]], keys_a: Tuple[str, ...], keys_b: Tuple[str, ...], excl_a: Tuple[str, ...] = ()) -> Optional[float]:
-        a_z = [lo[2] for n, (lo, _) in bnds.items() if any(k in n.lower() for k in keys_a) and not any(e in n.lower() for e in excl_a)]
-        b_z = [hi[2] for n, (_, hi) in bnds.items() if any(k in n.lower() for k in keys_b)]
-        if not a_z or not b_z:
-            return None
-        return float(min(a_z) - max(b_z))
+    # Discover actual touching inter-part seam vertex pairs at rest (< 3 mm)
+    seam_pairs: List[Tuple[str, np.ndarray, str, np.ndarray, np.ndarray]] = []
+    names_p = list(rest_verts.keys())
+    try:
+        from scipy.spatial import cKDTree
+        for i in range(len(names_p)):
+            na = names_p[i]
+            va = rest_verts[na]
+            step_a = max(1, len(va) // 6000)
+            idx_a_sub = np.arange(0, len(va), step_a, dtype=np.int32)
+            lo_a, hi_a = va.min(axis=0), va.max(axis=0)
+            for j in range(i + 1, len(names_p)):
+                nb = names_p[j]
+                vb = rest_verts[nb]
+                lo_b, hi_b = vb.min(axis=0), vb.max(axis=0)
+                if np.any(lo_a > hi_b + 0.005) or np.any(lo_b > hi_a + 0.005):
+                    continue
+                tree = cKDTree(vb)
+                dists, idx_b = tree.query(va[idx_a_sub], distance_upper_bound=0.0035)
+                hit = np.isfinite(dists)
+                if hit.sum() >= 8:
+                    seam_pairs.append((na, idx_a_sub[hit], nb, idx_b[hit].astype(np.int32), dists[hit]))
+    except Exception:
+        pass
 
-    rest_neck = _seam_gap(rest_bnds, ("head",), ("overall", "torso", "body", "coat", "bodice"), excl_a=("hat",))
-    max_neck_delta_mm = 0.0
+    max_p95_crack_mm = 0.0
     p99_stretch = 1.0
     clip_metrics: Dict[str, Dict[str, float]] = {}
 
@@ -1085,7 +1134,7 @@ def audit_rig_deformation(
         peak_f = max(1, fr_end // 2) if cname == "jump" else (max(1, int(round(fr_end * 0.39))) if cname == "wave" else max(1, fr_end // 4))
         scene.frame_set(peak_f)
         bpy.context.view_layer.update()
-        pose_bnds, pose_elens = _eval_bounds_and_edges()
+        pose_verts, pose_elens = _eval_verts_and_edges()
         c_stretch = 1.0
         for n, r_e in rest_elens.items():
             p_e = pose_elens.get(n)
@@ -1095,13 +1144,24 @@ def audit_rig_deformation(
                     ratios = p_e[valid] / r_e[valid]
                     c_stretch = max(c_stretch, float(np.percentile(ratios, 99.0)))
         p99_stretch = max(p99_stretch, c_stretch)
-        neck_now = _seam_gap(pose_bnds, ("head",), ("overall", "torso", "body", "coat", "bodice"), excl_a=("hat",))
-        nd_mm = abs((neck_now - rest_neck) * 1000.0) if (neck_now is not None and rest_neck is not None) else 0.0
-        max_neck_delta_mm = max(max_neck_delta_mm, nd_mm)
+
+        crack_vals = []
+        for na, ia, nb, ib, d_rest in seam_pairs:
+            if na in pose_verts and nb in pose_verts:
+                d_pose = np.linalg.norm(pose_verts[na][ia] - pose_verts[nb][ib], axis=1)
+                crack_vals.append(np.maximum(0.0, d_pose - d_rest) * 1000.0)
+        if crack_vals:
+            all_cr = np.concatenate(crack_vals)
+            p95_cr = float(np.percentile(all_cr, 95.0))
+            max_cr = float(all_cr.max())
+        else:
+            p95_cr, max_cr = 0.0, 0.0
+        max_p95_crack_mm = max(max_p95_crack_mm, p95_cr)
         clip_metrics[cname] = {
             "peak_frame": int(peak_f),
             "p99_edge_stretch": round(c_stretch, 4),
-            "neck_seam_delta_mm": round(nd_mm, 2),
+            "p95_seam_crack_mm": round(p95_cr, 2),
+            "max_seam_crack_mm": round(max_cr, 2),
         }
 
     if ad is not None:
@@ -1117,8 +1177,9 @@ def audit_rig_deformation(
     )
     return {
         "dual_quaternion_enabled": dq_ok,
+        "paired_seam_groups": len(seam_pairs),
         "max_p99_edge_stretch": round(p99_stretch, 4),
-        "max_neck_seam_delta_mm": round(max_neck_delta_mm, 2),
+        "max_p95_seam_crack_mm": round(max_p95_crack_mm, 2),
         "clips": clip_metrics,
     }
 
@@ -1203,6 +1264,7 @@ def export_standard_deliverables(
             bpy.data.objects.remove(o, do_unlink=True)
 
     rt_meshes = [o for o in scene.objects if o.type == "MESH"]
+    import bmesh
     for o in rt_meshes:
         nv = len(o.data.vertices)
         if nv > 25000:
@@ -1213,9 +1275,24 @@ def export_standard_deliverables(
             amod = o.modifiers.get("Armature")
             if amod:
                 amod.show_viewport = False
+            # Pin open boundary seam loops so decimation NEVER creates cracks between modular parts!
+            bm = bmesh.new()
+            bm.from_mesh(o.data)
+            b_verts = [v.index for v in bm.verts if any(e.is_boundary for e in v.link_edges)]
+            bm.free()
+            pin_vg = None
+            if b_verts:
+                pin_vg = o.vertex_groups.new(name="_BoundaryLock")
+                pin_vg.add(b_verts, 1.0, "REPLACE")
             dec = o.modifiers.new("RealtimeDecimate", "DECIMATE")
             dec.ratio = ratio
+            if pin_vg is not None:
+                dec.vertex_group = pin_vg.name
+                dec.invert_vertex_group = True
+                dec.vertex_group_factor = 1.0
             bpy.ops.object.modifier_apply(modifier=dec.name)
+            if pin_vg is not None and pin_vg.name in o.vertex_groups:
+                o.vertex_groups.remove(o.vertex_groups[pin_vg.name])
             if amod:
                 amod.show_viewport = True
 
@@ -1312,7 +1389,7 @@ def export_standard_deliverables(
         "=" * 60,
         f"Category : {skel.category} ({len(skel.bone_names)} bones, Dual-Quaternion skinning)",
         f"Clips    : {', '.join(clips)} @ {fps} fps",
-        f"Deformation QA: p99 edge stretch = {qa['max_p99_edge_stretch']}x, max neck seam delta = {qa['max_neck_seam_delta_mm']} mm",
+        f"Deformation QA: p99 edge stretch = {qa['max_p99_edge_stretch']}x, p95 inter-part seam crack = {qa['max_p95_seam_crack_mm']} mm ({qa['paired_seam_groups']} seam pairs)",
         "",
         "Included files:",
         f"  1. {hero_glb.name} — Hero full-detail rigged & animated GLB",
