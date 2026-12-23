@@ -197,6 +197,22 @@ class DetailTests(unittest.TestCase):
             self.assertIn('"mode": "single_view"', proc.stdout)
             self.assertTrue(sheet_p.exists() and rep_p.exists())
 
+    def test_multiview_qa_rejects_wrong_colors_with_a_matching_outline(self):
+        ref, ren = self._make_sample_pair()
+        pixels = np.asarray(ren).copy()
+        pixels[(pixels < 250).any(axis=2)] = (190, 185, 180)  # a washed-out gray subject
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ref.save(t / "ref.png")
+            Image.fromarray(pixels).save(t / "gray.png")
+            command = [sys.executable, str(Path(__file__).with_name("multiview_qa.py")),
+                       str(t / "ref.png"), str(t / "gray.png"), str(t / "audit.png"), "--minimum", "0.90"]
+            proc = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Color difference", proc.stderr)
+            self.assertIn("color_shift", proc.stdout)
+            subprocess.run([*command, "--max-color-delta", "400"], capture_output=True, check=True)
+
     def test_multiview_qa_sheet_autocrop_cli(self):
         """multiview_qa.py --sheet must auto-crop a 2x2 sheet and score against renders."""
         ref, ren = self._make_sample_pair(200, 240)
@@ -753,6 +769,39 @@ link x.Color -> out.Surface
                 }
                 points = np.array([[-0.2, -0.1, 0.0], [0.2, 0.1, top]])
                 self.assertEqual(auto_rig.detect_category(points, list(bounds), bounds), expected)
+
+    def test_ears_are_told_apart_without_a_head_part(self):
+        for name, low, high, expected in (
+            ("human", 0.68, 0.80, "humanoid"), ("upright", 0.80, 1.00, "biped_ears"), ("floppy", 0.60, 0.89, "biped_ears"),
+        ):
+            with self.subTest(name):
+                bounds = {"Body": ((-0.2, -0.1, 0.0), (0.2, 0.1, 1.0)), "Ear_L": ((0.1, -0.02, low), (0.18, 0.02, high))}
+                points = np.array([[-0.2, -0.1, 0.0], [0.2, 0.1, 1.0]])
+                self.assertEqual(auto_rig.detect_category(points, list(bounds), bounds), expected)
+
+    def test_hip_joint_is_inside_the_top_of_the_legs(self):
+        bounds = {
+            "Head": ((-0.2, -0.1, 0.6), (0.2, 0.1, 1.0)),
+            "Trousers": ((-0.15, -0.1, 0.05), (0.15, 0.1, 0.35)),
+            "Boots": ((-0.15, -0.1, 0.0), (0.15, 0.1, 0.1)),
+        }
+        points = np.array([corner for pair in bounds.values() for corner in pair])
+
+        def joints(part_bounds):
+            skel = auto_rig.fit_skeleton(points, category="humanoid", part_bounds=part_bounds)
+            return [float(skel.heads[skel.bone_names.index(b), 2]) for b in ("foot_L", "shin_L", "thigh_L", "spine", "chest")]
+
+        found = joints(bounds)
+        self.assertEqual(found, sorted(found))
+        self.assertTrue(0.25 < found[2] < 0.35, found)
+        # "Legend" is not a leg, and boots that cover the legs hide where they start.
+        badge = {name: box for name, box in bounds.items() if name != "Trousers"}
+        self.assertEqual(joints({**badge, "Legend_Badge": ((-0.1, -0.1, 0.28), (0.1, 0.1, 0.32))}), joints(badge))
+        tall = joints({**bounds, "Boots": ((-0.15, -0.1, 0.0), (0.15, 0.1, 0.38))})
+        self.assertEqual(tall, sorted(tall))
+        # A leg warmer is not where a leg starts.
+        warmer = {"Head": bounds["Head"], "Boots": bounds["Boots"]}
+        self.assertEqual(joints({**warmer, "LegWarmer": ((-0.15, -0.1, 0.05), (0.15, 0.1, 0.2))}), joints(warmer))
 
     def test_skeleton_stays_centered_when_one_part_sticks_out_sideways(self):
         bounds = {

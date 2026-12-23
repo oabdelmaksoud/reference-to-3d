@@ -409,7 +409,9 @@ def quad_retopo_and_bake(
 
     # Blender rejects unsuitable meshes (non-manifold or inconsistent normals) by returning
     # CANCELLED with only a warning, and raises RuntimeError when the solver itself fails.
+    # Blender 4.2 returns FINISHED for those too, but leaves the mesh as it was.
     reason = "it must be manifold with consistent normals"
+    before = [tuple(v.co) for v in low_obj.data.vertices]
     try:
         status = bpy.ops.object.quadriflow_remesh(
             use_mesh_symmetry=False,
@@ -421,7 +423,8 @@ def quad_retopo_and_bake(
         )
     except RuntimeError as exc:
         status, reason = {"CANCELLED"}, str(exc).strip()
-    low_obj["retopo_method"] = "quadriflow" if "FINISHED" in status else "decimate"
+    is_remeshed = "FINISHED" in status and [tuple(v.co) for v in low_obj.data.vertices] != before
+    low_obj["retopo_method"] = "quadriflow" if is_remeshed else "decimate"
     if low_obj["retopo_method"] == "decimate":
         print(f"WARNING: QuadriFlow could not remesh {high_obj.name} ({reason}). "
               "Decimated instead, so the result is not a quad mesh.", file=sys.stderr)

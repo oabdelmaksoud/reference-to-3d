@@ -86,8 +86,28 @@ def _sample(idx: np.ndarray) -> np.ndarray:
     return idx[np.linspace(0, len(idx) - 1, min(len(idx), SAMPLES_PER_PIECE)).astype(int)]
 
 
+class PieceIndex(NamedTuple):
+    """Fast lookup of which piece is near a point."""
+    members: Dict[int, np.ndarray]
+    size: Dict[int, float]
+    tree: Any
+    polygon_piece: List[int]
+
+
+def index_pieces(surface: Surface, pieces: np.ndarray) -> PieceIndex:
+    from mathutils.bvhtree import BVHTree
+
+    members = members_by_piece(pieces)
+    return PieceIndex(
+        members,
+        {p: float(np.linalg.norm(np.ptp(surface.points[idx], axis=0))) for p, idx in members.items()},
+        BVHTree.FromPolygons(surface.points.tolist(), surface.polygons),
+        [int(pieces[p[0]]) for p in surface.polygons],
+    )
+
+
 def find_host_pieces(
-    surface: Surface, welded: np.ndarray, pieces: np.ndarray, candidates: Sequence[int],
+    surface: Surface, welded: np.ndarray, index: PieceIndex, candidates: Sequence[int],
     would_crack: Callable[[np.ndarray, int], np.ndarray], reach: float,
 ) -> Iterator[Tuple[int, int]]:
     """Yield ``(piece, host)`` for candidates lying on, or sewn to, a larger piece.
@@ -99,12 +119,7 @@ def find_host_pieces(
     """
     if not candidates or not surface.polygons:
         return
-    from mathutils.bvhtree import BVHTree
-
-    members = members_by_piece(pieces)
-    size = {p: float(np.linalg.norm(np.ptp(surface.points[idx], axis=0))) for p, idx in members.items()}
-    tree = BVHTree.FromPolygons(surface.points.tolist(), surface.polygons)
-    polygon_piece = [int(pieces[p[0]]) for p in surface.polygons]
+    members, size, tree, polygon_piece = index
     open_edge = _open_edge_points(surface, welded)
 
     def main_neighbour(piece: int, idx: np.ndarray, needed: float) -> Tuple[int, List[int]]:
@@ -140,6 +155,39 @@ def find_host_pieces(
         sample = _sample(rim)
         host, touching = main_neighbour(piece, sample, SEWN_EDGE_SHARE)
         if touching and would_crack(np.array(touching), host).sum() > SEWN_EDGE_SHARE * len(sample):
+            yield piece, host
+
+
+def _distance_to_segments(point: np.ndarray, heads: np.ndarray, tails: np.ndarray) -> float:
+    along = tails - heads
+    t = np.clip(((point - heads) * along).sum(axis=1) / np.maximum((along ** 2).sum(axis=1), 1e-12), 0.0, 1.0)
+    return float(np.linalg.norm(point - heads - t[:, None] * along, axis=1).min())
+
+
+def find_pieces_on_body(
+    surface: Surface, index: PieceIndex, separate: Sequence[int],
+    heads: np.ndarray, tails: np.ndarray, reach: float,
+) -> Iterator[Tuple[int, int]]:
+    """Yield ``(piece, host)`` for separate pieces that sit on the body instead of being part of a limb.
+
+    ``separate`` lists the pieces off the midline, and ``heads`` and ``tails`` the limb bones. A sleeve,
+    mitt or boot surrounds its bone. A pocket does not, and the body is the nearest larger piece to it.
+    """
+    members, size, tree, polygon_piece = index
+    limb_pieces = set(separate)
+    for piece in separate:
+        points = surface.points[members[piece]]
+        middle = 0.5 * (points.min(axis=0) + points.max(axis=0))
+        if _distance_to_segments(middle, heads, tails) <= 0.5 * size[piece]:
+            continue
+        gaps: Dict[int, float] = {}
+        for point in points[_sample(np.arange(len(points)))].tolist():
+            for hit in tree.find_nearest_range(point, reach):
+                p = polygon_piece[hit[2]]
+                if size[p] > size[piece]:
+                    gaps[p] = min(hit[3], gaps.get(p, reach))
+        host = min(gaps, key=gaps.get, default=None)
+        if host is not None and host not in limb_pieces:
             yield piece, host
 
 

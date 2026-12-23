@@ -25,6 +25,9 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+# Largest accepted distance between the mean RGB colors of the subject in the reference and the
+# render (0-441). Good matches stay under about 40, and lighting alone can add some 50.
+MAX_COLOR_DELTA = 100.0
 
 
 def _largest_component(mask):
@@ -476,6 +479,7 @@ def audit_views(pairs, output_png, report_json=None):
         iou, cdelta, diff_im = compare_pair(ref_im, ren_im, ref_mask=m_ref_raw)
         hints = diagnose_differences(m_ref_raw, m_ren_raw)
         lookdev = texture_and_contrast_metrics(ref_im, ren_im, m_ref_raw, m_ren_raw)
+        color_warnings = [f"color_shift (delta={cdelta:.0f})"] if cdelta > MAX_COLOR_DELTA else []
         mark_ref, warn_ref = silhouette_marks(m_ref_raw)
         mark_ren, warn_ren = silhouette_marks(m_ren_raw)
         results.append(dict(
@@ -485,7 +489,7 @@ def audit_views(pairs, output_png, report_json=None):
             texture_energy_ratio=lookdev["texture_energy_ratio"],
             contrast_ratio=lookdev["contrast_ratio"],
             diagnostics=hints,
-            warnings=sorted(set(warn_ref + warn_ren + lookdev["lookdev_warnings"])),
+            warnings=sorted(set(warn_ref + warn_ren + lookdev["lookdev_warnings"] + color_warnings)),
         ))
 
         col, row = idx % cols, idx // cols
@@ -501,7 +505,7 @@ def audit_views(pairs, output_png, report_json=None):
             sheet.paste(panel, (box_x, box_y))
         sheet.paste(diff_im.resize((104, 104), Image.NEAREST), (ox + 356, oy + 92))
         draw.text((ox + 8, oy + 8), f"{label} | IoU: {iou:.3f} | dRGB: {cdelta:.1f}", fill=(30, 30, 30))
-        sub_notes = hints[:2] + lookdev["lookdev_warnings"][:1]
+        sub_notes = color_warnings + hints[:2] + lookdev["lookdev_warnings"][:1]
         if sub_notes:
             draw.text((ox + 8, oy + 272), " | ".join(sub_notes)[:68], fill=(165, 62, 28))
 
@@ -516,6 +520,7 @@ def audit_views(pairs, output_png, report_json=None):
         view_count=len(results),
         mean_iou=round(mean_iou, 5),
         min_iou=round(min_iou, 5),
+        max_color_delta_rgb=max((r["color_delta_rgb"] for r in results), default=0.0),
         mean_texture_energy_ratio=round(mean_tex, 4),
         mean_contrast_ratio=round(mean_con, 4),
         views=results,
@@ -566,6 +571,8 @@ if __name__ == "__main__":
     cli.add_argument("--minimum", type=float, default=0.75, help="Minimum required mean IoU")
     cli.add_argument("--min-texture-ratio", type=float, default=0.0,
                      help="Optional minimum interior texture-energy ratio vs reference (e.g. 0.62 to block flat plastic)")
+    cli.add_argument("--max-color-delta", type=float, default=MAX_COLOR_DELTA,
+                     help="Largest accepted mean RGB color distance in any view (default: %(default)s)")
     cli.add_argument("--report", type=Path, default=None, help="Optional JSON metrics report path")
     args = cli.parse_args()
 
@@ -603,4 +610,8 @@ if __name__ == "__main__":
         raise SystemExit(
             f"Mean texture energy ratio {summary['mean_texture_energy_ratio']:.4f} "
             f"below minimum {args.min_texture_ratio:.4f} (flat plastic render)"
+        )
+    if summary["max_color_delta_rgb"] > args.max_color_delta:
+        raise SystemExit(
+            f"Color difference {summary['max_color_delta_rgb']:.1f} above maximum {args.max_color_delta:.1f}"
         )

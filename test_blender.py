@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bpy
 import numpy as np
+from mathutils import Vector
 
 import auto_rig
 
@@ -322,6 +323,60 @@ class LimbSkinning(BlenderCase):
                     report = auto_rig.audit_rig_deformation(arm, [leg], clips)
                     self.assertLess(report["max_p99_edge_stretch"], 1.6, leg.name)
                     self.assertLess(self.limb_weights(leg, skel, f"leg_{other}").max(), 0.01, leg.name)
+
+    def test_running_does_not_tear_the_torso_between_the_legs(self):
+        torso = self.body()["Torso"]
+        arm, _, clips = auto_rig.build_rig_and_animations_in_blender(
+            [o for o in bpy.data.objects if o.type == "MESH"], category="humanoid", clips=["walk", "run"])
+        self.assertLess(auto_rig.audit_rig_deformation(arm, [torso], clips)["max_p99_edge_stretch"], 2.0)
+
+    def test_every_pose_stays_inside_the_preview_picture(self):
+        from bpy_extras.object_utils import world_to_camera_view
+        parts = list(self.body().values())
+        for part in parts:  # a doll jumps high for its size
+            part.location, part.scale = part.location * 0.25, part.scale * 0.25
+        bpy.context.view_layer.update()
+        arm, _, clips = auto_rig.build_rig_and_animations_in_blender(parts, category="humanoid", clips=["idle", "jump"])
+        with tempfile.TemporaryDirectory() as tmp:
+            auto_rig.render_pose_preview_sheet(arm, parts, clips, Path(tmp) / "poses.png", size=48, samples=1)
+        scene = bpy.context.scene
+        for track in arm.animation_data.nla_tracks:
+            track.mute = True
+        arm.animation_data.action = bpy.data.actions["jump"]
+        for frame in range(int(bpy.data.actions["jump"].frame_range[1]) + 1):
+            scene.frame_set(frame)
+            graph = bpy.context.evaluated_depsgraph_get()
+            for obj in parts:
+                posed = obj.evaluated_get(graph)
+                for corner in posed.bound_box:
+                    x, y, _ = world_to_camera_view(scene, scene.camera, posed.matrix_world @ Vector(corner))
+                    self.assertTrue(0.0 < x < 1.0 and 0.0 < y < 1.0, (frame, obj.name, x, y))
+
+    def test_side_pocket_stays_on_the_torso(self):
+        for mode in ("capsule", "heat"):
+            with self.subTest(mode=mode):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                self.check_side_pocket(mode)
+
+    def check_side_pocket(self, mode):
+        parts = self.body()
+        torso, pocket = parts["Torso"], add_ellipsoid("Side_Pocket", (0.21, -0.1, 0.95), (0.04, 0.04, 0.05))
+        points = [np.array([o.matrix_world @ v.co for v in o.data.vertices]) for o in (pocket, torso)]
+        distance = np.linalg.norm(points[0][:, None] - points[1][None], axis=2)
+        closest = np.unravel_index(distance.argmin(), distance.shape)
+        arm, _, clips = auto_rig.build_rig_and_animations_in_blender(
+            [*parts.values(), pocket], category="humanoid", clips=["walk", "run", "wave"], skinning_mode=mode)
+        for track in arm.animation_data.nla_tracks:
+            track.mute = True
+        for clip in clips:
+            arm.animation_data.action = bpy.data.actions[clip]
+            for frame in range(0, int(bpy.data.actions[clip].frame_range[1]) + 1, 3):
+                bpy.context.scene.frame_set(frame)
+                graph = bpy.context.evaluated_depsgraph_get()
+                on_pocket, on_torso = (
+                    posed.matrix_world @ posed.data.vertices[int(i)].co
+                    for posed, i in zip((pocket.evaluated_get(graph), torso.evaluated_get(graph)), closest))
+                self.assertLess((on_pocket - on_torso).length, distance.min() + 0.005, (clip, frame))
 
     def test_box_torso_follows_both_sides_equally(self):
         # The box has no vertex near the midline, but it still spans both sides.

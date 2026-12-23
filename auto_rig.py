@@ -28,7 +28,7 @@ import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -73,23 +73,37 @@ TORSO_PARTS = ("overall", "torso", "body", "coat", "bodice", "dungaree")
 SLEEVE_PARTS = ("sleeve", "arm")
 HAND_PARTS = ("mitt", "glove", "hand")
 BOOT_PARTS = ("boot", "shoe", "foot", "feet")
+LEG_PARTS = ("leg", "legging", "thigh", "trouser", "pants", "shorts", "jeans")  # whole words
+# The hip joint sits this far down the legs, as a share of their length. Legs that end below
+# LEG_TOP_MIN of the figure are leg warmers or patches and say nothing about the hips.
+HIP_DEPTH = 0.15
+LEG_TOP_MIN = 0.25
 # An ear is an animal's if its top is at least this far up the head, or if it is at least this long,
 # both in head heights. Human ears end near the brow and are about a third of the head.
 ANIMAL_EAR_TOP = 0.70
 ANIMAL_EAR_LENGTH = 0.50
 
 
+def _names_part(name: str, words: Sequence[str]) -> bool:
+    """Tell whether a part name contains one of these as a whole word, as in "LeftLeg" or "Ears.001"."""
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", name).lower()
+    return bool(re.search(rf"(?<![a-z])(left|right)?({'|'.join(words)})s?(?![a-z])", spaced))
+
+
 def _has_animal_ears(part_names: Sequence[str], part_bounds: Optional[PartBounds]) -> bool:
     """Tell whether a part named "ear" (as a word, so not "Gear") is an animal's ear.
 
-    Without the bounds of the ears and the head to compare, any ear counts as an animal's.
+    Without a head part, an ear that ends less than its own length below the top of the figure counts
+    as an animal's. Without the bounds of the ears, any ear does.
     """
-    ears = [n for n in part_names
-            if re.search(r"(?<![a-z])(left|right)?ears?(?![a-z])", re.sub(r"(?<=[a-z])(?=[A-Z])", "_", n).lower())]
+    ears = [n for n in part_names if _names_part(n, ("ear",))]
     boxes = [part_bounds[n] for n in ears if n in (part_bounds or {})]
     head = _match_bounds(part_bounds or {}, ("head",), exclude=("hat",))
-    if not boxes or head is None:
+    if not boxes:
         return bool(ears)
+    if head is None:
+        top = max(float(high[2]) for _, high in part_bounds.values())
+        return any(top - float(high[2]) < float(high[2]) - float(low[2]) for low, high in boxes)
     bottom, height = float(head[0][2]), max(float(head[1][2] - head[0][2]), 1e-9)
     return any(
         float(high[2]) >= bottom + ANIMAL_EAR_TOP * height
@@ -291,6 +305,16 @@ def fit_skeleton(
                 z_neck = float(b_head[0][2])
                 z_head = z_neck + hz * 0.04
 
+            b_leg = _match_bounds({n: b for n, b in part_bounds.items() if _names_part(n, LEG_PARTS)}, LEG_PARTS)
+            if b_leg is not None and float(b_leg[1][2]) > z0 + LEG_TOP_MIN * hz:
+                # Legs swing from their own top. A joint above it drags the crotch and torso along.
+                z_joint = float(b_leg[1][2]) - HIP_DEPTH * float(b_leg[1][2] - b_leg[0][2])
+                boot_top = float(b_boot[1][2]) if b_boot is not None else z_ankle
+                if boot_top + 0.05 * hz < z_joint < z_hips:  # tall boots can hide where the legs start
+                    z_hips = z_joint
+                    z_spine = 0.5 * (z_hips + z_chest)
+                    z_knee = min(z_knee, 0.5 * (z_hips + z_ankle))
+
             if b_sleeve is not None:
                 sl_lo, sl_hi = b_sleeve
                 z_sh = float(sl_hi[2]) - 0.24 * float(sl_hi[2] - sl_lo[2])
@@ -477,6 +501,8 @@ MIDLINE_BLEND = 0.055
 MIDLINE_OVERLAP = 0.10
 # How close, in skeleton sizes, a patch or panel must be to a surface to move with it.
 HOST_REACH = 0.004
+# How close a pocket or holster must be to the body to move with it instead of the nearest limb.
+BODY_REACH = 0.02
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
@@ -712,6 +738,10 @@ def compute_capsule_skin_weights(
         is_leg = np.array([reg.startswith("leg_") for reg in skel.regions])
         leg_side = raw.astype(np.float64) * ~is_arm
         arm_side = raw * np.where(is_leg[None, :], leg_kept[:, None], 1.0)
+        # A mitt or cuff beside the hips belongs to the arm, so the hips and lower spine do not pull it.
+        # The small rest keeps a bone for points that no arm bone reaches.
+        for bone in ("hips", "spine"):
+            arm_side[:, bmap[bone]] *= np.maximum(1.0 - np.maximum(hold[:, 0], 0.0), 1e-6)
         leg_side /= np.maximum(leg_side.sum(axis=1, keepdims=True), 1e-30)
         arm_side /= np.maximum(arm_side.sum(axis=1, keepdims=True), 1e-30)
         raw = ((1.0 - share[:, None]) * leg_side + share[:, None] * arm_side).astype(np.float32)
@@ -783,6 +813,7 @@ def compute_heat_diffusion_skin_weights(
     part_hint: str = "",
     falloff_power: float = 3.2,
     hold: Optional[np.ndarray] = None,
+    places: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Compute topology-aware surface Laplacian heat-diffusion skinning weights (N, B).
 
@@ -797,6 +828,7 @@ def compute_heat_diffusion_skin_weights(
     (e.g., an arm hanging beside a coat skirt or satchel). Uses
     ``scipy.sparse.linalg.spsolve`` when SciPy is installed and falls back to a
     deterministic pure-NumPy Jacobi/CG solver otherwise.
+    ``places`` are the points at which the bone prior is taken, by default the vertices.
     """
     pts = np.asarray(vertices, dtype=np.float64)
     f = np.asarray(faces, dtype=np.int32)
@@ -806,7 +838,7 @@ def compute_heat_diffusion_skin_weights(
         return np.zeros((0, n_b), dtype=np.float32)
 
     prior = compute_capsule_skin_weights(
-        pts, skel, falloff_power=falloff_power, max_influences=n_b, part_hint=part_hint,
+        pts if places is None else places, skel, falloff_power=falloff_power, max_influences=n_b, part_hint=part_hint,
         hold=hold,
     ).astype(np.float64)
     if len(f) == 0:
@@ -1559,30 +1591,38 @@ def _key_bone(pb: Any, keys: Sequence[Tuple[int, Any, Any]], category: str) -> N
         pb.keyframe_insert(data_path="rotation_euler", frame=fr)
 
 
-def _choose_limbs_per_mesh(meshes: Sequence[Any], primary: Sequence[Any], skel: SkeletonSpec) -> Dict[str, np.ndarray]:
-    """Return :func:`choose_piece_limbs` per mesh name.
+def _choose_limbs_per_mesh(
+    meshes: Sequence[Any], primary: Sequence[Any], skel: SkeletonSpec
+) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """Return, per mesh name, :func:`choose_piece_limbs` and the places to weight its points at.
 
-    Patches, stitches and sewn-on panels copy the surface they sit on, and fibers the one they grow from.
+    Patches, stitches and sewn-on panels copy the hold of the surface they sit on, and fibers that of
+    the one they grow from. The places are the points themselves, except for a pocket or holster: it is
+    weighted at the nearest points of the body, so it moves exactly as the body does there.
     """
     surface = surface_pieces.merge_surface(primary)
     scale = _skeleton_scale(skel)
     welded = surface_pieces.weld_by_position(surface.points, 1e-5 * scale)
     pieces = surface_pieces.connected_pieces(welded, surface.edges)
     hold = choose_piece_limbs(surface.points, pieces, skel, welded, surface.edges)
+    places = surface.points.copy()
     if skel.category in ("humanoid", "biped_ears"):
         vx = surface.points[:, 0] - float(skel.heads[0, 0])
         nearness = _leg_distance_share(vx, _point_to_segment_dist2(surface.points, skel.heads, skel.tails), skel)
         members = surface_pieces.members_by_piece(pieces)
         trees: Dict[int, Any] = {}
 
+        def nearest_on_host(host: int, idx: np.ndarray) -> np.ndarray:
+            if host not in trees:
+                trees[host] = surface_pieces.point_tree(surface.points[members[host]])
+            return members[host][[trees[host].find(p)[1] for p in surface.points[idx].tolist()]]
+
         def hold_of_host(host: int, idx: np.ndarray) -> np.ndarray:
             """Return the host's hold where it is nearest to each of these points."""
             on_host = members[host]
             if not np.ptp(hold[on_host], axis=0).any():
                 return np.tile(hold[on_host[0]], (len(idx), 1))
-            if host not in trees:
-                trees[host] = surface_pieces.point_tree(surface.points[on_host])
-            return hold[on_host[[trees[host].find(p)[1] for p in surface.points[idx].tolist()]]]
+            return hold[nearest_on_host(host, idx)]
 
         def would_crack(idx: np.ndarray, host: int) -> np.ndarray:
             own, other = (_arm_share(vx[idx], nearness[idx], h, skel) for h in (hold[idx], hold_of_host(host, idx)))
@@ -1590,19 +1630,38 @@ def _choose_limbs_per_mesh(meshes: Sequence[Any], primary: Sequence[Any], skel: 
 
         separate = [p for p, idx in members.items()
                     if (vx[idx].min() > 0.0 or vx[idx].max() < 0.0) and np.abs(vx[idx]).min() > MIDLINE_BLEND * scale]
+        index = surface_pieces.index_pieces(surface, pieces) if separate and surface.polygons else None
+        hosted: Set[int] = set()
         for piece, host in surface_pieces.find_host_pieces(
-            surface, welded, pieces, separate, would_crack, HOST_REACH * scale
-        ):
+            surface, welded, index, separate, would_crack, HOST_REACH * scale
+        ) if index else ():
             hold[members[piece]] = hold_of_host(host, members[piece])
+            hosted.add(piece)
+
+        # A pocket or holster on the body can be nearest to an arm or leg without being part of it.
+        limb_bones = [i for i, region in enumerate(skel.regions) if region.startswith(("arm_", "leg_"))]
+        for piece, host in surface_pieces.find_pieces_on_body(
+            surface, index, separate, skel.heads[limb_bones], skel.tails[limb_bones], BODY_REACH * scale
+        ) if index else ():
+            if piece in hosted:  # already moves with the surface it lies on
+                continue
+            on_body = nearest_on_host(host, members[piece])
+            hold[members[piece]] = hold[on_body]
+            places[members[piece]] = surface.points[on_body]
 
     spans = {o.name: slice(int(a), int(b)) for o, a, b in zip(primary, surface.starts, surface.starts[1:])}
-    holds = {name: hold[span] for name, span in spans.items()}
+    choices = {name: (hold[span], places[span]) for name, span in spans.items()}
     for o in meshes:
-        if o.name not in holds and len(o.data.vertices):
+        if o.name not in choices and len(o.data.vertices):
             host = spans.get(re.sub(r"[._]?(wool_?)?fibers.*$", "", o.name, flags=re.IGNORECASE), slice(0, len(hold)))
-            near = surface_pieces.nearest_point_on(surface, surface_pieces.world_points(o), host, 0.03 * scale)
-            holds[o.name] = np.where(near[:, None] >= 0, hold[near], 0.0)
-    return holds
+            points = surface_pieces.world_points(o)
+            near = surface_pieces.nearest_point_on(surface, points, host, 0.03 * scale)
+            on_pocket = (near >= 0) & (places[near] != surface.points[near]).any(axis=1)
+            choices[o.name] = (
+                np.where(near[:, None] >= 0, hold[near], 0.0),
+                np.where(on_pocket[:, None], places[near], points),
+            )
+    return choices
 
 
 def build_rig_and_animations_in_blender(
@@ -1648,7 +1707,7 @@ def build_rig_and_animations_in_blender(
         part_bounds=part_bounds,
     )
     clip_list = list(clips) if clips else list(DEFAULT_CLIPS[skel.category])
-    holds = _choose_limbs_per_mesh(meshes, primary, skel)
+    limb_choices = _choose_limbs_per_mesh(meshes, primary, skel)
 
     # Build exact Blender ARMATURE using fitted heads & tails
     arm_data = bpy.data.armatures.new(rig_name)
@@ -1695,14 +1754,16 @@ def build_rig_and_animations_in_blender(
             continue
         co = np.empty((nv, 3), dtype=np.float64)
         o.data.vertices.foreach_get("co", co.ravel())
+        hold, places = limb_choices[o.name]
         if skinning_mode == "heat" and not _is_fiber_object(o.name) and len(o.data.polygons) > 0:
             o.data.calc_loop_triangles()
             n_tri = len(o.data.loop_triangles)
             tri_idx = np.empty((n_tri, 3), dtype=np.int32)
             o.data.loop_triangles.foreach_get("vertices", tri_idx.ravel())
-            w = compute_heat_diffusion_skin_weights(co, tri_idx, skel, part_hint=o.name, hold=holds.get(o.name))
+            w = compute_heat_diffusion_skin_weights(
+                co, tri_idx, skel, part_hint=o.name, hold=hold, places=places)
         else:
-            w = compute_capsule_skin_weights(co, skel, part_hint=o.name, hold=holds.get(o.name))
+            w = compute_capsule_skin_weights(places, skel, part_hint=o.name, hold=hold)
         mod = rig_utils.bind_skin_weights(o, arm_obj, w, skel.bone_names, max_influences=4)
         # Dual-Quaternion skinning eliminates candy-wrapper joint collapse & preserves plush volume!
         mod.use_deform_preserve_volume = True
@@ -1751,6 +1812,38 @@ def build_rig_and_animations_in_blender(
         scene.frame_end = int(bpy.data.actions[created_clips[0]].frame_range[1])
 
     return arm_obj, skel, created_clips
+
+
+def _fit_camera_to_clips(cam: Any, arm_obj: Any, mesh_objs: Sequence[Any], clips: Sequence[str]) -> None:
+    """Move the camera along its view so that every pose of every clip stays in the picture."""
+    import bpy
+    from mathutils import Vector
+
+    frames_per_clip, margin = 8, 0.10
+    scene = bpy.context.scene
+    corners: List[Any] = []
+    for clip in clips:
+        action = bpy.data.actions.get(clip)
+        if action is None:
+            continue
+        arm_obj.animation_data.action = action
+        start, end = action.frame_range
+        for frame in sorted({int(round(f)) for f in np.linspace(start, end, frames_per_clip + 1)}):
+            _reset_pose(arm_obj)
+            scene.frame_set(frame)
+            graph = bpy.context.evaluated_depsgraph_get()
+            for obj in mesh_objs:
+                if obj.type == "MESH":
+                    posed = obj.evaluated_get(graph)
+                    corners.extend(posed.matrix_world @ Vector(c) for c in posed.bound_box)
+    if not corners:
+        return
+    graph = bpy.context.evaluated_depsgraph_get()
+    location, _ = cam.camera_fit_coords(graph, [x for corner in corners for x in corner])
+    middle = sum(corners, Vector()) / len(corners)
+    backward = cam.matrix_world.to_quaternion() @ Vector((0.0, 0.0, 1.0))
+    cam.location = location + backward * margin * (location - middle).length
+    bpy.context.view_layer.update()
 
 
 def render_pose_preview_sheet(
@@ -1838,6 +1931,8 @@ def render_pose_preview_sheet(
     cam = scene.camera = bpy.context.object
     cam.data.lens = 58.0
     _aim(cam, center)
+    bpy.context.view_layer.update()
+    _fit_camera_to_clips(cam, arm_obj, mesh_objs, clips)
 
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2296,6 +2391,7 @@ def export_standard_deliverables(
         if ad is not None:
             for tr in ad.nla_tracks:
                 tr.mute = True
+        _fit_camera_to_clips(scene.camera, arm_obj, rt_meshes, clips)
         f_idx = 0
         for cname in clips:
             act = bpy.data.actions.get(cname)
