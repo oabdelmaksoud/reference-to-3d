@@ -11,6 +11,9 @@ import sections
 import surfaces
 import multiview_qa
 import pack_swatch
+import shader_dsl
+import segment_parts
+import rig_utils
 
 
 class DetailTests(unittest.TestCase):
@@ -447,6 +450,167 @@ class DetailTests(unittest.TestCase):
         self.assertLess(metrics["texture_energy_ratio"], 0.15)
         self.assertTrue(any("flat_texture" in w for w in metrics["lookdev_warnings"]),
                         f"Expected flat_texture warning, got {metrics}")
+
+    def test_shader_dsl_parse_validate_roundtrip_and_presets(self):
+        """Verify ShaderAgent-compatible DSL parsing, validation, round-trip, and presets."""
+        # All built-in presets must parse and validate cleanly without Blender
+        for name in sorted(shader_dsl.PRESETS):
+            g = shader_dsl.preset(name)
+            self.assertGreater(len(g.nodes), 2)
+            self.assertGreater(len(g.links), 1)
+            # Round-trip DSL -> ShaderGraph -> DSL -> ShaderGraph
+            g2 = shader_dsl.ShaderGraph.from_dsl(g.to_dsl())
+            self.assertEqual(set(g.nodes.keys()), set(g2.nodes.keys()))
+            self.assertEqual(len(g.links), len(g2.links))
+            # Subgraph renaming preserves validity
+            gr = g.rename("coat_")
+            self.assertEqual(gr.validate(), [])
+            self.assertTrue(all(nid.startswith("coat_") for nid in gr.nodes))
+
+        # Tunable parameter collection skips linked inputs
+        g_jade = shader_dsl.preset("translucent_jade")
+        tunable = {(p.node_id, p.name) for p in g_jade.collect_tunable_params()}
+        self.assertIn(("bsdf", "Roughness"), tunable)
+        self.assertNotIn(("bsdf", "Base Color"), tunable)
+
+        # Unbalanced quote comment stripping stays O(n) (no regex catastrophic backtracking)
+        evil = 'in Label="' + ("a" * 5000) + " # not a comment"
+        self.assertEqual(shader_dsl._strip_comment(evil), evil)
+        self.assertEqual(shader_dsl._strip_comment("in Scale=5.0 # trailing").strip(), "in Scale=5.0")
+
+        # Static validator must catch cycles, dangling nodes, and unknown Blender node types
+        bad_cycle = """
+node a ShaderNodeMath
+node b ShaderNodeMath
+node out ShaderNodeOutputMaterial
+link a.Value -> b.Value
+link b.Value -> a.Value
+link b.Value -> out.Surface
+"""
+        ok, errs = shader_dsl.validate_dsl(bad_cycle)
+        self.assertFalse(ok)
+        self.assertTrue(any("Cycle" in e for e in errs))
+
+        bad_dangling = """
+node n1 ShaderNodeTexNoise
+node bsdf ShaderNodeBsdfPrincipled
+node out ShaderNodeOutputMaterial
+link bsdf.BSDF -> out.Surface
+"""
+        ok, errs = shader_dsl.validate_dsl(bad_dangling)
+        self.assertFalse(ok)
+        self.assertTrue(any("Dangling" in e for e in errs))
+
+        bad_type = """
+node x ShaderNodeDoesNotExist
+node out ShaderNodeOutputMaterial
+link x.Color -> out.Surface
+"""
+        ok, errs = shader_dsl.validate_dsl(bad_type)
+        self.assertFalse(ok)
+        self.assertTrue(any("Unknown Blender shader node type" in e for e in errs))
+
+    def test_segment_parts_backprojection_and_label_completion(self):
+        """Verify multi-view 2D-mask-to-3D-face visibility voting, island pruning, and flood-fill."""
+        # Create a 2-part subdivided vertical quad strip (bottom half = part 1, top half = part 2)
+        # facing -Y toward a front camera at (0, -2.5, 0.5) looking along +Y.
+        xs = np.linspace(-0.3, 0.3, 9)
+        zs = np.linspace(0.0, 1.0, 13)
+        xx, zz = np.meshgrid(xs, zs)
+        yy = np.zeros_like(xx)
+        pts_grid = np.stack([xx, yy, zz], axis=-1)
+        verts, faces, _ = detail.grid(pts_grid, (1.0, 1.0))
+        # Ensure normals point toward -Y (camera side)
+        a, b, c = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+        if float(np.cross(b - a, c - a)[:, 1].mean()) > 0:
+            faces = faces[:, [0, 2, 1]]
+
+        # OpenGL/Blender camera at (0, -2.5, 0.5) looking toward (0, 0, 0.5):
+        # cam +X = world +X, cam +Y = world +Z, cam -Z = world +Y => cam +Z = world -Y
+        c2w = np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, -2.5],
+            [0.0, 1.0, 0.0, 0.5],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)[None, :, :]
+
+        H = W = 256
+        fovy = 40.0
+        # Synthetic depth map = exact distance 2.5 m across the strip
+        depths = np.full((1, H, W), 2.5, dtype=np.float64)
+        # Synthetic 2D mask: top image half (row < H/2, z > 0.5) = part 2, bottom half = part 1
+        masks = np.ones((1, H, W), dtype=np.int32)
+        masks[0, :H // 2, :] = 2
+
+        raw_labels = segment_parts.backproject_2d_masks_to_faces(
+            verts, faces, masks, depths, c2w, fovy_deg=fovy, samples_per_face=3, depth_tol=0.05
+        )
+        face_z = verts[faces].mean(axis=1)[:, 2]
+        self.assertTrue((raw_labels[face_z < 0.44] == 1).all())
+        self.assertTrue((raw_labels[face_z > 0.56] == 2).all())
+
+        # Inject a tiny 1-face noise island (label 9) and an unlabeled occluded strip (label 0)
+        noisy = raw_labels.copy()
+        low_idx = np.flatnonzero(face_z < 0.20)
+        noisy[low_idx[0]] = 9
+        noisy[low_idx[1:5]] = 0
+        cleaned = segment_parts.complete_face_labels(
+            noisy, verts, faces, min_component_ratio=0.05, adjacent_iters=32
+        )
+        self.assertNotIn(9, set(cleaned.tolist()), "Tiny 1-face noise island should be pruned")
+        self.assertNotIn(0, set(cleaned.tolist()), "Occluded unlabeled faces should be filled")
+        self.assertTrue((cleaned[low_idx] == 1).all())
+
+    def test_rig_utils_umeyama_skin_weights_and_worker(self):
+        """Verify exact Umeyama alignment, glTF top-4 skin-weight hygiene, and stdlib HTTP worker."""
+        rng = np.random.default_rng(7)
+        src = rng.normal(size=(64, 3))
+        # Known rigid rotation + scale 1.75 + translation
+        ang = np.deg2rad(37.0)
+        R_true = np.array([
+            [np.cos(ang), -np.sin(ang), 0.0],
+            [np.sin(ang),  np.cos(ang), 0.0],
+            [0.0,          0.0,         1.0],
+        ])
+        t_true = np.array([0.4, -1.2, 0.85])
+        s_true = 1.75
+        tgt = (s_true * (src @ R_true.T)) + t_true
+
+        T_est = rig_utils.umeyama_similarity(src, tgt)
+        aligned = rig_utils.apply_transform(src, T_est)
+        self.assertLess(float(np.abs(aligned - tgt).max()), 1e-10)
+
+        # PCA fallback for mismatched point counts returns valid finite 4x4 transform
+        T_pca = rig_utils.estimate_similarity_transform(src, tgt[:50])
+        self.assertEqual(T_pca.shape, (4, 4))
+        self.assertTrue(np.isfinite(T_pca).all())
+
+        # glTF top-4 skin-weight normalization + zero-row root fallback
+        raw_w = np.array([
+            [0.5, 0.3, 0.15, 0.04, 0.008, 0.0002],
+            [0.0, 0.0, 0.0,  0.0,  0.0,   0.0],
+        ], dtype=np.float32)
+        nw = rig_utils.normalize_skin_weights(raw_w, max_influences=4, min_weight=1e-3)
+        self.assertTrue(np.allclose(nw.sum(axis=1), 1.0, atol=1e-6))
+        self.assertLessEqual(int((nw[0] > 0).sum()), 4)
+        self.assertAlmostEqual(float(nw[1, 0]), 1.0, places=6)
+
+        # Persistent stdlib HTTP worker round-trip (ping -> call -> shutdown)
+        import threading
+        srv = rig_utils.BlenderWorkerServer(host="127.0.0.1", port=0)
+        srv.register("double", lambda payload: {"value": payload["x"] * 2})
+        host, port = srv.start_http()
+        loop_t = threading.Thread(target=srv.serve_main_loop, daemon=True)
+        loop_t.start()
+        client = rig_utils.BlenderWorkerClient(host=host, port=port, timeout=10.0)
+        pong = client.ping()
+        self.assertEqual(pong["status"], "ok")
+        self.assertIn("double", pong["ops"])
+        res = client.call("double", {"x": 21})
+        self.assertEqual(res["result"]["value"], 42)
+        sd = client.shutdown()
+        self.assertEqual(sd["status"], "shutting_down")
+        loop_t.join(timeout=5.0)
 
 
 if __name__ == "__main__":

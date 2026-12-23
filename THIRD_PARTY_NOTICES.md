@@ -32,3 +32,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+This repository also includes original CPU-friendly Python/NumPy/Blender adaptations of selected algorithms from **VAST AI Research** ([github.com/VAST-AI-Research](https://github.com/VAST-AI-Research)):
+
+- `shader_dsl.py` — declarative Blender shader-node DSL grammar, catastrophic-backtracking-safe comment scanner, pre-Blender DAG validator, and `to_bpy` compiler adapted from MIT-licensed source code in **ShaderAgent** ([github.com/VAST-AI-Research/ShaderAgent](https://github.com/VAST-AI-Research/ShaderAgent), Copyright (c) 2026 ShaderAgent authors). No third-party CC BY-NC-SA `.blend` preview files are included; preview swatches are constructed procedurally in Python.
+- `segment_parts.py` — multi-view perspective depth visibility back-projection, connected-component island pruning, and adjacency/k-NN occluded-face label completion adapted from Apache-2.0-licensed **GeoSAM2** ([github.com/VAST-AI-Research/GeoSAM2](https://github.com/VAST-AI-Research/GeoSAM2), Copyright (c) 2026 VAST AI Research).
+- `rig_utils.py` — Umeyama & PCA 3D similarity transform alignment, skin-weight normalization, Blender armature/vertex-group binding helpers, and persistent Blender worker server architecture adapted from MIT-licensed **SkinTokens** ([github.com/VAST-AI-Research/SkinTokens](https://github.com/VAST-AI-Research/SkinTokens), Copyright (c) 2026 VAST AI Research).
