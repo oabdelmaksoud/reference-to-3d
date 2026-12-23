@@ -2,9 +2,12 @@
 
     blender -b --factory-startup --python-exit-code 1 -P test_blender.py
 
+or, with the official "bpy" package installed: python test_blender.py
+
 Pillow and SciPy are hidden on purpose: official Blender builds ship neither.
 """
 from pathlib import Path
+import os
 import sys
 import tempfile
 import unittest
@@ -15,6 +18,7 @@ for _missing in ("PIL", "scipy"):
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bpy
+import bmesh  # the bpy package only provides it once bpy is loaded
 import numpy as np
 from mathutils import Vector
 
@@ -352,31 +356,200 @@ class LimbSkinning(BlenderCase):
                     x, y, _ = world_to_camera_view(scene, scene.camera, posed.matrix_world @ Vector(corner))
                     self.assertTrue(0.0 < x < 1.0 and 0.0 < y < 1.0, (frame, obj.name, x, y))
 
-    def test_side_pocket_stays_on_the_torso(self):
+    def test_side_pocket_and_its_flap_stay_on_the_torso(self):
         for mode in ("capsule", "heat"):
             with self.subTest(mode=mode):
                 bpy.ops.wm.read_factory_settings(use_empty=True)
-                self.check_side_pocket(mode)
+                parts = self.body()
+                pocket = add_ellipsoid("Side_Pocket", (0.21, -0.1, 0.95), (0.04, 0.04, 0.05))
+                flap = add_ellipsoid("Flap", (0.212, -0.125, 1.0), (0.038, 0.025, 0.014))
+                arm, _, clips = auto_rig.build_rig_and_animations_in_blender(
+                    [*parts.values(), pocket, flap], category="humanoid", clips=["walk", "run", "wave"],
+                    skinning_mode=mode)
+                self.assertLess(self.largest_gap(arm, clips, pocket, parts["Torso"]), 0.005)
+                self.assertLess(self.largest_gap(arm, clips, flap, pocket), 0.005)
 
-    def check_side_pocket(self, mode):
-        parts = self.body()
-        torso, pocket = parts["Torso"], add_ellipsoid("Side_Pocket", (0.21, -0.1, 0.95), (0.04, 0.04, 0.05))
-        points = [np.array([o.matrix_world @ v.co for v in o.data.vertices]) for o in (pocket, torso)]
+    def largest_gap(self, arm, clips, small, large):
+        """Return how far the closest points of two meshes move apart in any clip."""
+        arm.data.pose_position = "REST"
+        points = [self.posed_points(o) for o in (small, large)]
         distance = np.linalg.norm(points[0][:, None] - points[1][None], axis=2)
-        closest = np.unravel_index(distance.argmin(), distance.shape)
-        arm, _, clips = auto_rig.build_rig_and_animations_in_blender(
-            [*parts.values(), pocket], category="humanoid", clips=["walk", "run", "wave"], skinning_mode=mode)
+        i, j = np.unravel_index(distance.argmin(), distance.shape)
+        arm.data.pose_position = "POSE"
         for track in arm.animation_data.nla_tracks:
             track.mute = True
+        widest = 0.0
         for clip in clips:
             arm.animation_data.action = bpy.data.actions[clip]
             for frame in range(0, int(bpy.data.actions[clip].frame_range[1]) + 1, 3):
                 bpy.context.scene.frame_set(frame)
-                graph = bpy.context.evaluated_depsgraph_get()
-                on_pocket, on_torso = (
-                    posed.matrix_world @ posed.data.vertices[int(i)].co
-                    for posed, i in zip((pocket.evaluated_get(graph), torso.evaluated_get(graph)), closest))
-                self.assertLess((on_pocket - on_torso).length, distance.min() + 0.005, (clip, frame))
+                gap = np.linalg.norm(self.posed_points(small)[i] - self.posed_points(large)[j])
+                widest = max(widest, float(gap - distance.min()))
+        return widest
+
+    def posed_points(self, obj):
+        bpy.context.view_layer.update()
+        posed = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        return np.array([posed.matrix_world @ v.co for v in posed.data.vertices])
+
+    def test_coat_hem_hangs_between_the_legs_without_tearing(self):
+        for hem_radius, length in ((0.30, 0.45), (0.36, 0.75)):
+            for mode in ("capsule", "heat"):
+                with self.subTest(length=length, mode=mode):
+                    bpy.ops.wm.read_factory_settings(use_empty=True)
+                    parts = self.body()
+                    bpy.ops.mesh.primitive_cone_add(
+                        vertices=48, radius1=hem_radius, radius2=0.2, depth=length, end_fill_type="NOTHING",
+                        location=(0, 0, 0.975 - length / 2))
+                    coat = bpy.context.object
+                    coat.name, coat.scale = "Coat", (1, 0.75, 1)
+                    bpy.ops.object.mode_set(mode="EDIT")
+                    bpy.ops.mesh.subdivide(number_cuts=6)
+                    bpy.ops.object.mode_set(mode="OBJECT")
+                    clips = ["walk", "run", "jump", "wave"]
+                    arm, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+                        [*parts.values(), coat], category="humanoid", clips=clips, skinning_mode=mode)
+                    qa = auto_rig.audit_rig_deformation(arm, [coat], clips)
+                    self.assertLess(qa["max_p99_edge_stretch"], 2.0)
+                    self.assertGreater(self.limb_weights(coat, skel, "leg_").max(), 0.8)  # it still swings
+
+    def test_open_coat_slanted_hem_and_tail_do_not_tear(self):
+        def cloth(name, gap=0.0, slant=0.0):
+            """Build a cone of cloth from the waist down, open at the front by ``gap`` radians."""
+            columns, rows = 48, 16
+            angles = np.linspace(gap / 2, 2 * np.pi - gap / 2, columns + 1) - np.pi / 2
+            points = [((0.32 - 0.09 * t) * np.cos(a), 0.75 * (0.32 - 0.09 * t) * np.sin(a),
+                       0.5 + 0.5 * t + slant * np.cos(a) * (1 - t))
+                      for t in np.linspace(0, 1, rows + 1) for a in angles]
+            wide = columns + 1
+            faces = [(i * wide + k, i * wide + k + 1, (i + 1) * wide + k + 1, (i + 1) * wide + k)
+                     for i in range(rows) for k in range(columns)]
+            mesh = bpy.data.meshes.new(name)
+            mesh.from_pydata(points, [], faces)
+            obj = bpy.data.objects.new(name, mesh)
+            bpy.context.collection.objects.link(obj)
+            return obj
+
+        cases = {
+            "open": lambda: cloth("Coat", gap=0.5),
+            "slanted": lambda: cloth("Coat", slant=0.18),
+            "tail": lambda: add_ellipsoid("Tail", (0, 0.2, 0.65), (0.04, 0.04, 0.3)),
+        }
+        for name, build in cases.items():
+            with self.subTest(name):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                piece = build()
+                clips = ["walk", "run", "wave"]
+                arm, _, _ = auto_rig.build_rig_and_animations_in_blender(
+                    [*self.body().values(), piece], category="humanoid", clips=clips)
+                qa = auto_rig.audit_rig_deformation(arm, [piece], clips)
+                self.assertLess(qa["max_p99_edge_stretch"], 2.0)
+
+    def test_one_piece_trousers_ignore_the_hands(self):
+        parts = self.body()
+        waist = add_ellipsoid("Trousers", (0, 0, 0.9), (0.22, 0.14, 0.13))
+        legs = [parts.pop("Leg_L"), parts.pop("Leg_R")]
+        trousers = self.fuse([waist, *legs])
+        clips = ["walk", "run", "wave"]
+        arm, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            [*parts.values(), trousers], category="humanoid", clips=clips)
+        self.assertLess(self.limb_weights(trousers, skel, "arm_").max(), 0.05)
+        self.assertLess(auto_rig.audit_rig_deformation(arm, [trousers], clips)["max_p99_edge_stretch"], 2.0)
+
+    def one_piece(self, arms, leg_x=0.13):
+        """Fuse a body and its arms, given as a chain of points per side, into a single mesh."""
+        parts = [o for name, o in self.body(leg_x=leg_x).items() if not name.startswith("Arm")]
+        for chain in arms:
+            for start, end in zip(chain, chain[1:]):
+                start, end = Vector(start), Vector(end)
+                bone = add_ellipsoid("Arm", (start + end) / 2, (0.06, 0.06, (end - start).length / 2 + 0.03))
+                bone.rotation_euler = (end - start).to_track_quat("Z", "Y").to_euler()
+                parts.append(bone)
+        return self.fuse(parts)
+
+    def fuse(self, parts):
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in parts:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = parts[0]
+        bpy.ops.object.join()
+        fuse = parts[0].modifiers.new("Fuse", "REMESH")
+        fuse.mode, fuse.voxel_size = "VOXEL", 0.02
+        bpy.ops.object.modifier_apply(modifier=fuse.name)
+        return parts[0]
+
+    def region_stretch(self, arm, body, clips, inside):
+        """Return the worst stretch of the points for which ``inside(x, y, z)`` holds."""
+        region = body.copy()
+        region.data = body.data.copy()
+        bpy.context.collection.objects.link(region)
+        mesh = bmesh.new()
+        mesh.from_mesh(region.data)
+        bmesh.ops.delete(mesh, geom=[v for v in mesh.verts if not inside(*v.co)], context="VERTS")
+        mesh.to_mesh(region.data)
+        mesh.free()
+        self.assertGreater(len(region.data.vertices), 50)
+        return auto_rig.audit_rig_deformation(arm, [region], clips)["max_p99_edge_stretch"]
+
+    def test_hands_fused_to_the_hips_do_not_tear(self):
+        chain = [[(0.20 * s, 0, 1.40), (0.46 * s, 0, 1.10), (0.21 * s, 0, 0.92)] for s in (1, -1)]
+        body = self.one_piece(chain)
+        clips = ["walk", "run", "jump", "wave"]
+        arm, skel, _ = auto_rig.build_rig_and_animations_in_blender([body], category="humanoid", clips=clips)
+        stretch = self.region_stretch(arm, body, clips, lambda x, y, z: abs(x) > 0.24 and 0.88 < z < 1.0)
+        self.assertLess(stretch, 2.0)
+        self.assertGreater(self.limb_weights(body, skel, "arm_").max(), 0.8)  # the upper arms still move
+
+    def test_free_hands_keep_moving_when_the_elbows_touch_the_waist(self):
+        for hand in ((0.55, 0, 0.84), (0.42, -0.30, 1.00), (0.33, -0.08, 0.94)):
+            with self.subTest(hand=hand):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                body = self.one_piece([
+                    [(0.22 * s, 0, 1.40), (0.46 * s, 0, 1.22), (0.27 * s, 0, 1.02), (hand[0] * s, *hand[1:])]
+                    for s in (1, -1)])
+                _, skel, _ = auto_rig.build_rig_and_animations_in_blender([body], category="humanoid", clips=["wave"])
+                near_hand = [(v.co - Vector(hand)).length < 0.08 for v in body.data.vertices]
+                self.assertGreater(self.limb_weights(body, skel, "arm_")[near_hand].min(), 0.8)
+
+    def test_big_headed_figure_keeps_its_arms(self):
+        # The body, arms and legs are one mesh whose top lies below the shoulders the rig expects.
+        for hand in ((0.42, 0, 0.42), (0.52, 0, 0.72)):
+            with self.subTest(hand=hand):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                parts = [add_ellipsoid("Torso", (0, 0, 0.60), (0.22, 0.17, 0.28))]
+                for sign in (1, -1):
+                    parts.append(add_ellipsoid("Leg", (0.11 * sign, 0, 0.22), (0.09, 0.1, 0.24)))
+                    start, end = Vector((0.16 * sign, 0, 0.74)), Vector((hand[0] * sign, *hand[1:]))
+                    limb = add_ellipsoid("Arm", (start + end) / 2, (0.06, 0.06, (end - start).length / 2 + 0.03))
+                    limb.rotation_euler = (end - start).to_track_quat("Z", "Y").to_euler()
+                    parts.append(limb)
+                body = self.fuse(parts)
+                body.name = "Body"
+                head = add_ellipsoid("Head", (0, 0, 1.25), (0.42, 0.40, 0.42))
+                _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+                    [body, head], category="humanoid", clips=["wave"])
+                # The lowest fingertips hang beside the hips and follow the leg, so look at mid-arm.
+                middle = (Vector((0.16, 0, 0.74)) + Vector(hand)) / 2
+                near_elbow = [(v.co - middle).length < 0.09 for v in body.data.vertices]
+                self.assertGreater(self.limb_weights(body, skel, "arm_")[near_elbow].mean(), 0.4)
+
+    def test_touching_legs_still_bend_at_the_knee(self):
+        for leg_x in (0.08, 0.09):
+            with self.subTest(leg_x=leg_x):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                body = self.one_piece([[(0.20 * s, 0, 1.40), (0.36 * s, 0, 0.82)] for s in (1, -1)], leg_x=leg_x)
+                self.rig("humanoid", ["walk"], [body])
+                shins = {g.index for g in body.vertex_groups if g.name.startswith(("shin", "foot"))}
+                low = [sum(g.weight for g in v.groups if g.group in shins)
+                       for v in body.data.vertices if 0.1 < v.co.z < 0.3]
+                self.assertGreater(np.mean(low), 0.9)
+
+    def test_one_raised_arm_does_not_tear_the_legs(self):
+        body = self.one_piece([[(0.20, 0, 1.38), (0.62, 0, 1.75)], [(-0.20, 0, 1.40), (-0.36, 0, 0.82)]])
+        clips = ["walk", "run"]
+        arm, skel, _ = auto_rig.build_rig_and_animations_in_blender([body], category="humanoid", clips=clips)
+        self.assertAlmostEqual(float(skel.heads[0, 0]), 0.0, delta=0.02)
+        self.assertLess(self.region_stretch(arm, body, clips, lambda x, y, z: z < 0.7), 2.0)
 
     def test_box_torso_follows_both_sides_equally(self):
         # The box has no vertex near the midline, but it still spans both sides.
@@ -729,4 +902,10 @@ class WithoutPillow(BlenderCase):
 if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(
         unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))
-    sys.exit(0 if result.wasSuccessful() else 1)
+    exit_code = 0 if result.wasSuccessful() else 1
+    if not bpy.app.binary_path:
+        # The bpy 4.2 package crashes while Python shuts down after any glTF export, which would hide the result.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(exit_code)
+    sys.exit(exit_code)

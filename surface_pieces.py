@@ -172,10 +172,11 @@ def find_pieces_on_body(
 
     ``separate`` lists the pieces off the midline, and ``heads`` and ``tails`` the limb bones. A sleeve,
     mitt or boot surrounds its bone. A pocket does not, and the body is the nearest larger piece to it.
+    A flap or button on a pocket counts too: larger pieces come first, and each one found is then body.
     """
     members, size, tree, polygon_piece = index
     limb_pieces = set(separate)
-    for piece in separate:
+    for piece in sorted(separate, key=lambda p: -size[p]):
         points = surface.points[members[piece]]
         middle = 0.5 * (points.min(axis=0) + points.max(axis=0))
         if _distance_to_segments(middle, heads, tails) <= 0.5 * size[piece]:
@@ -188,6 +189,7 @@ def find_pieces_on_body(
                     gaps[p] = min(hit[3], gaps.get(p, reach))
         host = min(gaps, key=gaps.get, default=None)
         if host is not None and host not in limb_pieces:
+            limb_pieces.discard(piece)
             yield piece, host
 
 

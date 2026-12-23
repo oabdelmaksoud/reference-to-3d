@@ -1,4 +1,5 @@
 """Run outside Blender with python3 -m unittest -v test_detail."""
+import json
 import subprocess
 import sys
 import tempfile
@@ -196,6 +197,25 @@ class DetailTests(unittest.TestCase):
             )
             self.assertIn('"mode": "single_view"', proc.stdout)
             self.assertTrue(sheet_p.exists() and rep_p.exists())
+
+    def test_multiview_qa_rejects_one_bad_view_among_good_ones(self):
+        ref, ren = self._make_sample_pair()
+        sliver = Image.new("RGB", ren.size, (255, 255, 255))
+        sliver.paste(ren.crop((ren.width // 2 - 4, 0, ren.width // 2 + 4, ren.height)), (ren.width // 2 - 4, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            for folder in ("refs", "out"):
+                (t / folder).mkdir()
+            for i in range(8):
+                ref.save(t / "refs" / f"v{i}.png")
+                (sliver if i == 5 else ren).save(t / "out" / f"turnaround_{i:02d}.png")
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("multiview_qa.py")), str(t / "refs"), str(t / "out"),
+                 str(t / "audit.png"), "--minimum", "0.80", "--max-color-delta", "442"],
+                capture_output=True, text=True)
+            self.assertGreater(json.loads(proc.stdout)["mean_iou"], 0.80)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("v5_v5", proc.stderr)
 
     def test_multiview_qa_rejects_wrong_colors_with_a_matching_outline(self):
         ref, ren = self._make_sample_pair()
@@ -815,6 +835,34 @@ link x.Color -> out.Surface
         points = np.array([corner for pair in bounds.values() for corner in pair])
         skel = auto_rig.fit_skeleton(points, category="humanoid", part_bounds=bounds)
         self.assertAlmostEqual(float(skel.heads[0, 0]), 0.0, places=6)
+
+    def test_skeleton_of_a_one_piece_figure_ignores_a_staff_and_a_raised_arm(self):
+        def tube(x, low, high, half_width):
+            z = np.linspace(low, high, 60)
+            across = np.linspace(-half_width, half_width, 12)
+            return np.array([(x + a, 0.05 * i, h) for h in z for a in across for i in (-1, 1)])
+        body = [tube(0, 0.8, 1.8, 0.2), tube(0.12, 0, 0.85, 0.08), tube(-0.12, 0, 0.85, 0.08)]
+        for extra in (tube(0.6, 0, 2.0, 0.02), tube(0.5, 1.5, 1.9, 0.06)):
+            points = np.vstack([*body, extra])
+            box = {"Body": (points.min(axis=0), points.max(axis=0))}
+            skel = auto_rig.fit_skeleton(points, category="humanoid", part_bounds=box)
+            self.assertAlmostEqual(float(skel.heads[0, 0]), 0.0, delta=0.01)
+
+    def test_skeleton_of_a_coarse_figure_is_not_centered_on_a_dense_accessory(self):
+        rng = np.random.default_rng(0)
+        ball = rng.normal(size=(400, 3))
+        ball = 0.12 * ball / np.linalg.norm(ball, axis=1, keepdims=True) + (0.5, 0, 0.8)
+        height = np.linspace(0, 1.8, 400)
+        staff = np.array([(0.55 + dx, dy, z) for z in height for dx in (-0.02, 0.02) for dy in (-0.02, 0.02)])
+        for lean in (0.0, 0.01):  # corners exactly in columns, and corners in narrow groups
+            body = np.array([(x + lean * i, y, z) for x in (-0.2, 0.2) for i, y in enumerate((-0.1, 0.1))
+                             for z in np.linspace(0, 1.8, 40)])
+            for prop in (ball, staff):
+                points = np.vstack([body, prop])
+                lone_ends = [np.percentile(points[:, 0], q) for q in (3.0, 97.0)]
+                skel = auto_rig.fit_skeleton(points, category="humanoid")
+                # Never further off than taking the outline of everything together.
+                self.assertLess(abs(float(skel.heads[0, 0])), abs(sum(lone_ends)) / 2 + 0.02)
 
     def test_skeleton_stays_centered_when_limbs_are_modeled_on_one_side_only(self):
         bounds = {

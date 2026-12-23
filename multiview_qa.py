@@ -568,7 +568,7 @@ if __name__ == "__main__":
                      help="Turnaround sheet grid as ROWSxCOLS when using --sheet (default: 2x4)")
     cli.add_argument("--ref-mask", type=Path, default=None,
                      help="Optional binary foreground mask (white=object) for cluttered single-view photos")
-    cli.add_argument("--minimum", type=float, default=0.75, help="Minimum required mean IoU")
+    cli.add_argument("--minimum", type=float, default=0.75, help="Minimum required IoU in every view")
     cli.add_argument("--min-texture-ratio", type=float, default=0.0,
                      help="Optional minimum interior texture-energy ratio vs reference (e.g. 0.62 to block flat plastic)")
     cli.add_argument("--max-color-delta", type=float, default=MAX_COLOR_DELTA,
@@ -604,8 +604,9 @@ if __name__ == "__main__":
 
     summary = audit_views(pairs, args.output, args.report)
     print(json.dumps(summary, indent=2))
-    if summary["mean_iou"] < args.minimum:
-        raise SystemExit(f"Mean IoU {summary['mean_iou']:.4f} below minimum {args.minimum:.4f}")
+    failed = [f"{v['view']} {v['iou']:.4f}" for v in summary["views"] if v["iou"] < args.minimum]
+    if failed:
+        raise SystemExit(f"IoU below minimum {args.minimum:.4f} in {', '.join(failed)}")
     if args.min_texture_ratio > 0.0 and summary["mean_texture_energy_ratio"] < args.min_texture_ratio:
         raise SystemExit(
             f"Mean texture energy ratio {summary['mean_texture_energy_ratio']:.4f} "

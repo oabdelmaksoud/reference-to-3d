@@ -6,7 +6,7 @@
 
 [![Tests](https://github.com/oabdelmaksoud/reference-to-3d/actions/workflows/test.yml/badge.svg)](https://github.com/oabdelmaksoud/reference-to-3d/actions/workflows/test.yml)
 [![Release](https://img.shields.io/github/v/release/oabdelmaksoud/reference-to-3d?color=2ea44f)](https://github.com/oabdelmaksoud/reference-to-3d/releases/latest)
-[![Blender](https://img.shields.io/badge/Blender-4.0%20--%205.3-orange?logo=blender&logoColor=white)](https://www.blender.org/)
+[![Blender](https://img.shields.io/badge/Blender-4.2%20--%205.3-orange?logo=blender&logoColor=white)](https://www.blender.org/)
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -70,7 +70,7 @@
 
 ## Quick Start
 
-**Requirements**: Blender 4.0–5.3, Python 3.11+, `numpy`, and `pillow`. Optional: `ffmpeg` (for H.264 MP4 animation reels) and `scipy` (accelerates `cKDTree` queries; pure-NumPy fallback is built in). `requirements.txt` installs into your system Python; scripts run inside Blender do not need Pillow, except `--optimize-realtime`. Without Pillow in Blender's own Python, that flag leaves the realtime GLB unchanged and says so in the report; run step 7 on the file instead.
+**Requirements**: Blender 4.2–5.3, Python 3.11+, `numpy`, and `pillow`. Optional: `ffmpeg` (for H.264 MP4 animation reels) and `scipy` (accelerates `cKDTree` queries; pure-NumPy fallback is built in). `requirements.txt` installs into your system Python; scripts run inside Blender do not need Pillow, except `--optimize-realtime`. Without Pillow in Blender's own Python, that flag leaves the realtime GLB unchanged and says so in the report; run step 7 on the file instead.
 
 ```sh
 # 1. Install as a coding-agent skill (or clone standalone)
@@ -131,7 +131,7 @@ flowchart LR
 | **PBR, Shaders & Retopo** | [surfaces.py](surfaces.py), [pack_swatch.py](pack_swatch.py), [shader_dsl.py](shader_dsl.py), [retopo_bake.py](retopo_bake.py) | 11 resolution-invariant procedural PBR tiles (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `wood`, `stone`, `leather`, `ceramic`) with 8- or 16-bit normal/height PNG export (`--bit-depth 16 --height`) and anisotropic `--tangent` flow maps; 2×2 periodic swatch seam sealing; ShaderAgent-compatible DSL; QuadriFlow quad retopology + Cycles Normal/AO/Diffuse baking (`quad_retopo_and_bake`) and WebP/Draco GLB optimization (`optimize_glb_realtime`) |
 | **Studio & QA** | [studio.py](studio.py), [multiview_qa.py](multiview_qa.py), [compare_masks.py](compare_masks.py) | Headless Cycles renderer (`--id-map`, `--light-sweep`, `--match-view`, `--turntable8`, `--auto-rig`); GLB round-trip parity (`< 0.1 mm` bound drift, linear tint, ORM, `BLEND` checks); 1-view / sheet Silhouette IoU (RGBA alpha, studio white, or `--ref-mask`), shadow trimming, signed proportion diagnostics, and tactile texture-energy grading |
 | **Rigging & Worker** | [auto_rig.py](auto_rig.py), [surface_pieces.py](surface_pieces.py), [rig_utils.py](rig_utils.py) | 5 parametric skeletons, part-bounds seam fitting, Dual-Quaternion continuous 3D Gaussian or surface Laplacian heat-diffusion skinning (`--skinning capsule\|heat`), 2-bone sagittal leg IK foot grounding, damped-spring secondary physics (ears/tails), Umeyama alignment, $C^0$ soft top-4 glTF weights, deformation & physics QA (`audit_rig_deformation`, `audit_pose_physics`), AgX lookdev, and stdlib HTTP Blender worker |
-| **Examples, Tests & Guides** | [examples.py](examples.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 40 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](SKILL.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
+| **Examples, Tests & Guides** | [examples.py](examples.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 43 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](SKILL.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
 
 ---
 
@@ -171,7 +171,7 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 
 ## Testing & CI
 
-Run the 40 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
+Run the 43 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
 
 ```sh
 python3 -m pip install -r requirements.txt
@@ -179,7 +179,7 @@ python3 -m py_compile *.py
 python3 -m unittest -v test_detail
 ```
 
-Run the rig, retopology, depth-render, pose-sheet and shader-swatch integration tests in real Blender (GitHub Actions runs them on Blender 5.3; they also pass on 4.2 and 4.5, while 4.0 and 4.1 are untested):
+Run the rig, retopology, depth-render, pose-sheet and shader-swatch integration tests in real Blender (GitHub Actions runs them on Blender 4.2, 4.5 and 5.3, on Linux and Windows):
 
 ```sh
 blender -b --factory-startup --python-exit-code 1 -P test_blender.py

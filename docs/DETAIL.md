@@ -1,6 +1,6 @@
 # Building a detailed master from a new reference
 
-Start in the repository root directory. These examples support Blender 4.0–5.3 and a Python 3.11+ environment with `requirements.txt` (`numpy` and `pillow`). Blender includes its own NumPy. Review Python files before execution. Use fresh output paths. Allow several GB of free disk space for master builds.
+Start in the repository root directory. These examples support Blender 4.2–5.3 and a Python 3.11+ environment with `requirements.txt` (`numpy` and `pillow`). Blender includes its own NumPy. Review Python files before execution. Use fresh output paths. Allow several GB of free disk space for master builds.
 
 ~~~sh
 python3 -m venv .venv
@@ -89,7 +89,7 @@ python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/
 python multiview_qa.py refs/ out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
 ~~~
 
-The overlay marks missing areas in orange and excess in cyan, while gray shows overlap and `dRGB` flags washed-out palettes or lost tints. The command fails below the specified mean IoU threshold, or when the mean subject color of any view differs by more than 100 RGB units (change it with `--max-color-delta`). Check interior landmarks, small features, highlights and hidden surfaces separately. Inspect the 50 mm perspective `hero.png` and 48-sample 85 mm `macro.png` under a second light direction. Record visible discrepancies and which views were inferred.
+The overlay marks missing areas in orange and excess in cyan, while gray shows overlap and `dRGB` flags washed-out palettes or lost tints. The command fails when any single view is below the `--minimum` IoU, or when the mean subject color of any view differs by more than 100 RGB units (change it with `--max-color-delta`). Check interior landmarks, small features, highlights and hidden surfaces separately. Inspect the 50 mm perspective `hero.png` and 48-sample 85 mm `macro.png` under a second light direction. Record visible discrepancies and which views were inferred.
 
 ## Auto-Rig & Animate (`auto_rig.py`)
 
