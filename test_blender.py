@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 for _missing in ("PIL", "scipy"):
     sys.modules[_missing] = None
@@ -122,6 +123,330 @@ class AnimationAxes(BlenderCase):
                 np.testing.assert_allclose(low[lifted], floor, atol=1e-3)  # no higher than needed
 
 
+class LimbSkinning(BlenderCase):
+    def test_thighs_follow_legs_not_nearby_hands(self):
+        beside_hip = ((0.34, 0, 0.76), (0.12, 0.12, 0.12))
+        on_thigh = ((0.27, 0, 0.72), (0.08, 0.08, 0.09))
+        at_arm_tip = ((0.24, 0, 0.80), (0.06, 0.06, 0.066))
+        cases = (
+            (0.36, None, "humanoid", "capsule"),
+            (0.31, None, "humanoid", "capsule"),
+            (0.36, None, "humanoid", "heat"),
+            (0.36, beside_hip, "humanoid", "capsule"),
+            (0.36, beside_hip, "humanoid", "heat"),
+            (0.31, on_thigh, "humanoid", "capsule"),
+            (0.31, at_arm_tip, "humanoid", "capsule"),
+            (0.36, beside_hip, "biped_ears", "capsule"),
+        )
+        for arm_x, mitt, category, mode in cases:
+            with self.subTest(arm_x=arm_x, mitt=mitt, category=category, mode=mode):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                parts = [
+                    add_ellipsoid("Torso", (0, 0, 1.15), (0.24, 0.16, 0.36)),
+                    add_ellipsoid("Head", (0, 0, 1.68), (0.15, 0.15, 0.18)),
+                ]
+                for side, sign in (("L", 1), ("R", -1)):
+                    parts += [
+                        add_ellipsoid(f"Leg_{side}", (0.13 * sign, 0, 0.42), (0.09, 0.1, 0.44)),
+                        add_ellipsoid(f"Boot_{side}", (0.13 * sign, -0.06, 0.07), (0.09, 0.17, 0.07)),
+                        add_ellipsoid(f"Arm_{side}", (arm_x * sign, 0, 1.12), (0.06, 0.07, 0.33)),
+                    ]
+                    if mitt:
+                        (x, y, z), size = mitt
+                        # Neutral names: the rig must recognise arm parts by position, not by name.
+                        parts.append(add_ellipsoid(f"Puff_{side}", (x * sign, y, z), size))
+                        if mitt is not at_arm_tip:  # there a cuff would sit inside the torso
+                            parts.append(add_ellipsoid(f"Cuff_{side}", (x * sign, y, z + 0.08), (0.07, 0.075, 0.04)))
+                    if category == "biped_ears":
+                        parts.append(add_ellipsoid(f"Ear_{side}", (0.07 * sign, 0, 1.95), (0.04, 0.03, 0.16)))
+                clips = ["walk", "run", "jump", "wave"]
+                arm, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+                    parts, category=category, clips=clips, skinning_mode=mode
+                )
+                region = dict(zip(skel.bone_names, skel.regions))
+                for limb, other in (("Leg", "arm_"), ("Arm", "leg_"), ("Puff", "leg_"), ("Cuff", "leg_")):
+                    objs = [p for p in parts if p.name.startswith(limb)]
+                    if not objs:
+                        continue
+                    for obj in objs:
+                        groups = {g.index: region[g.name] for g in obj.vertex_groups}
+                        leak = max(sum(g.weight for g in v.groups if groups[g.group].startswith(other))
+                                   for v in obj.data.vertices)
+                        self.assertLess(leak, 0.05, f"{obj.name} follows the wrong limb")
+                    qa = auto_rig.audit_rig_deformation(arm, objs, clips)
+                    self.assertLess(qa["max_p99_edge_stretch"], 2.0, limb)  # torn parts exceed 5
+
+
+    def body(self, arm_x=0.36, leg_x=0.13):
+        parts = {
+            "Torso": add_ellipsoid("Torso", (0, 0, 1.15), (0.24, 0.16, 0.36)),
+            "Head": add_ellipsoid("Head", (0, 0, 1.68), (0.15, 0.15, 0.18)),
+        }
+        for side, sign in (("L", 1), ("R", -1)):
+            parts[f"Leg_{side}"] = add_ellipsoid(f"Leg_{side}", (leg_x * sign, 0, 0.42), (0.09, 0.1, 0.44))
+            parts[f"Boot_{side}"] = add_ellipsoid(f"Boot_{side}", (leg_x * sign, -0.06, 0.07), (0.09, 0.17, 0.07))
+            parts[f"Arm_{side}"] = add_ellipsoid(f"Arm_{side}", (arm_x * sign, 0, 1.12), (0.06, 0.07, 0.33))
+        return parts
+
+    def limb_weights(self, obj, skel, limb):
+        region = dict(zip(skel.bone_names, skel.regions))
+        groups = {g.index: region[g.name] for g in obj.vertex_groups}
+        return np.array([sum(g.weight for g in v.groups if groups[g.group].startswith(limb))
+                         for v in obj.data.vertices])
+
+    def test_coat_panel_stays_joined_to_the_coat(self):
+        # Shared vertices, then a panel that only sits next to the coat.
+        for gap, arm_x in ((0.0, 0.31), (0.0001, 0.31), (0.0001, 0.36)):
+            with self.subTest(gap=gap, arm_x=arm_x):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                self.check_coat_panel(gap, arm_x)
+
+    def check_coat_panel(self, gap, arm_x):
+        import bmesh
+        parts = self.body(arm_x=arm_x)
+        bpy.ops.mesh.primitive_cone_add(
+            vertices=48, radius1=0.3, radius2=0.2, depth=0.45, end_fill_type="NOTHING", location=(0, 0, 0.75))
+        coat = bpy.context.object
+        coat.scale.y = 0.75
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.subdivide(number_cuts=6)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        panel = coat.copy()
+        panel.data = coat.data.copy()
+        bpy.context.collection.objects.link(panel)
+        for obj, is_panel in ((coat, False), (panel, True)):
+            bm = bmesh.new()
+            bm.from_mesh(obj.data)
+            drop = [f for f in bm.faces if (f.calc_center_median().x > 0.15) != is_panel]
+            bmesh.ops.delete(bm, geom=drop, context="FACES")
+            bm.to_mesh(obj.data)
+            bm.free()
+        panel.location.x += gap
+        bpy.context.view_layer.update()
+        _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            [*parts.values(), coat, panel], category="humanoid", clips=["walk"])
+        by_place = {}
+        for obj in (coat, panel):
+            for v, leg, arm in zip(obj.data.vertices, self.limb_weights(obj, skel, "leg_"),
+                                   self.limb_weights(obj, skel, "arm_")):
+                x = v.co.x - (gap if obj is panel else 0.0)
+                by_place.setdefault(tuple(round(c, 4) for c in (x, v.co.y, v.co.z)), []).append((leg, arm))
+        seam = [w for w in by_place.values() if len(w) > 1]
+        self.assertGreater(len(seam), 5)
+        for first, second in seam:
+            self.assertLess(np.abs(np.subtract(first, second)).max(), 0.05)
+
+    def test_mesh_holding_arms_and_legs_drives_both(self):
+        parts = self.body(arm_x=0.45, leg_x=0.24)
+        bpy.ops.object.select_all(action="DESELECT")
+        limbs = [parts.pop(n) for n in ("Leg_L", "Leg_R", "Arm_L", "Arm_R")]
+        for obj in limbs:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = limbs[0]
+        bpy.ops.object.join()
+        grouped = limbs[0]
+        grouped.name = "Grouped"
+        _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            [*parts.values(), grouped], category="humanoid", clips=["walk"])
+        z = np.array([v.co.z for v in grouped.data.vertices])
+        x = np.abs([v.co.x for v in grouped.data.vertices])
+        self.assertGreater(self.limb_weights(grouped, skel, "leg_")[(x < 0.34) & (z < 0.7)].min(), 0.8)
+        self.assertGreater(self.limb_weights(grouped, skel, "arm_")[(x > 0.38) & (z < 1.1)].min(), 0.8)
+
+    def test_jacket_sleeves_beside_the_hips_keep_the_arm(self):
+        import bmesh
+        for with_gloves in (False, True):
+            with self.subTest(with_gloves=with_gloves):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                parts = self.body()
+                for name in ("Arm_L", "Arm_R"):
+                    bpy.data.objects.remove(parts.pop(name))
+                jacket = parts.pop("Torso")
+                sleeves, gloves = [], []
+                for sign in (1, -1):
+                    bpy.ops.mesh.primitive_cylinder_add(radius=0.055, depth=0.6, location=(0.27 * sign, 0, 1.1))
+                    sleeves.append(bpy.context.object)
+                    if with_gloves:
+                        glove = add_ellipsoid("Glove", (0.27 * sign, 0, 0.73), (0.08, 0.08, 0.1))
+                        bm = bmesh.new()  # open at the wrist
+                        bm.from_mesh(glove.data)
+                        top = [f for f in bm.faces if f.calc_center_median().z > 0.7]
+                        bmesh.ops.delete(bm, geom=top, context="FACES")
+                        bm.to_mesh(glove.data)
+                        bm.free()
+                        gloves.append(glove)
+                jacket = self.one_mesh("Jacket", jacket, *sleeves)
+                _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+                    [jacket, *parts.values(), *gloves], category="humanoid", clips=["walk"])
+                at = np.array([v.co for v in jacket.data.vertices])
+                ends = (np.abs(at[:, 0]) > 0.2) & (at[:, 2] < 0.88)
+                self.assertTrue(ends.any())
+                self.assertLess(self.limb_weights(jacket, skel, "leg_")[ends].max(), 0.05)
+                for glove in gloves:
+                    self.assertLess(self.limb_weights(glove, skel, "leg_").max(), 0.05)
+
+    def one_mesh(self, name, *parts):
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in parts:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = parts[0]
+        bpy.ops.object.join()
+        bpy.ops.object.transform_apply()  # so vertex coordinates below are world coordinates
+        parts[0].name = name
+        fuse = parts[0].modifiers.new("Fuse", "REMESH")
+        fuse.mode, fuse.voxel_size = "VOXEL", 0.015
+        bpy.ops.object.modifier_apply(modifier=fuse.name)
+        return parts[0]
+
+    def cylinder(self, x, bottom, top, radius):
+        bpy.ops.mesh.primitive_cylinder_add(radius=radius, depth=top - bottom, location=(x, 0, (top + bottom) / 2))
+        return bpy.context.object
+
+    def test_long_coat_sleeves_follow_the_arm_and_its_skirt_the_legs(self):
+        parts = self.body()
+        for name in ("Arm_L", "Arm_R"):
+            bpy.data.objects.remove(parts.pop(name))
+        coat = self.one_mesh("Coat", parts.pop("Torso"), self.cylinder(0, 0.3, 1.0, 0.2),
+                             *(self.cylinder(0.3 * sign, 0.8, 1.4, 0.055) for sign in (1, -1)))
+        _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            [coat, *parts.values()], category="humanoid", clips=["walk"])
+        at = np.array([v.co for v in coat.data.vertices])
+        sleeve_ends = (np.abs(at[:, 0]) > 0.23) & (at[:, 2] < 0.92)
+        skirt = (np.abs(at[:, 0]) < 0.21) & (at[:, 2] < 0.8)
+        self.assertTrue(sleeve_ends.any() and skirt.any())
+        self.assertLess(self.limb_weights(coat, skel, "leg_")[sleeve_ends].max(), 0.05)
+        self.assertLess(self.limb_weights(coat, skel, "arm_")[skirt].max(), 0.05)
+
+    def test_belt_moves_with_a_one_piece_body(self):
+        import bmesh
+        parts = self.body()
+        body = self.one_mesh("Mascot", *(parts.pop(n) for n in (
+            "Torso", "Leg_L", "Leg_R", "Boot_L", "Boot_R", "Arm_L", "Arm_R")),
+            *(self.cylinder(0.13 * sign, 0.6, 1.0, 0.08) for sign in (1, -1)))  # joins the legs to the torso
+        belt = body.copy()
+        belt.data = body.data.copy()
+        belt.name = "Belt"
+        bpy.context.collection.objects.link(belt)
+        bm = bmesh.new()
+        bm.from_mesh(belt.data)
+        spare = [f for f in bm.faces if not (0.66 < f.calc_center_median().z < 0.82
+                                             and abs(f.calc_center_median().x) < 0.24)]
+        bmesh.ops.delete(bm, geom=spare, context="FACES")
+        bm.normal_update()
+        for vert in bm.verts:
+            vert.co += vert.normal * 0.0015
+        bm.to_mesh(belt.data)
+        bm.free()
+        arm, _, clips = auto_rig.build_rig_and_animations_in_blender(
+            [body, belt, *parts.values()], category="humanoid", clips=["walk", "run"])
+        report = auto_rig.audit_rig_deformation(arm, [body, belt], clips)
+        self.assertLess(report["max_p95_seam_crack_mm"], 10.0)
+
+    def test_open_sleeve_and_mitt_keep_the_arm(self):
+        import bmesh
+        parts = self.body()
+        for side, sign in (("L", 1), ("R", -1)):
+            bpy.data.objects.remove(parts.pop(f"Arm_{side}"))
+            for name, top, bottom in (("Sleeve", (0.21, 1.36), (0.33, 0.86)), ("Glove", (0.33, 0.86), (0.31, 0.66))):
+                bm = bmesh.new()  # open tube from top to bottom
+                rings = []
+                for k in range(9):
+                    x, z = (np.array(top) * (8 - k) + np.array(bottom) * k) / 8
+                    rings.append([bm.verts.new((sign * (x + 0.07 * np.cos(a)), 0.07 * np.sin(a), z))
+                                  for a in np.linspace(0, 2 * np.pi, 16, endpoint=False)])
+                for up, down in zip(rings, rings[1:]):
+                    for i in range(16):
+                        bm.faces.new((up[i], up[i - 1], down[i - 1], down[i]))
+                mesh = bpy.data.meshes.new(name)
+                bm.to_mesh(mesh)
+                bm.free()
+                parts[f"{name}_{side}"] = bpy.data.objects.new(f"{name}_{side}", mesh)
+                bpy.context.collection.objects.link(parts[f"{name}_{side}"])
+        _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            list(parts.values()), category="humanoid", clips=["walk"])
+        for name in ("Sleeve_L", "Sleeve_R", "Glove_L", "Glove_R"):
+            self.assertLess(self.limb_weights(parts[name], skel, "leg_").max(), 0.05, name)
+
+    def test_stitches_and_patch_move_with_the_torso_under_them(self):
+        parts = self.body(arm_x=0.31)
+        torso = parts["Torso"]
+        points, faces = [], []
+        for poly in torso.data.polygons:
+            c = torso.matrix_world @ poly.center
+            if not (c.x > 0.15 and c.z < 1.15):
+                continue
+            corners = [torso.matrix_world @ torso.data.vertices[i].co for i in poly.vertices]
+            for shrink in (1.0, 0.3):  # one unwelded patch per polygon, and a small stitch on it
+                faces.append(tuple(range(len(points), len(points) + len(corners))))
+                points += [tuple(c + (p - c) * shrink * 0.98 + c.normalized() * 0.0015) for p in corners]
+        mesh = bpy.data.meshes.new("Stitches")
+        mesh.from_pydata(points, [], faces)
+        stitches = bpy.data.objects.new("Stitches", mesh)
+        bpy.context.collection.objects.link(stitches)
+        _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            [*parts.values(), stitches], category="humanoid", clips=["walk"])
+        at = np.array([v.co for v in stitches.data.vertices])
+        for limb in ("leg_", "arm_"):
+            region = np.array([r.startswith(limb) for r in skel.regions])
+            surface = auto_rig.compute_capsule_skin_weights(at, skel)[:, region].sum(axis=1)
+            self.assertLess(np.abs(self.limb_weights(stitches, skel, limb) - surface).max(), 0.01)
+
+    def test_fibers_follow_the_mitt_they_grow_from(self):
+        parts = self.body()
+        mitt = add_ellipsoid("Mitt", (0.34, 0, 0.76), (0.12, 0.12, 0.12))
+        roots = [mitt.matrix_world @ v.co for v in mitt.data.vertices]
+        points = [p for r in roots for p in (tuple(r), (r.x, r.y - 0.01, r.z))]
+        mesh = bpy.data.meshes.new("Mitt.fibers")
+        mesh.from_pydata(points, [(i, i + 1) for i in range(0, len(points), 2)], [])
+        fibers = bpy.data.objects.new("Mitt.fibers", mesh)
+        bpy.context.collection.objects.link(fibers)
+        _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            [*parts.values(), mitt, fibers], category="humanoid", clips=["walk"])
+        self.assertLess(self.limb_weights(fibers, skel, "leg_").max(), 0.05)
+
+    def test_low_mitts_crossing_the_knee_follow_one_limb(self):
+        skel = auto_rig.fit_skeleton(np.array([[-0.24, -0.15, 0.0], [0.24, 0.15, 0.98]]), category="biped_ears", part_bounds={
+            "HeadAndEars": ([-0.19, -0.15, 0.593], [0.19, 0.15, 0.98]),
+            "Overalls": ([-0.20, -0.15, 0.143], [0.20, 0.15, 0.595]),
+            "Sleeves": ([-0.21, -0.07, 0.423], [0.21, 0.07, 0.597]),
+            "OvenMitts": ([-0.24, -0.07, 0.213], [0.24, 0.07, 0.377]),
+            "Boots": ([-0.17, -0.12, 0.0], [0.17, 0.12, 0.148]),
+        })
+        mitt = add_ellipsoid("OvenMitt", (0.19, 0, 0.295), (0.05, 0.07, 0.082))
+        points = np.array([mitt.matrix_world @ v.co for v in mitt.data.vertices])
+        knee = skel.heads[skel.bone_names.index("shin_L"), 2]
+        self.assertLess(points[:, 2].min(), knee)
+        hold = auto_rig.choose_piece_limbs(points, np.zeros(len(points), int), skel)
+        weights = auto_rig.compute_capsule_skin_weights(points, skel, part_hint=mitt.name, hold=hold)
+        is_leg = np.array([region.startswith("leg_") for region in skel.regions])
+        self.assertLess(weights[:, is_leg].sum(axis=1).max(), 0.05)
+
+    def test_whole_character_named_after_hands_keeps_its_legs(self):
+        parts = [
+            add_ellipsoid("Torso", (0, 0, 1.15), (0.24, 0.16, 0.36)),
+            add_ellipsoid("Head", (0, 0, 1.68), (0.15, 0.15, 0.18)),
+        ]
+        for sign in (1, -1):
+            parts += [
+                add_ellipsoid("Leg", (0.13 * sign, 0, 0.42), (0.09, 0.1, 0.44)),
+                add_ellipsoid("Arm", (0.36 * sign, 0, 1.12), (0.06, 0.07, 0.33)),
+            ]
+        for part in parts:
+            part.select_set(True)
+        bpy.context.view_layer.objects.active = parts[0]
+        bpy.ops.object.join()
+        body = parts[0]
+        body.name = "HandCrafted_Mascot"
+        _, skel, _ = auto_rig.build_rig_and_animations_in_blender([body], category="humanoid", clips=["walk"])
+        region = dict(zip(skel.bone_names, skel.regions))
+        groups = {g.index: region[g.name] for g in body.vertex_groups}
+        points = [(v, body.matrix_world @ v.co) for v in body.data.vertices]
+        legs = [v for v, p in points if p.z < 0.7 and 0.1 < abs(p.x) < 0.2]
+        self.assertTrue(legs)
+        for v in legs:
+            self.assertGreater(sum(g.weight for g in v.groups if groups[g.group].startswith("leg_")), 0.8)
+
+
 class SeamAudit(BlenderCase):
     def test_touching_parts_are_measured_without_scipy(self):
         lower = add_ellipsoid("Body", (0, 0, 0.5), (0.3, 0.3, 0.5))
@@ -185,11 +510,16 @@ class Retopology(BlenderCase):
         low, _ = retopo_bake.quad_retopo_and_bake(sheet, target_faces=60, tex_size=16, bake_samples=1)
         self.assertEqual(low["retopo_method"], "decimate")
 
-
     def test_solver_failure_is_reported_as_decimated(self):
         import retopo_bake
         high = add_ellipsoid("Blob", (0, 0, 0), (1, 1, 1))
-        low, _ = retopo_bake.quad_retopo_and_bake(high, target_faces=2, tex_size=16, bake_samples=1)
+        # A real solver failure is not repeatable, so raise the error Blender raises.
+        object_ops = mock.Mock(wraps=bpy.ops.object)
+        object_ops.quadriflow_remesh.side_effect = RuntimeError("Error: QuadriFlow: Remeshing failed")
+        ops = mock.Mock(wraps=bpy.ops, object=object_ops)
+        with mock.patch.object(bpy, "ops", ops):
+            low, _ = retopo_bake.quad_retopo_and_bake(high, target_faces=60, tex_size=16, bake_samples=1)
+        object_ops.quadriflow_remesh.assert_called_once()
         self.assertEqual(low["retopo_method"], "decimate")
 
 

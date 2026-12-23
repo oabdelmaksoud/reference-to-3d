@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import rig_utils
+import surface_pieces
 
 CATEGORIES = ("humanoid", "biped_ears", "quadruped", "avian", "prop")
 
@@ -403,6 +405,99 @@ def _point_to_segment_dist2(pts: np.ndarray, a: np.ndarray, b: np.ndarray) -> np
     return out
 
 
+# Share of a point's distance that lies on the leg side, d_leg / (d_leg + d_arm), over which
+# control passes from leg to arm. It starts past the midpoint because thighs are thicker than arms.
+ARM_LEG_BLEND = (0.56, 0.72)
+# Distance from the midline, in hip-joint offsets, over which points outside the leg pass to the arm.
+LEG_OUTER_BLEND = (2.0, 2.8)
+# Heights relative to the hips, in skeleton sizes, below which sleeves and legs are looked for as separate
+# branches of a larger piece, and the height over which a branch passes to its own limb.
+BRANCH_LEVELS = tuple(np.linspace(0.09, -0.06, 11))
+BRANCH_BLEND = 0.015
+# Half-width of the band around the midline where left and right limbs fade out, in skeleton sizes.
+MIDLINE_BLEND = 0.055
+# How close, in skeleton sizes, a patch or panel must be to a surface to move with it.
+HOST_REACH = 0.004
+
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _leg_distance_share(vx: np.ndarray, d2: np.ndarray, skel: SkeletonSpec) -> np.ndarray:
+    """Return d_leg / (d_leg + d_arm) on each point's side: below 0.5 the leg is nearer, above 0.5 the arm is."""
+    sides = []
+    for side in ("L", "R"):
+        arm = [i for i, r in enumerate(skel.regions) if r == f"arm_{side}"]
+        leg = [i for i, r in enumerate(skel.regions) if r == f"leg_{side}"]
+        d_arm = np.sqrt(d2[:, arm].min(axis=1).astype(np.float64))
+        d_leg = np.sqrt(d2[:, leg].min(axis=1).astype(np.float64))
+        sides.append(d_leg / np.maximum(d_leg + d_arm, 1e-9))
+    return np.where(vx >= 0.0, *sides)
+
+
+def _arm_share(vx: np.ndarray, nearness: np.ndarray, hold: np.ndarray, skel: SkeletonSpec) -> np.ndarray:
+    """Return how far each point follows the arm (1) rather than the leg (0).
+
+    ``hold`` (from :func:`choose_piece_limbs`) overrides the blend by position as it nears -1 or 1.
+    """
+    hip_x = abs(float(skel.heads[skel.bone_names.index("thigh_L"), 0] - skel.heads[0, 0]))
+    by_position = np.maximum(
+        _smoothstep(*ARM_LEG_BLEND, nearness),
+        _smoothstep(*LEG_OUTER_BLEND, np.abs(vx) / max(hip_x, 1e-9)),
+    )
+    return by_position * (1.0 - np.abs(hold)) + np.maximum(hold, 0.0)
+
+
+def _skeleton_scale(skel: SkeletonSpec) -> float:
+    return max(float(np.linalg.norm(skel.heads.max(axis=0) - skel.heads.min(axis=0))), 0.1)
+
+
+def choose_piece_limbs(
+    points: np.ndarray, pieces: np.ndarray, skel: SkeletonSpec,
+    welded: Optional[np.ndarray] = None, edges: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Return how firmly each point is held to one limb: 1 for the arm, -1 for the leg, 0 to blend.
+
+    A piece off the midline (mitt, cuff, pouch, boot) moves with one limb, because blending from
+    leg to arm inside it would tear it. A piece that reaches the midline spans several limbs, but
+    below the hips its sleeves and legs are separate branches, and each branch moves with its own limb.
+    """
+    hold = np.zeros(len(points))
+    if skel.category not in ("humanoid", "biped_ears") or not len(points):
+        return hold
+    scale = _skeleton_scale(skel)
+    vx = points[:, 0] - float(skel.heads[0, 0])
+    nearness = _leg_distance_share(vx, _point_to_segment_dist2(points, skel.heads, skel.tails), skel)
+    spans_limbs = np.zeros(len(points), dtype=bool)
+    for idx in surface_pieces.members_by_piece(pieces).values():
+        if np.abs(vx[idx]).min() > MIDLINE_BLEND * scale:
+            hold[idx] = 1.0 if np.median(nearness[idx]) > 0.5 else -1.0
+        else:
+            spans_limbs[idx] = True
+    if welded is None or edges is None:
+        return hold
+
+    z_hip = float(skel.heads[skel.bone_names.index("hips"), 2])
+    for level in BRANCH_LEVELS:
+        top = z_hip + level * scale
+        below = spans_limbs & (points[:, 2] < top)
+        idx_below = np.flatnonzero(below)
+        local = np.zeros(len(points), dtype=np.int64)
+        local[idx_below] = np.arange(len(idx_below))
+        edges = edges[below[edges].all(axis=1)]  # each level lies inside the one before
+        same_place = np.unique(welded[idx_below], return_inverse=True)[1].ravel()
+        branches = surface_pieces.connected_pieces(same_place, local[edges])
+        for members in surface_pieces.members_by_piece(branches).values():
+            idx = idx_below[members]
+            if vx[idx].min() < 0.0 < vx[idx].max():
+                continue
+            limb = 1.0 if np.median(nearness[idx]) > 0.5 else -1.0
+            firmness = 1.0 - _smoothstep(top - BRANCH_BLEND * scale, top, points[idx, 2])
+            hold[idx] = np.where(firmness > np.abs(hold[idx]), limb * firmness, hold[idx])
+    return hold
+
+
 def compute_capsule_skin_weights(
     vertices: np.ndarray,
     skel: SkeletonSpec,
@@ -410,6 +505,7 @@ def compute_capsule_skin_weights(
     falloff_power: float = 3.2,
     max_influences: int = 4,
     part_hint: Optional[str] = None,
+    hold: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Compute seam-continuous, bleed-free anatomical skin weights ``(V, B)`` in pure NumPy.
 
@@ -419,6 +515,8 @@ def compute_capsule_skin_weights(
     across touching seams. Two adjacent modular meshes meeting at the same 3D coordinate
     are mathematically guaranteed to receive identical weights (zero cracking or tearing
     across forehead, chin/collar, apron/waist, wrist, or boot seams in any pose).
+    Two exceptions are decided per part instead: hanging accessories, and points that
+    ``hold`` (from :func:`choose_piece_limbs`) ties to the arm or leg their surface belongs to.
     """
     pts = np.asarray(vertices, dtype=np.float64)
     n_v = len(pts)
@@ -427,10 +525,6 @@ def compute_capsule_skin_weights(
         w = np.zeros((n_v, 2), dtype=np.float32)
         w[:, 1] = 1.0
         return w
-
-    def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
-        t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
-        return t * t * (3.0 - 2.0 * t)
 
     d2 = _point_to_segment_dist2(pts, skel.heads, skel.tails)
     scale = max(float(np.linalg.norm(skel.heads.max(axis=0) - skel.heads.min(axis=0))), 0.1)
@@ -465,7 +559,7 @@ def compute_capsule_skin_weights(
     # Lateral Left (+X) / Right (-X) C1-smooth bleed barrier: both value AND derivative
     # vanish cleanly at x=cx so the crotch/midline anchors smoothly to hips/spine with
     # zero left-vs-right leg tug-of-war or 4-way tie cliffs.
-    mid_blend = 0.055 * scale
+    mid_blend = MIDLINE_BLEND * scale
     for bi, reg in enumerate(skel.regions):
         if reg.endswith("_L") or reg in ("leg_FL", "leg_BL"):
             raw[:, bi] *= _smoothstep(0.0, mid_blend, vx).astype(np.float32)
@@ -521,17 +615,12 @@ def compute_capsule_skin_weights(
                         raw[:, bmap[bname]] *= (g_arm_x * g_arm_z * g_floor).astype(np.float32)
 
         # 3. Legs smoothly gated below waist so upper torso/bib never stretches during high-knee run!
-        #    and laterally inside the leg column ONLY above the knee so wide boots keep 100% leg weight
-        #    while arms/mitts hanging near hips stay leg-free.
         if "hips" in bmap:
             z_hip = float(skel.heads[bmap["hips"], 2])
             g_leg_z = 1.0 - _smoothstep(z_hip - 0.02 * scale, z_hip + 0.09 * scale, vz)
-            hip_ref_x = abs(float(skel.heads[bmap["thigh_L"], 0]) - cx) if "thigh_L" in bmap else (0.085 * scale)
-            g_leg_x = 1.0 - g_above_boot * _smoothstep(hip_ref_x * 1.08, hip_ref_x * 1.65, np.abs(vx))
-            g_leg = (g_leg_z * g_leg_x).astype(np.float32)
             for bi, reg in enumerate(skel.regions):
                 if reg.startswith("leg_"):
-                    raw[:, bi] *= g_leg
+                    raw[:, bi] *= g_leg_z.astype(np.float32)
 
         # 4. Head bones smoothly gated above upper chest so chest/bib stays grounded
         if "neck" in bmap and "chest" in bmap:
@@ -540,7 +629,24 @@ def compute_capsule_skin_weights(
                 if bname in bmap:
                     raw[:, bmap[bname]] *= g_head_z.astype(np.float32)
 
-        # 5. Independent hanging accessories & trailing props (satchels, bags, straps, buttons,
+        # 5. Each point follows its nearer limb, never both, so thighs ignore resting hands and mitts
+        #    ignore legs. Blending two normalized weight sets keeps the hand-over smooth.
+        #    Below the knee legs keep their weight, so wide boots stay with the leg.
+        nearness = _leg_distance_share(vx, d2, skel)
+        leg_kept = 1.0 - g_above_boot
+        if hold is None:
+            hold = np.zeros(n_v)
+        share = _arm_share(vx, nearness, hold, skel)
+        leg_kept = leg_kept * (1.0 - np.maximum(hold, 0.0))
+        is_arm = np.array([reg.startswith("arm_") for reg in skel.regions])
+        is_leg = np.array([reg.startswith("leg_") for reg in skel.regions])
+        leg_side = raw.astype(np.float64) * ~is_arm
+        arm_side = raw * np.where(is_leg[None, :], leg_kept[:, None], 1.0)
+        leg_side /= np.maximum(leg_side.sum(axis=1, keepdims=True), 1e-30)
+        arm_side /= np.maximum(arm_side.sum(axis=1, keepdims=True), 1e-30)
+        raw = ((1.0 - share[:, None]) * leg_side + share[:, None] * arm_side).astype(np.float32)
+
+        # 6. Independent hanging accessories & trailing props (satchels, bags, straps, buttons,
         #    hair braids, hair bows): isolate strictly to their anchor region (torso or head)
         #    so swinging arms/legs NEVER grab or warp a nearby bag or braid! Structural body
         #    and garment parts remain on the unified continuous field W(x, y, z) above.
@@ -606,6 +712,7 @@ def compute_heat_diffusion_skin_weights(
     max_influences: int = 4,
     part_hint: str = "",
     falloff_power: float = 3.2,
+    hold: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Compute topology-aware surface Laplacian heat-diffusion skinning weights (N, B).
 
@@ -629,7 +736,8 @@ def compute_heat_diffusion_skin_weights(
         return np.zeros((0, n_b), dtype=np.float32)
 
     prior = compute_capsule_skin_weights(
-        pts, skel, falloff_power=falloff_power, max_influences=n_b, part_hint=part_hint
+        pts, skel, falloff_power=falloff_power, max_influences=n_b, part_hint=part_hint,
+        hold=hold,
     ).astype(np.float64)
     if len(f) == 0:
         return rig_utils.normalize_skin_weights(
@@ -1381,6 +1489,51 @@ def _key_bone(pb: Any, keys: Sequence[Tuple[int, Any, Any]], category: str) -> N
         pb.keyframe_insert(data_path="rotation_euler", frame=fr)
 
 
+def _choose_limbs_per_mesh(meshes: Sequence[Any], primary: Sequence[Any], skel: SkeletonSpec) -> Dict[str, np.ndarray]:
+    """Return :func:`choose_piece_limbs` per mesh name.
+
+    Patches, stitches and sewn-on panels copy the surface they sit on, and fibers the one they grow from.
+    """
+    surface = surface_pieces.merge_surface(primary)
+    scale = _skeleton_scale(skel)
+    welded = surface_pieces.weld_by_position(surface.points, 1e-5 * scale)
+    pieces = surface_pieces.connected_pieces(welded, surface.edges)
+    hold = choose_piece_limbs(surface.points, pieces, skel, welded, surface.edges)
+    if skel.category in ("humanoid", "biped_ears"):
+        vx = surface.points[:, 0] - float(skel.heads[0, 0])
+        nearness = _leg_distance_share(vx, _point_to_segment_dist2(surface.points, skel.heads, skel.tails), skel)
+        members = surface_pieces.members_by_piece(pieces)
+        trees: Dict[int, Any] = {}
+
+        def hold_of_host(host: int, idx: np.ndarray) -> np.ndarray:
+            """Return the host's hold where it is nearest to each of these points."""
+            on_host = members[host]
+            if np.ptp(hold[on_host]) == 0.0:
+                return np.full(len(idx), hold[on_host[0]])
+            if host not in trees:
+                trees[host] = surface_pieces.point_tree(surface.points[on_host])
+            return hold[on_host[[trees[host].find(p)[1] for p in surface.points[idx].tolist()]]]
+
+        def would_crack(idx: np.ndarray, host: int) -> np.ndarray:
+            own, other = (_arm_share(vx[idx], nearness[idx], h, skel) for h in (hold[idx], hold_of_host(host, idx)))
+            return np.abs(own - other) > 0.05
+
+        separate = [p for p, idx in members.items() if np.abs(vx[idx]).min() > MIDLINE_BLEND * scale]
+        for piece, host in surface_pieces.find_host_pieces(
+            surface, welded, pieces, separate, would_crack, HOST_REACH * scale
+        ):
+            hold[members[piece]] = hold_of_host(host, members[piece])
+
+    spans = {o.name: slice(int(a), int(b)) for o, a, b in zip(primary, surface.starts, surface.starts[1:])}
+    holds = {name: hold[span] for name, span in spans.items()}
+    for o in meshes:
+        if o.name not in holds and len(o.data.vertices):
+            host = spans.get(re.sub(r"[._]?(wool_?)?fibers.*$", "", o.name, flags=re.IGNORECASE), slice(0, len(hold)))
+            near = surface_pieces.nearest_point_on(surface, surface_pieces.world_points(o), host, 0.03 * scale)
+            holds[o.name] = np.where(near >= 0, hold[near], 0.0)
+    return holds
+
+
 def build_rig_and_animations_in_blender(
     mesh_objs: Sequence[Any],
     *,
@@ -1412,10 +1565,7 @@ def build_rig_and_animations_in_blender(
         nv = len(o.data.vertices)
         if nv == 0:
             continue
-        co = np.empty((nv, 3), dtype=np.float64)
-        o.data.vertices.foreach_get("co", co.ravel())
-        mw = np.asarray(o.matrix_world, dtype=np.float64)
-        wpts = (co @ mw[:3, :3].T) + mw[:3, 3]
+        wpts = surface_pieces.world_points(o)
         all_pts.append(wpts)
         part_bounds[o.name] = (wpts.min(axis=0), wpts.max(axis=0))
     merged_pts = np.concatenate(all_pts, axis=0)
@@ -1427,6 +1577,7 @@ def build_rig_and_animations_in_blender(
         part_bounds=part_bounds,
     )
     clip_list = list(clips) if clips else list(DEFAULT_CLIPS[skel.category])
+    holds = _choose_limbs_per_mesh(meshes, primary, skel)
 
     # Build exact Blender ARMATURE using fitted heads & tails
     arm_data = bpy.data.armatures.new(rig_name)
@@ -1478,9 +1629,9 @@ def build_rig_and_animations_in_blender(
             n_tri = len(o.data.loop_triangles)
             tri_idx = np.empty((n_tri, 3), dtype=np.int32)
             o.data.loop_triangles.foreach_get("vertices", tri_idx.ravel())
-            w = compute_heat_diffusion_skin_weights(co, tri_idx, skel, part_hint=o.name)
+            w = compute_heat_diffusion_skin_weights(co, tri_idx, skel, part_hint=o.name, hold=holds.get(o.name))
         else:
-            w = compute_capsule_skin_weights(co, skel, part_hint=o.name)
+            w = compute_capsule_skin_weights(co, skel, part_hint=o.name, hold=holds.get(o.name))
         mod = rig_utils.bind_skin_weights(o, arm_obj, w, skel.bone_names, max_influences=4)
         # Dual-Quaternion skinning eliminates candy-wrapper joint collapse & preserves plush volume!
         mod.use_deform_preserve_volume = True

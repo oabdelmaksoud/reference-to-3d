@@ -1,0 +1,165 @@
+"""Find the connected surface pieces of a character and the larger surface each small piece sits on."""
+from __future__ import annotations
+
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Sequence, Tuple
+
+import numpy as np
+
+SAMPLES_PER_PIECE = 64
+LYING_ON_SHARE = 0.5  # a patch or stitch touches its surface nearly everywhere, a resting mitt in one spot
+SEWN_EDGE_SHARE = 0.1  # a panel cut from a coat may meet it along a small part of its open edge
+
+
+class Surface(NamedTuple):
+    """All meshes merged in world space. ``starts[i]`` is the first point of mesh ``i``."""
+    points: np.ndarray
+    edges: np.ndarray
+    edge_uses: np.ndarray  # how many polygon sides use each edge
+    polygons: List[Tuple[int, ...]]
+    starts: np.ndarray
+
+
+def world_points(obj: Any) -> np.ndarray:
+    co = np.empty((len(obj.data.vertices), 3), dtype=np.float64)
+    obj.data.vertices.foreach_get("co", co.ravel())
+    mw = np.asarray(obj.matrix_world, dtype=np.float64)
+    return (co @ mw[:3, :3].T) + mw[:3, 3]
+
+
+def merge_surface(objs: Sequence[Any]) -> Surface:
+    points = [world_points(o) for o in objs]
+    starts = np.cumsum([0] + [len(p) for p in points])
+    edges, uses, polygons = [], [], []
+    for obj, start in zip(objs, starts.tolist()):
+        pairs = np.empty((len(obj.data.edges), 2), dtype=np.int32)
+        obj.data.edges.foreach_get("vertices", pairs.ravel())
+        sides = np.empty(len(obj.data.loops), dtype=np.int32)
+        obj.data.loops.foreach_get("edge_index", sides)
+        edges.append(pairs.astype(np.int64) + start)
+        uses.append(np.bincount(sides, minlength=len(pairs)))
+        polygons += [tuple(v + start for v in p.vertices) for p in obj.data.polygons]
+    return Surface(np.concatenate(points), np.concatenate(edges), np.concatenate(uses), polygons, starts)
+
+
+def weld_by_position(points: np.ndarray, eps: float) -> np.ndarray:
+    """Give points that share a position the same index."""
+    return np.unique(np.round(points / eps).astype(np.int64), axis=0, return_inverse=True)[1].ravel()
+
+
+def connected_pieces(welded: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Label each point with its connected piece.
+
+    Joining by position keeps a panel cut from a coat in the coat's piece, even across meshes.
+    """
+    a, b = welded[edges[:, 0]], welded[edges[:, 1]]
+    label = np.arange(int(welded.max()) + 1 if len(welded) else 0)
+    while True:
+        lowest = np.minimum(label[a], label[b])
+        merged = label.copy()
+        np.minimum.at(merged, label[a], lowest)
+        np.minimum.at(merged, label[b], lowest)
+        while not np.array_equal(merged, merged[merged]):
+            merged = merged[merged]
+        if np.array_equal(merged, label):
+            return label[welded]
+        label = merged
+
+
+def members_by_piece(pieces: np.ndarray) -> Dict[int, np.ndarray]:
+    order = np.argsort(pieces, kind="stable")
+    groups = np.split(order, np.flatnonzero(np.diff(pieces[order])) + 1) if len(order) else []
+    return {int(pieces[g[0]]): g for g in groups}
+
+
+def _open_edge_points(surface: Surface, welded: np.ndarray) -> np.ndarray:
+    """Mark points on edges with a single polygon, ignoring splits that only separate UVs or normals."""
+    pairs = np.sort(welded[surface.edges], axis=1)
+    _, same = np.unique(pairs, axis=0, return_inverse=True)
+    same = same.ravel()
+    is_open = np.bincount(same, weights=surface.edge_uses)[same] == 1 if len(same) else np.zeros(0, bool)
+    marked = np.zeros(len(surface.points), dtype=bool)
+    marked[surface.edges[is_open].ravel()] = True
+    return marked
+
+
+def _sample(idx: np.ndarray) -> np.ndarray:
+    return idx[np.linspace(0, len(idx) - 1, min(len(idx), SAMPLES_PER_PIECE)).astype(int)]
+
+
+def find_host_pieces(
+    surface: Surface, welded: np.ndarray, pieces: np.ndarray, candidates: Sequence[int],
+    would_crack: Callable[[np.ndarray, int], np.ndarray], reach: float,
+) -> Iterator[Tuple[int, int]]:
+    """Yield ``(piece, host)`` for candidates lying on, or sewn to, a larger piece.
+
+    ``would_crack(points, host)`` marks where the points would move apart from the host. A sewn
+    edge counts only there: a sleeve already matches the torso at the shoulder, so it keeps its arm.
+    Larger pieces come first, and each result is yielded before the next piece is examined, so the
+    caller can settle a host before the pieces that follow it.
+    """
+    if not candidates or not surface.polygons:
+        return
+    from mathutils.bvhtree import BVHTree
+
+    members = members_by_piece(pieces)
+    size = {p: float(np.linalg.norm(np.ptp(surface.points[idx], axis=0))) for p, idx in members.items()}
+    tree = BVHTree.FromPolygons(surface.points.tolist(), surface.polygons)
+    polygon_piece = [int(pieces[p[0]]) for p in surface.polygons]
+    open_edge = _open_edge_points(surface, welded)
+
+    def main_neighbour(piece: int, idx: np.ndarray, needed: float) -> Tuple[int, List[int]]:
+        """Return the closest larger piece within reach of enough points, and those points.
+
+        Closeness outweighs count: a panel 0.1 mm from its coat belongs to the coat, not to the
+        torso a few millimetres behind it.
+        """
+        touching: Dict[int, List[int]] = {}
+        closeness: Dict[int, float] = {}
+        for i, point in zip(idx.tolist(), surface.points[idx].tolist()):
+            gaps: Dict[int, float] = {}
+            for hit in tree.find_nearest_range(point, reach):
+                p = polygon_piece[hit[2]]
+                if size[p] > size[piece]:
+                    gaps[p] = min(hit[3], gaps.get(p, reach))
+            for p, gap in gaps.items():
+                touching.setdefault(p, []).append(i)
+                closeness[p] = closeness.get(p, 0.0) + 1.0 / (gap + 0.01 * reach)
+        enough = [p for p, near in touching.items() if len(near) > needed * len(idx)]
+        host = max(enough, key=closeness.get, default=-1)
+        return host, touching.get(host, [])
+
+    for piece in sorted(candidates, key=lambda p: -size[p]):
+        sample = _sample(members[piece])
+        host, touching = main_neighbour(piece, sample, LYING_ON_SHARE)
+        if touching:
+            yield piece, host
+            continue
+        rim = members[piece][open_edge[members[piece]]]
+        if not len(rim):
+            continue
+        sample = _sample(rim)
+        host, touching = main_neighbour(piece, sample, SEWN_EDGE_SHARE)
+        if touching and would_crack(np.array(touching), host).sum() > SEWN_EDGE_SHARE * len(sample):
+            yield piece, host
+
+
+def point_tree(points: np.ndarray) -> Any:
+    from mathutils.kdtree import KDTree
+
+    tree = KDTree(len(points))
+    for i, point in enumerate(points.tolist()):
+        tree.insert(point, i)
+    tree.balance()
+    return tree
+
+
+def nearest_point_on(surface: Surface, points: np.ndarray, only: slice, reach: float) -> np.ndarray:
+    """Return, for each point, a surface point of the nearest polygon in ``only``, or -1 beyond ``reach``."""
+    from mathutils.bvhtree import BVHTree
+
+    polygons = [p for p in surface.polygons if only.start <= p[0] < only.stop]
+    if not polygons:
+        return np.full(len(points), -1)
+    tree = BVHTree.FromPolygons(surface.points.tolist(), polygons)
+    hits = (tree.find_nearest(p, reach)[2] for p in points.tolist())
+    return np.array([-1 if h is None else polygons[h][0] for h in hits], dtype=np.int64)
