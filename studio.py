@@ -109,13 +109,13 @@ def build_softbox_world():
     sep = nt.nodes.new("ShaderNodeSeparateXYZ")
     ramp = nt.nodes.new("ShaderNodeValToRGB")
     ramp.color_ramp.elements[0].position = 0.0
-    ramp.color_ramp.elements[0].color = (0.18, 0.17, 0.16, 1.0)
+    ramp.color_ramp.elements[0].color = (0.12, 0.10, 0.08, 1.0)
     e_mid = ramp.color_ramp.elements.new(0.45)
-    e_mid.color = (0.42, 0.44, 0.48, 1.0)
+    e_mid.color = (0.30, 0.28, 0.26, 1.0)
     ramp.color_ramp.elements[-1].position = 0.85
-    ramp.color_ramp.elements[-1].color = (0.92, 0.89, 0.84, 1.0)
+    ramp.color_ramp.elements[-1].color = (0.86, 0.82, 0.76, 1.0)
     bg = nt.nodes.new("ShaderNodeBackground")
-    bg.inputs["Strength"].default_value = 0.85
+    bg.inputs["Strength"].default_value = 0.42
     out = nt.nodes.new("ShaderNodeOutputWorld")
     nt.links.new(tc.outputs["Generated"], sep.inputs["Vector"])
     nt.links.new(sep.outputs["Z"], ramp.inputs["Fac"])
@@ -200,10 +200,22 @@ if "maps" in spec:
 scene = b.context.scene
 scene.render.engine = "CYCLES"
 scene.cycles.samples = 24
-scene.cycles.use_denoising = True
+try:
+    import _cycles
+    scene.cycles.use_denoising = bool(getattr(_cycles, "with_openimagedenoise", False))
+except Exception:
+    scene.cycles.use_denoising = False
 scene.render.resolution_x = 800
 scene.render.resolution_y = 720
 scene.render.resolution_percentage = 100
+try:
+    scene.view_settings.view_transform = "AgX"
+    scene.view_settings.look = "AgX - Medium High Contrast"
+except Exception:
+    try:
+        scene.view_settings.view_transform = "Filmic"
+    except Exception:
+        pass
 softbox_world = build_softbox_world()
 white_world = build_white_world()
 scene.world = softbox_world
@@ -227,11 +239,17 @@ floor_bs["Roughness"].default_value = 0.88
 floor.data.materials.append(floor_mat)
 
 lamps = []
-for xyz, power in [((-1, -1, 2), 95), ((1, 1, 1.5), 120), ((1, -2, 1), 35)]:
+# Directional 3-point lookdev rig: warm side key (form + micro-relief), subtle cool fill, warm rim (fur/knit halo).
+for xyz, power, lsize, lcol in [
+    ((-1.35, -1.25, 1.85), 165, 0.85, (1.00, 0.96, 0.91)),
+    ((1.60, -1.50, 0.90), 32, 1.80, (0.91, 0.95, 1.00)),
+    ((1.15, 1.45, 1.55), 115, 0.75, (1.00, 0.95, 0.88)),
+]:
     b.ops.object.light_add(type="AREA", location=center + Vector(xyz) * size)
     lamp = b.context.object
     lamp.data.energy = power * size ** 2
-    lamp.data.size = 1.3 * size
+    lamp.data.size = lsize * size
+    lamp.data.color = lcol
     aim(lamp)
     lamps.append(lamp)
 

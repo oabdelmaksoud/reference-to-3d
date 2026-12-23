@@ -4,7 +4,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-KINDS = ("wool", "brushed", "wood", "stone", "leather", "ceramic", "burlap", "organza")
+KINDS = ("wool", "felt", "oatmeal_linen", "aged_leather",
+         "brushed", "wood", "stone", "leather", "ceramic", "burlap", "organza")
 
 # Fixed physical-frequency noise tile (512x512) sampled bilinearly so continuous
 # grain and normal relief remain resolution-invariant from 512 up to 8192.
@@ -39,12 +40,53 @@ def field(kind, u, v, seed):
     a, b = 2 * np.pi * u, 2 * np.pi * v
     wave = np.sin(5 * a + 3 * b) + .45 * np.sin(13 * a - 8 * b)
     grain = _periodic_grain(u, v, seed)
+    macro = _periodic_grain(u, v, seed + 101, base_res=48)
     if kind == "wool":
         phase = 24 * a + 9 * b + .45 * wave + .16 * np.sin(47 * a - 11 * b)
         # Ply groove peaks at 1.0 in recessed crevices and 0.0 on yarn crowns.
         ply = (.5 + .5 * np.cos(phase)) ** 3
-        h = (0.3125 - ply) + .16 * np.sin(6 * phase + wave) + .042 * grain
-        return h, .91 - .16 * ply + .032 * grain, .91 + .025 * wave, 0
+        h = (0.3125 - ply) + .16 * np.sin(6 * phase + wave) + .042 * grain + .035 * macro
+        return h, .90 - .16 * ply + .032 * grain + .028 * macro, .91 + .025 * wave + .018 * macro, 0
+    if kind == "felt":
+        # Chaotic multi-directional needle-felted wool fur (zero grid weave!) with salt-and-pepper mottling.
+        warp = _periodic_grain(u, v, seed + 203, base_res=96)
+        fib = np.zeros_like(grain, dtype=np.float32)
+        for k, (fx, fy, w_k) in enumerate([
+            (19, 7, 0.22), (-11, 23, 0.20), (29, -17, 0.18),
+            (-31, -13, 0.16), (43, 19, 0.14), (-23, 41, 0.12), (53, -37, 0.10),
+        ]):
+            fib += w_k * np.sin(fx * a + fy * b + 1.35 * warp + 0.7 * k)
+        fine = _periodic_grain(u, v, seed + 307, base_res=256)
+        speck = np.clip(grain, -2.2, 2.2)
+        h = 0.42 * fib + 0.18 * fine + 0.12 * macro + 0.06 * speck
+        # Rich salt-and-pepper multi-tone needle-felt luminance variation (remains 100% tintable).
+        albedo = 0.84 + 0.08 * fib + 0.075 * macro + 0.055 * fine + 0.045 * speck
+        rough = 0.95 - 0.02 * fib + 0.015 * macro
+        return h, albedo, rough, 0
+    if kind == "oatmeal_linen":
+        # Soft irregular slub linen/canvas with organic oatmeal speckles and warm mottling.
+        slub_u = 0.35 * _periodic_grain(u, v, seed + 401, base_res=64)
+        slub_v = 0.35 * _periodic_grain(u, v, seed + 409, base_res=64)
+        wx = np.cos(38.0 * a + slub_u)
+        wy = np.cos(36.0 * b + slub_v)
+        weave = 0.5 * (np.maximum(0.0, wx) + np.maximum(0.0, wy))
+        fleck_g = _periodic_grain(u, v, seed + 419, base_res=256)
+        dark_fleck = np.maximum(0.0, fleck_g - 1.35) * 0.22
+        light_fleck = np.maximum(0.0, -fleck_g - 1.35) * 0.14
+        h = 0.58 * (weave - 0.36) + 0.09 * macro + 0.04 * grain
+        albedo = 0.87 + 0.08 * (weave - 0.36) + 0.065 * macro - dark_fleck + light_fleck + 0.025 * grain
+        rough = 0.89 - 0.03 * weave + 0.025 * macro
+        return h, albedo, rough, 0
+    if kind == "aged_leather":
+        # Chunky worn pebbled boot/strap leather with subtle scuffs and dusty speckle patina.
+        peb = np.abs(np.sin(29 * a + 0.8 * wave + 0.6 * macro) * np.sin(25 * b - 0.8 * wave)) ** 0.48
+        dust_g = _periodic_grain(u, v, seed + 503, base_res=256)
+        dust = np.maximum(0.0, dust_g - 1.50) * 0.18
+        scuff = 0.05 * np.maximum(0.0, macro - 0.4)
+        h = 0.62 * (peb - 0.64) + 0.07 * macro + 0.04 * grain
+        albedo = 0.74 + 0.18 * peb + 0.06 * macro + dust + scuff
+        rough = 0.64 - 0.10 * peb + 0.14 * dust + 0.05 * macro
+        return h, albedo, rough, 0
     if kind == "brushed":
         lines = np.sin(301 * b + .3 * wave) + .55 * np.cos(173 * b + wave)
         return .08 * lines + .018 * grain, .92 + .023 * lines, .33 + .065 * lines + .025 * grain, 1

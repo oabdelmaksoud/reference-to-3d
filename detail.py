@@ -799,3 +799,192 @@ def fibers(obj, mat, count, length, width, seed=1803, outward_bias=0.35,
                 faces=idx, mat=mat, vcol=vcol)
     fuzz.parent = obj
     return fuzz
+
+
+def _vertex_normals(points, faces):
+    """Compute smooth area-weighted per-vertex normals in pure NumPy."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    f = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
+    n = np.zeros_like(p)
+    fn = np.cross(p[f[:, 1]] - p[f[:, 0]], p[f[:, 2]] - p[f[:, 0]])
+    for k in range(3):
+        np.add.at(n, f[:, k], fn)
+    return unit(n)
+
+
+def organic_displace(points, faces, strength=0.004, freq=14.0, seed=1803, slump=0.0):
+    """Apply multi-octave organic 3D surface displacement and optional gravity slump.
+
+    Breaks rigid CAD flatness on plush hats, mittens, sleeves, aprons and boots.
+    """
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3).copy()
+    nrm = _vertex_normals(p, faces)
+    rng = np.random.default_rng(int(seed))
+    disp = np.zeros(len(p), dtype=np.float64)
+    amp = float(strength)
+    f_cur = float(freq)
+    for _ in range(3):
+        dirs = rng.normal(size=(4, 3))
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        phases = rng.uniform(0.0, TAU, size=4)
+        proj = (p @ dirs.T) * f_cur + phases[None, :]
+        disp += amp * np.mean(np.sin(proj), axis=1)
+        amp *= 0.48
+        f_cur *= 2.07
+    p += nrm * disp[:, None]
+    if slump:
+        z_min, z_max = float(p[:, 2].min()), float(p[:, 2].max())
+        span = max(z_max - z_min, 1e-6)
+        t = (p[:, 2] - z_min) / span
+        # Soft gravity puff: lower-middle bulges outward slightly and settles downward.
+        puff = np.sin(np.pi * np.clip(t, 0.0, 1.0)) * (1.0 - 0.55 * t)
+        ctr_xy = p[:, :2].mean(axis=0)
+        rad = p[:, :2] - ctr_xy
+        r_len = np.linalg.norm(rad, axis=1, keepdims=True)
+        r_dir = np.where(r_len > 1e-8, rad / np.maximum(r_len, 1e-8), 0.0)
+        p[:, :2] += r_dir * (float(slump) * 0.65 * puff)[:, None]
+        p[:, 2] -= float(slump) * 0.45 * (t * (1.0 - 0.35 * t))
+    return p.astype(np.float32)
+
+
+def knit_displace(points, faces, uv, rows=28, cols=44, depth=0.0028):
+    """Displace a subdivided garment mesh along normals with 3D V-stitch knit/rib relief."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    nrm = _vertex_normals(p, faces)
+    uv_arr = np.asarray(uv, dtype=np.float64).reshape(-1, 2)
+    u_ang = TAU * float(cols) * uv_arr[:, 0]
+    v_ang = TAU * float(rows) * uv_arr[:, 1]
+    # Chunky hand-knit V-stitch + vertical rib silhouette displacement.
+    v_shift = 0.55 * np.abs(np.sin(0.5 * u_ang))
+    course = 0.5 + 0.5 * np.cos(v_ang - 1.4 * v_shift)
+    rib = 0.5 + 0.5 * np.cos(u_ang)
+    relief = (0.65 * (course * rib) + 0.35 * rib - 0.42) * float(depth)
+    return (p + nrm * relief[:, None]).astype(np.float32)
+
+
+def _running_stitch_patches(path, normal_hint=(0, -1, 0), pitch=0.009, dash_ratio=0.58,
+                            radius=0.0012, lift=0.0011, sides=8):
+    """Build physical 3D arched dashed hand-sewn running stitches along a seam path."""
+    g = np.asarray(path, dtype=float).reshape(-1, 3)
+    s_raw = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(g, axis=0), axis=1))]
+    total = float(s_raw[-1])
+    if total < 1e-6:
+        return []
+    n_st = max(2, int(round(total / float(pitch))))
+    nh = unit(np.asarray(normal_hint, dtype=float))
+    patches = []
+    for i in range(n_st):
+        s0 = (i + 0.5 * (1.0 - dash_ratio)) * (total / n_st)
+        s1 = (i + 0.5 * (1.0 + dash_ratio)) * (total / n_st)
+        ss = np.linspace(s0, s1, 7)
+        pts = np.column_stack([np.interp(ss, s_raw, g[:, k]) for k in range(3)])
+        arch = np.sin(np.pi * np.linspace(0.0, 1.0, 7))
+        pts = pts + nh[None, :] * (float(lift) * arch - 0.35 * float(radius))[:, None]
+        patches.append(sweep(pts, float(radius), sides=sides, closed=False, cap=True))
+    return patches
+
+
+def running_stitch(name, path, mat, normal_hint=(0, -1, 0), pitch=0.009,
+                   dash_ratio=0.58, radius=0.0012, lift=0.0011):
+    """Create physical 3D hand-sewn dashed running stitches along an apron, pocket or boot seam."""
+    return combine(name, _running_stitch_patches(path, normal_hint, pitch, dash_ratio, radius, lift), mat)
+
+
+def _felt_fuzz_patches(points, faces, count, length=0.0065, width=0.00055,
+                       curl=0.38, seed=1803, outward_bias=0.40, center=None):
+    """Generate dense, short, multi-angle curled needle-felted wool tufts with COLOR_0 gradient."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    f = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
+    rng = np.random.default_rng(int(seed))
+    a, b, c = p[f[:, 0]], p[f[:, 1]], p[f[:, 2]]
+    cross = np.cross(b - a, c - a)
+    area = np.linalg.norm(cross, axis=1)
+    tri_nrm = unit(cross)
+    tri_ctr = (a + b + c) / 3.0
+    ref_ctr = np.asarray(center, dtype=float) if center is not None else p.mean(axis=0)
+    out_w = np.clip(np.sum(tri_nrm * unit(tri_ctr - ref_ctr), axis=1) + outward_bias, 0.10, 1.40)
+    weights = np.maximum(area * out_w, 1e-12)
+    ids = rng.choice(len(f), int(count), p=weights / weights.sum())
+    bary = rng.dirichlet([1.0, 1.0, 1.0], int(count))
+    root = (p[f[ids]] * bary[..., None]).sum(axis=1)
+    normal = tri_nrm[ids]
+    side = unit(np.cross(normal, rng.normal(size=root.shape)))
+    drift = np.cross(side, normal)
+    sz = float(length) * rng.uniform(0.42, 1.45, (int(count), 1))
+    edge = side * float(width) * rng.uniform(0.40, 0.72, (int(count), 1))
+    # Curled fuzzy felted silhouette: shorter, springier, higher normal lift for backlit fur halo.
+    bend = float(curl) * rng.uniform(-1.0, 1.0, (int(count), 1))
+    layers = []
+    for t in (0.0, 0.35, 0.70, 1.0):
+        c_pt = (root
+                + sz * ((0.95 * t - 0.32 * t * t - 0.015) * normal
+                        + (0.58 * t * t) * drift
+                        + (bend * (t ** 1.6)) * side))
+        layers.append(c_pt - edge * (1.0 - 0.85 * t))
+        if t < 1.0:
+            layers.append(c_pt + edge * (1.0 - 0.85 * t))
+    pts_out = np.stack(layers, axis=1).astype(np.float32)
+    idx = np.arange(int(count), dtype=np.int32)[:, None] * 7 + np.array(
+        [0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5, 4, 5, 6], dtype=np.int32
+    )
+    shade = np.array([0.70, 0.70, 0.84, 0.84, 0.94, 0.94, 1.00], dtype=np.float32)
+    vcol = np.ones((int(count), 7, 4), dtype=np.float32)
+    vcol[:, :, :3] = shade[None, :, None]
+    return pts_out.reshape(-1, 3), idx.reshape(-1, 3), vcol.reshape(-1, 4)
+
+
+def felt_fuzz(obj, mat, count, length=0.0065, width=0.00055, curl=0.38,
+              seed=1803, outward_bias=0.40, center=None):
+    """Attach dense needle-felted wool silhouette fuzz to a plush/animal Blender mesh."""
+    _require_bpy()
+    if count <= 0:
+        return None
+    data = obj.data
+    data.calc_loop_triangles()
+    p = np.empty((len(data.vertices), 3), dtype='f')
+    data.vertices.foreach_get("co", p.ravel())
+    f = np.empty((len(data.loop_triangles), 3), dtype='i')
+    data.loop_triangles.foreach_get("vertices", f.ravel())
+    pts, idx, vcol = _felt_fuzz_patches(p, f, count, length, width, curl, seed, outward_bias, center)
+    fuzz = mesh(name=obj.name + ".fibers", points=pts, faces=idx, mat=mat, vcol=vcol)
+    fuzz.visible_shadow = False
+    fuzz.parent = obj
+    return fuzz
+
+
+def displace_mesh(obj, strength=0.004, freq=14.0, seed=1803, slump=0.0):
+    """Apply organic_displace() in-place on a Blender mesh object."""
+    _require_bpy()
+    data = obj.data
+    data.calc_loop_triangles()
+    p = np.empty((len(data.vertices), 3), dtype='f')
+    data.vertices.foreach_get("co", p.ravel())
+    f = np.empty((len(data.loop_triangles), 3), dtype='i')
+    data.loop_triangles.foreach_get("vertices", f.ravel())
+    new_p = organic_displace(p, f, strength=strength, freq=freq, seed=seed, slump=slump)
+    data.vertices.foreach_set("co", new_p.ravel())
+    data.update()
+    return obj
+
+
+def displace_knit(obj, rows=28, cols=44, depth=0.0028):
+    """Apply knit_displace() in-place on a UV-mapped Blender garment mesh."""
+    _require_bpy()
+    data = obj.data
+    if not data.uv_layers.active:
+        raise ValueError("displace_knit requires an active UV layer on " + obj.name)
+    data.calc_loop_triangles()
+    p = np.empty((len(data.vertices), 3), dtype='f')
+    data.vertices.foreach_get("co", p.ravel())
+    f = np.empty((len(data.loop_triangles), 3), dtype='i')
+    data.loop_triangles.foreach_get("vertices", f.ravel())
+    uv_per_vert = np.zeros((len(data.vertices), 2), dtype=np.float32)
+    uv_layer = data.uv_layers.active.data
+    for poly in data.polygons:
+        for li in poly.loop_indices:
+            vi = data.loops[li].vertex_index
+            uv_per_vert[vi] = uv_layer[li].uv
+    new_p = knit_displace(p, f, uv_per_vert, rows=rows, cols=cols, depth=depth)
+    data.vertices.foreach_set("co", new_p.ravel())
+    data.update()
+    return obj

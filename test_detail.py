@@ -92,6 +92,9 @@ class DetailTests(unittest.TestCase):
     def test_maps_all_kinds_and_determinism(self):
         self.assertIn("burlap", surfaces.KINDS)
         self.assertIn("organza", surfaces.KINDS)
+        self.assertIn("felt", surfaces.KINDS)
+        self.assertIn("oatmeal_linen", surfaces.KINDS)
+        self.assertIn("aged_leather", surfaces.KINDS)
         with tempfile.TemporaryDirectory() as tmp:
             for kind in surfaces.KINDS:
                 folder = Path(tmp) / kind
@@ -393,6 +396,57 @@ class DetailTests(unittest.TestCase):
                 self.assertLess(float(np.abs(np.linalg.norm(n, axis=2) - 1.0).max()), 0.025)
             with Image.open(dst / "orm.png") as oim:
                 self.assertEqual(oim.size, (256, 256))
+
+    def test_organic_plush_helpers_and_lookdev_qa(self):
+        """Verify organic_displace, knit_displace, running_stitch, felt_fuzz, and flat-plastic QA detection."""
+        # Base cylindrical garment patch
+        u = np.linspace(0, 1, 25)
+        v = np.linspace(0, 1, 17)
+        uu, vv = np.meshgrid(u, v)
+        pts_grid = np.stack([0.05 * np.cos(2 * np.pi * uu),
+                             0.05 * np.sin(2 * np.pi * uu),
+                             0.12 * vv], axis=-1)
+        p, f, uv = detail.grid(pts_grid, (1.0, 1.0))
+
+        p_org = detail.organic_displace(p, f, strength=0.004, freq=18.0, seed=7, slump=0.008)
+        self.assertEqual(p_org.shape, p.shape)
+        self.assertGreater(float(np.linalg.norm(p_org - p, axis=1).mean()), 0.001)
+        self.assertTrue(np.isfinite(p_org).all())
+
+        p_knit = detail.knit_displace(p, f, uv, rows=12, cols=20, depth=0.003)
+        self.assertEqual(p_knit.shape, p.shape)
+        self.assertGreater(float(np.linalg.norm(p_knit - p, axis=1).max()), 0.001)
+
+        seam = np.array([[-0.04, -0.05, 0.02], [0.0, -0.052, 0.02], [0.04, -0.05, 0.02]])
+        st_patches = detail._running_stitch_patches(seam, normal_hint=(0, -1, 0), pitch=0.01)
+        self.assertGreaterEqual(len(st_patches), 6)
+        sp, sf, suv = detail.merge_patches(st_patches)
+        self.assertGreater(len(sf), 400)
+        self.assertEqual(len(suv), len(sp))
+
+        fp, ff, fvc = detail._felt_fuzz_patches(p, f, count=300, length=0.006, width=0.0005, curl=0.35)
+        self.assertEqual(len(fp), 300 * 7)
+        self.assertEqual(len(ff), 300 * 5)
+        self.assertEqual(len(fvc), 300 * 7)
+        self.assertAlmostEqual(float(fvc[0, 0]), 0.70, places=3)
+        self.assertAlmostEqual(float(fvc[6, 0]), 1.00, places=3)
+
+        # Lookdev QA gate must catch a flat smooth plastic render against a richly textured reference
+        rng = np.random.default_rng(42)
+        w, h = 200, 240
+        ref_arr = np.full((h, w, 3), 255, dtype=np.uint8)
+        ren_arr = np.full((h, w, 3), 255, dtype=np.uint8)
+        # Textured speckled organic silhouette in ref vs flat uniform color in ren
+        tex = np.clip(140 + rng.normal(0, 28, (140, 90, 1)), 40, 230).astype(np.uint8)
+        ref_arr[50:190, 55:145] = tex
+        ren_arr[50:190, 55:145] = [140, 140, 140]
+        ref_im, ren_im = Image.fromarray(ref_arr), Image.fromarray(ren_arr)
+        m_ref = multiview_qa.extract_foreground_mask(ref_im)
+        m_ren = multiview_qa.extract_foreground_mask(ren_im)
+        metrics = multiview_qa.texture_and_contrast_metrics(ref_im, ren_im, m_ref, m_ren)
+        self.assertLess(metrics["texture_energy_ratio"], 0.15)
+        self.assertTrue(any("flat_texture" in w for w in metrics["lookdev_warnings"]),
+                        f"Expected flat_texture warning, got {metrics}")
 
 
 if __name__ == "__main__":

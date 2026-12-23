@@ -328,6 +328,53 @@ def diagnose_differences(ref_mask, ren_mask, threshold=0.025):
     return hints
 
 
+def texture_and_contrast_metrics(ref_img, ren_img, ref_mask, ren_mask, size=256):
+    """Compare interior micro-texture energy and local shading contrast (catches flat plastic renders)."""
+    def _crop_luma_and_mask(img, mask):
+        ys, xs = np.where(mask)
+        if len(ys) == 0:
+            return np.zeros((size, size), dtype=np.float32), np.zeros((size, size), dtype=bool)
+        y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+        rgb = img.convert("RGB").crop((x0, y0, x1, y1)).resize((size, size), Image.BICUBIC)
+        m = Image.fromarray((mask[y0:y1, x0:x1] * 255).astype(np.uint8)).resize((size, size), Image.NEAREST)
+        arr = np.asarray(rgb, dtype=np.float32)
+        luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+        m_bool = np.asarray(m) >= 128
+        # Erode 2 px so background edges never leak into interior texture energy.
+        eroded = m_bool.copy()
+        eroded[:2, :] = False; eroded[-2:, :] = False; eroded[:, :2] = False; eroded[:, -2:] = False
+        eroded[2:-2, 2:-2] &= (m_bool[:-4, 2:-2] & m_bool[4:, 2:-2] & m_bool[2:-2, :-4] & m_bool[2:-2, 4:])
+        return luma, eroded
+
+    l_ref, m_ref = _crop_luma_and_mask(ref_img, ref_mask)
+    l_ren, m_ren = _crop_luma_and_mask(ren_img, ren_mask)
+    if not m_ref.any() or not m_ren.any():
+        return dict(texture_energy_ratio=1.0, contrast_ratio=1.0, lookdev_warnings=[])
+
+    def _lap_energy(luma, m):
+        lap = (4.0 * luma[1:-1, 1:-1]
+               - luma[:-2, 1:-1] - luma[2:, 1:-1]
+               - luma[1:-1, :-2] - luma[1:-1, 2:])
+        return float(np.mean(np.abs(lap[m[1:-1, 1:-1]])))
+
+    e_ref = _lap_energy(l_ref, m_ref)
+    e_ren = _lap_energy(l_ren, m_ren)
+    c_ref = float(np.std(l_ref[m_ref]))
+    c_ren = float(np.std(l_ren[m_ren]))
+    tex_ratio = float(e_ren / max(e_ref, 1e-3)) if e_ref >= 1.5 else 1.0
+    con_ratio = float(c_ren / max(c_ref, 1e-3)) if c_ref >= 6.0 else 1.0
+    warnings = []
+    if e_ref >= 3.0 and tex_ratio < 0.62:
+        warnings.append(f"flat_texture (energy_ratio={tex_ratio:.2f})")
+    if c_ref >= 12.0 and con_ratio < 0.68:
+        warnings.append(f"flat_lighting_or_low_ao (contrast_ratio={con_ratio:.2f})")
+    return dict(
+        texture_energy_ratio=round(tex_ratio, 4),
+        contrast_ratio=round(con_ratio, 4),
+        lookdev_warnings=warnings,
+    )
+
+
 def bbox_align_mask(mask, size=256, pad=12):
     """Crop a binary mask to its tight bounding box and center-fit onto a square canvas."""
     ys, xs = np.where(mask)
@@ -428,14 +475,17 @@ def audit_views(pairs, output_png, report_json=None):
         m_ren_raw = extract_foreground_mask(ren_im)
         iou, cdelta, diff_im = compare_pair(ref_im, ren_im, ref_mask=m_ref_raw)
         hints = diagnose_differences(m_ref_raw, m_ren_raw)
+        lookdev = texture_and_contrast_metrics(ref_im, ren_im, m_ref_raw, m_ren_raw)
         mark_ref, warn_ref = silhouette_marks(m_ref_raw)
         mark_ren, warn_ren = silhouette_marks(m_ren_raw)
         results.append(dict(
             view=label,
             iou=round(iou, 5),
             color_delta_rgb=round(cdelta, 2),
+            texture_energy_ratio=lookdev["texture_energy_ratio"],
+            contrast_ratio=lookdev["contrast_ratio"],
             diagnostics=hints,
-            warnings=sorted(set(warn_ref + warn_ren)),
+            warnings=sorted(set(warn_ref + warn_ren + lookdev["lookdev_warnings"])),
         ))
 
         col, row = idx % cols, idx // cols
@@ -451,18 +501,23 @@ def audit_views(pairs, output_png, report_json=None):
             sheet.paste(panel, (box_x, box_y))
         sheet.paste(diff_im.resize((104, 104), Image.NEAREST), (ox + 356, oy + 92))
         draw.text((ox + 8, oy + 8), f"{label} | IoU: {iou:.3f} | dRGB: {cdelta:.1f}", fill=(30, 30, 30))
-        if hints:
-            draw.text((ox + 8, oy + 272), " | ".join(hints[:2])[:68], fill=(165, 62, 28))
+        sub_notes = hints[:2] + lookdev["lookdev_warnings"][:1]
+        if sub_notes:
+            draw.text((ox + 8, oy + 272), " | ".join(sub_notes)[:68], fill=(165, 62, 28))
 
     Path(output_png).parent.mkdir(parents=True, exist_ok=True)
     sheet.save(output_png)
     mean_iou = float(np.mean([r["iou"] for r in results])) if results else 0.0
     min_iou = float(np.min([r["iou"] for r in results])) if results else 0.0
+    mean_tex = float(np.mean([r["texture_energy_ratio"] for r in results])) if results else 1.0
+    mean_con = float(np.mean([r["contrast_ratio"] for r in results])) if results else 1.0
     summary = dict(
         mode="single_view" if len(results) == 1 else "multi_view",
         view_count=len(results),
         mean_iou=round(mean_iou, 5),
         min_iou=round(min_iou, 5),
+        mean_texture_energy_ratio=round(mean_tex, 4),
+        mean_contrast_ratio=round(mean_con, 4),
         views=results,
     )
     if report_json:
@@ -509,6 +564,8 @@ if __name__ == "__main__":
     cli.add_argument("--ref-mask", type=Path, default=None,
                      help="Optional binary foreground mask (white=object) for cluttered single-view photos")
     cli.add_argument("--minimum", type=float, default=0.75, help="Minimum required mean IoU")
+    cli.add_argument("--min-texture-ratio", type=float, default=0.0,
+                     help="Optional minimum interior texture-energy ratio vs reference (e.g. 0.62 to block flat plastic)")
     cli.add_argument("--report", type=Path, default=None, help="Optional JSON metrics report path")
     args = cli.parse_args()
 
@@ -542,3 +599,8 @@ if __name__ == "__main__":
     print(json.dumps(summary, indent=2))
     if summary["mean_iou"] < args.minimum:
         raise SystemExit(f"Mean IoU {summary['mean_iou']:.4f} below minimum {args.minimum:.4f}")
+    if args.min_texture_ratio > 0.0 and summary["mean_texture_energy_ratio"] < args.min_texture_ratio:
+        raise SystemExit(
+            f"Mean texture energy ratio {summary['mean_texture_energy_ratio']:.4f} "
+            f"below minimum {args.min_texture_ratio:.4f} (flat plastic render)"
+        )
