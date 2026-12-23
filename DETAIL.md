@@ -75,6 +75,8 @@ For a single matched binary mask pair, run `compare_masks.py`. For **single-view
 python compare_masks.py reference-mask.png render-mask.png difference.png --minimum 0.95
 # 1-view reference photo/sketch QA:
 python multiview_qa.py reference.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82 --report out/v01/qa.json
+# Cluttered real-world 1-view photo with explicit foreground mask (or pass a transparent RGBA PNG):
+python multiview_qa.py desk_photo.jpg out/v01/matched.png out/v01/audit_1view.png --ref-mask mask.png --minimum 0.82
 # Full turnaround sheet auto-crop QA (e.g. 2x4 = 8 views):
 python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
 # Pre-sliced reference folder QA:

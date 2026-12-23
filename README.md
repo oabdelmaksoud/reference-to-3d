@@ -1,5 +1,8 @@
 # Reference to 3D
 
+[![Tests](https://github.com/oabdelmaksoud/reference-to-3d/actions/workflows/test.yml/badge.svg)](https://github.com/oabdelmaksoud/reference-to-3d/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Turn a single photo, a sketch, a multi-view turnaround or a written brief into an editable Blender model with a coding agent. The agent chooses a construction method for each part, builds the asset, then checks the exported model against the reference.
 
 **Jump to:** [Basic Examples](#run-the-examples) · [Red Scarf](#red-scarf) · [Clockwork Seamstress (v2)](#clockwork-seamstress) · [Single-View References](#single-view-references) · [5-Pillar Architecture](#build-at-close-up-detail) · [Quick Start](#start-with-your-own-object)
@@ -64,7 +67,7 @@ You do **not** need an 8-view turnaround sheet to use this skill. If you only ha
 
 - **Front-only measured sections**: [sections.py](sections.py) accepts 3-column (`z,left,right`) CSVs and infers clean elliptical depth via an explicit `depth_ratio` parameter (`sections.measured_single_view()`).
 - **Matched camera rendering**: pass `--match-view AZ,EL,LENS` (or `--match-view 0,0,ortho`) to [studio.py](studio.py) to render `matched.png` on a pure-white QA background at the exact viewpoint of your reference image.
-- **1-view Silhouette IoU & color QA**: run [multiview_qa.py](multiview_qa.py) directly on your single image (`python multiview_qa.py photo.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82`) while inspecting `side.png`, `back.png` and `hero.png` so hidden sides look natural rather than flat.
+- **1-view Silhouette IoU & color QA**: run [multiview_qa.py](multiview_qa.py) directly on your single image—automatically supporting transparent RGBA cutouts, white/studio backgrounds, or cluttered real-world photos via `--ref-mask mask.png` (`python multiview_qa.py photo.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82`)—while inspecting `side.png`, `back.png` and `hero.png` so hidden sides look natural rather than flat.
 - **Transparent inference log**: the agent separates directly observed features from inferred depth ratios and rear-side details, keeping inferred back parts on separate named meshes so they are trivial to adjust.
 
 > Use $reference-to-3d on this single front photo of my crochet character. Estimate the camera angle, infer clean 3D depth with documented depth ratios, keep all garments and accessories modular, verify the matched view with `multiview_qa.py` and list any back-side assumptions.

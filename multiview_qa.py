@@ -1,10 +1,12 @@
 """Automated single-view & multi-view Silhouette IoU + color-delta QA gate (pure NumPy + Pillow).
 
-Supports pure-white renders and vignetted studio/parchment reference images across
+Supports transparent RGBA cutouts, explicit --ref-mask binary masks (for cluttered
+real-world photos), pure-white renders, and vignetted studio/parchment sheets across
 three workflows:
 
-  1. Single reference photo/sketch (1 view):
+  1. Single reference photo/sketch (1 view, optional --ref-mask or transparent PNG):
        python multiview_qa.py reference.jpg out/matched.png out/audit_1view.png --minimum 0.80
+       python multiview_qa.py desk_photo.jpg out/matched.png out/audit_1view.png --ref-mask mask.png --minimum 0.80
 
   2. Single turnaround sheet image (auto-cropped into grid cells, e.g. 2x4 or 1x4):
        python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/ out/audit_8view.png --minimum 0.80
@@ -21,9 +23,14 @@ from PIL import Image, ImageDraw
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 
-def extract_foreground_mask(img_rgb, thresh_white=12.0, thresh_vignette=26.0):
-    """Extract binary foreground mask on either pure white or vignetted parchment backgrounds."""
-    arr = np.asarray(img_rgb.convert("RGB"), dtype=np.float32)
+def extract_foreground_mask(img, thresh_white=12.0, thresh_vignette=26.0, alpha_thresh=128):
+    """Extract binary foreground mask from RGBA alpha, white background, or vignetted studio sheet."""
+    if "A" in img.getbands():
+        alpha = np.asarray(img.getchannel("A"), dtype=np.uint8)
+        if int(alpha.min()) < alpha_thresh and int(alpha.max()) >= alpha_thresh:
+            return alpha >= alpha_thresh
+
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32)
     h, w = arr.shape[:2]
     border = np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]], axis=0)
     if float(np.median(border)) > 246.0:
@@ -48,6 +55,21 @@ def extract_foreground_mask(img_rgb, thresh_white=12.0, thresh_vignette=26.0):
     return mask
 
 
+def load_binary_mask(mask_src, target_size=None):
+    """Load an explicit binary foreground mask (white foreground, black background)."""
+    if isinstance(mask_src, np.ndarray):
+        arr = mask_src.astype(bool)
+        if target_size is not None and (arr.shape[1], arr.shape[0]) != target_size:
+            im = Image.fromarray((arr * 255).astype(np.uint8)).resize(target_size, Image.NEAREST)
+            return np.asarray(im) >= 128
+        return arr
+    im = mask_src if isinstance(mask_src, Image.Image) else Image.open(mask_src)
+    im = im.convert("L")
+    if target_size is not None and im.size != target_size:
+        im = im.resize(target_size, Image.NEAREST)
+    return np.asarray(im) >= 128
+
+
 def bbox_align_mask(mask, size=256, pad=12):
     """Crop a binary mask to its tight bounding box and center-fit onto a square canvas."""
     ys, xs = np.where(mask)
@@ -64,10 +86,12 @@ def bbox_align_mask(mask, size=256, pad=12):
 
 
 def split_turnaround_sheet(sheet_img, rows=2, cols=4):
-    """Split a single turnaround sheet image into (rows * cols) ordered RGB cell images."""
+    """Split a single turnaround sheet image into (rows * cols) ordered cell images."""
     if rows < 1 or cols < 1:
         raise ValueError("Grid rows and cols must be >= 1")
-    im = sheet_img.convert("RGB") if isinstance(sheet_img, Image.Image) else Image.open(sheet_img).convert("RGB")
+    im = sheet_img.copy() if isinstance(sheet_img, Image.Image) else Image.open(sheet_img)
+    mode = "RGBA" if "A" in im.getbands() else "RGB"
+    im = im.convert(mode)
     w, h = im.size
     cw, ch = w / cols, h / rows
     cells = []
@@ -86,9 +110,10 @@ def parse_grid(grid_str):
     return int(parts[0]), int(parts[1])
 
 
-def compare_pair(ref_img, ren_img, size=256):
+def compare_pair(ref_img, ren_img, size=256, ref_mask=None):
     """Return (iou, mean_rgb_delta, diff_image) for one reference/render view pair."""
-    m_ref_raw = extract_foreground_mask(ref_img)
+    m_ref_raw = (load_binary_mask(ref_mask, target_size=ref_img.size)
+                 if ref_mask is not None else extract_foreground_mask(ref_img))
     m_ren_raw = extract_foreground_mask(ren_img)
     m_ref = bbox_align_mask(m_ref_raw, size=size)
     m_ren = bbox_align_mask(m_ren_raw, size=size)
@@ -110,15 +135,22 @@ def compare_pair(ref_img, ren_img, size=256):
     return iou, color_delta, Image.fromarray(diff)
 
 
-def _as_rgb(item):
+def _open_preserve_alpha(item):
     if isinstance(item, Image.Image):
-        return item.convert("RGB")
+        return item.convert("RGBA" if "A" in item.getbands() else "RGB")
     with Image.open(item) as im:
-        return im.convert("RGB")
+        return im.convert("RGBA" if "A" in im.getbands() else "RGB")
+
+
+def _to_preview_rgb(im):
+    if "A" in im.getbands():
+        bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+        return Image.alpha_composite(bg, im.convert("RGBA")).convert("RGB")
+    return im.convert("RGB")
 
 
 def audit_views(pairs, output_png, report_json=None):
-    """Run single- or multi-view audit on (label, ref_path_or_img, ren_path_or_img) tuples."""
+    """Run single- or multi-view audit on (label, ref, ren[, ref_mask]) tuples."""
     cols = min(4, max(1, len(pairs)))
     rows = (len(pairs) + cols - 1) // cols
     cell_w, cell_h = 460, 290
@@ -126,16 +158,21 @@ def audit_views(pairs, output_png, report_json=None):
     draw = ImageDraw.Draw(sheet)
     results = []
 
-    for idx, (label, ref_src, ren_src) in enumerate(pairs):
-        ref_im = _as_rgb(ref_src)
-        ren_im = _as_rgb(ren_src)
-        iou, cdelta, diff_im = compare_pair(ref_im, ren_im)
+    for idx, entry in enumerate(pairs):
+        if len(entry) == 4:
+            label, ref_src, ren_src, mask_src = entry
+        else:
+            label, ref_src, ren_src = entry
+            mask_src = None
+        ref_im = _open_preserve_alpha(ref_src)
+        ren_im = _open_preserve_alpha(ren_src)
+        iou, cdelta, diff_im = compare_pair(ref_im, ren_im, ref_mask=mask_src)
         results.append(dict(view=label, iou=round(iou, 5), color_delta_rgb=round(cdelta, 2)))
         col, row = idx % cols, idx // cols
         ox, oy = col * cell_w, row * cell_h
-        t_ref = ref_im.copy()
+        t_ref = _to_preview_rgb(ref_im)
         t_ref.thumbnail((165, 235))
-        t_ren = ren_im.copy()
+        t_ren = _to_preview_rgb(ren_im)
         t_ren.thumbnail((165, 235))
         sheet.paste(t_ref, (ox + 6, oy + 32))
         sheet.paste(t_ren, (ox + 178, oy + 32))
@@ -194,6 +231,8 @@ if __name__ == "__main__":
                      help="Single turnaround sheet image to auto-crop into grid views")
     cli.add_argument("--grid", type=str, default="2x4",
                      help="Turnaround sheet grid as ROWSxCOLS when using --sheet (default: 2x4)")
+    cli.add_argument("--ref-mask", type=Path, default=None,
+                     help="Optional binary foreground mask (white=object) for cluttered single-view photos")
     cli.add_argument("--minimum", type=float, default=0.75, help="Minimum required mean IoU")
     cli.add_argument("--report", type=Path, default=None, help="Optional JSON metrics report path")
     args = cli.parse_args()
@@ -202,7 +241,7 @@ if __name__ == "__main__":
         gr, gc = parse_grid(args.grid)
         ref_imgs = split_turnaround_sheet(args.sheet, rows=gr, cols=gc)
         if len(ref_imgs) == 1:
-            pairs = [("v0_single", ref_imgs[0], _pick_single_render(args.ren_source))]
+            pairs = [("v0_single", ref_imgs[0], _pick_single_render(args.ren_source), args.ref_mask)]
         else:
             rens = _collect_turnaround_renders(args.ren_source, len(ref_imgs))
             if len(rens) != len(ref_imgs):
@@ -213,11 +252,11 @@ if __name__ == "__main__":
             cli.error("Provide ref_source (image or folder) or --sheet")
         if args.ref_source.is_file():
             ren_file = _pick_single_render(args.ren_source)
-            pairs = [(f"single_{args.ref_source.stem}", args.ref_source, ren_file)]
+            pairs = [(f"single_{args.ref_source.stem}", args.ref_source, ren_file, args.ref_mask)]
         else:
             refs = sorted(p for p in args.ref_source.iterdir() if p.suffix.lower() in IMAGE_EXTS)
             if len(refs) == 1:
-                pairs = [(f"single_{refs[0].stem}", refs[0], _pick_single_render(args.ren_source))]
+                pairs = [(f"single_{refs[0].stem}", refs[0], _pick_single_render(args.ren_source), args.ref_mask)]
             else:
                 rens = _collect_turnaround_renders(args.ren_source, len(refs))
                 if not refs or len(refs) != len(rens):

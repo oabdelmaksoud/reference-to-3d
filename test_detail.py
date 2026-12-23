@@ -215,6 +215,48 @@ class DetailTests(unittest.TestCase):
             self.assertIn('"view_count": 4', proc.stdout)
             self.assertTrue(out_png.exists())
 
+    def test_multiview_qa_transparent_rgba_cutout(self):
+        """RGBA reference cutouts must extract silhouette from alpha even over noisy RGB background."""
+        w, h = 200, 240
+        rng = np.random.default_rng(99)
+        noisy = rng.integers(0, 255, (h, w, 4), dtype=np.uint8)
+        noisy[:, :, 3] = 0
+        ref = Image.fromarray(noisy, mode="RGBA")
+        ren = Image.new("RGB", (w, h), (255, 255, 255))
+        d_ref = ImageDraw.Draw(ref)
+        d_ren = ImageDraw.Draw(ren)
+        d_ref.ellipse((60, 40, 140, 190), fill=(160, 50, 45, 255))
+        d_ren.ellipse((60, 40, 140, 190), fill=(158, 52, 47))
+        iou, cdelta, _ = multiview_qa.compare_pair(ref, ren)
+        self.assertGreater(iou, 0.98, f"Expected near-perfect RGBA cutout IoU, got {iou:.4f}")
+        self.assertLess(cdelta, 8.0)
+
+    def test_multiview_qa_explicit_ref_mask_cli(self):
+        """Cluttered single-view photos must score accurately when --ref-mask is supplied."""
+        w, h = 200, 240
+        rng = np.random.default_rng(123)
+        clutter = rng.integers(10, 245, (h, w, 3), dtype=np.uint8)
+        ref = Image.fromarray(clutter, mode="RGB")
+        mask = Image.new("L", (w, h), 0)
+        ren = Image.new("RGB", (w, h), (255, 255, 255))
+        ImageDraw.Draw(ref).rectangle((55, 45, 145, 195), fill=(45, 110, 145))
+        ImageDraw.Draw(mask).rectangle((55, 45, 145, 195), fill=255)
+        ImageDraw.Draw(ren).rectangle((55, 45, 145, 195), fill=(48, 108, 142))
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ref_p, mask_p, ren_p, out_p = t / "desk.jpg", t / "mask.png", t / "matched.png", t / "audit.png"
+            ref.save(ref_p, quality=95)
+            mask.save(mask_p)
+            ren.save(ren_p)
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("multiview_qa.py")),
+                 str(ref_p), str(ren_p), str(out_p),
+                 "--ref-mask", str(mask_p), "--minimum", "0.95"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('"mode": "single_view"', proc.stdout)
+            self.assertTrue(out_p.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
