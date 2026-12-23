@@ -10,6 +10,26 @@ Turn a photo, a sketch, a turnaround or a written brief into an editable Blender
 
 These are Cycles renders of the three GLBs after reimport. Each example is built locally from [Python geometry](examples.py). No model downloads, paid services or API keys are needed to run them.
 
+## Red Scarf
+
+| Original reference | Final 3D model |
+|:---:|:---:|
+| ![Front view from the original eight-view artwork](red-scarf-reference.png) | ![Matching front render of the finished crochet figure](red-scarf-model.png) |
+
+[See all eight original views](red-scarf-sheet.png) · [Watch the 360° turntable (MP4, 4 seconds)](https://github.com/oabdelmaksoud/reference-to-3d/raw/refs/heads/main/red-scarf-360.mp4)
+
+Follow the scarf as the model turns. Two wraps cross beneath the chin and split into fringed tails at the back. The model uses thicker stitches than the artwork, especially around the cheeks and collar.
+
+| Close-ups | 360° view |
+|:---:|:---:|
+| <img src="red-scarf-details.jpg" width="560" alt="Four close-ups showing the stitched smile, yarn curls, sweater loops and scarf fringe"> | <img src="red-scarf-spin.gif" width="240" alt="Looping turntable of the finished Red Scarf model"> |
+
+[Inspect the close-ups at full size](red-scarf-details.jpg)
+
+The static art master has **2,480,390 triangles**, including **110,000 tapered fiber ribbons**. An 8K yarn color map and 4K normal and surface maps carry the finer detail. The modular version separates the figure into 16 editable parts, so the curls, scarf and sweater can change independently.
+
+Red Scarf inspired this workflow. It was built with a custom procedural script. The gallery shares the artwork and renders only. The three examples above are the builds you can reproduce with this repository.
+
 ## Start with your own object
 
 Clone the repository into a new folder and open it in your coding agent. For a project that discovers skills under `.agents/skills`, run this from the project root.
