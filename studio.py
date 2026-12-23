@@ -6,10 +6,25 @@ from pathlib import Path
 from mathutils import Vector
 
 raw_args = sys.argv[sys.argv.index("--") + 1:]
-flags = {a for a in raw_args if a.startswith("--")}
-pos_args = [a for a in raw_args if not a.startswith("--")]
-render_id_map = "--id-map" in flags
-render_turntable8 = "--turntable8" in flags
+render_id_map = False
+render_turntable8 = False
+match_view_arg = None
+pos_args = []
+i = 0
+while i < len(raw_args):
+    tok = raw_args[i]
+    if tok == "--id-map":
+        render_id_map = True
+    elif tok == "--turntable8":
+        render_turntable8 = True
+    elif tok.startswith("--match-view="):
+        match_view_arg = tok.split("=", 1)[1]
+    elif tok == "--match-view" and i + 1 < len(raw_args):
+        match_view_arg = raw_args[i + 1]
+        i += 1
+    else:
+        pos_args.append(tok)
+    i += 1
 
 source, dest = map(lambda s: Path(s).resolve(), pos_args[:2])
 if not b.app.background:
@@ -54,7 +69,7 @@ def measure():
 
 
 def inspect_export(path, expected):
-    """Inspect the GLB itself. A Blender node graph can silently lose its tint."""
+    """Inspect the GLB itself for tint, packed ORM, translucency and double-sided flags."""
     with open(path, "rb") as stream:
         stream.seek(12)
         length, tag = struct.unpack("<I4s", stream.read(8))
@@ -63,12 +78,16 @@ def inspect_export(path, expected):
         doc = json.loads(stream.read(length))
     mats = {m["name"]: m for m in doc.get("materials", []) if "name" in m}
     mapped = {}
-    for name, (tint, textured) in expected.items():
+    for name, meta in expected.items():
         m = mats[name]
         pbr = m.get("pbrMetallicRoughness", {})
-        if not np.allclose(pbr.get("baseColorFactor", [1] * 4)[:3], tint, atol=.00005):
+        if not np.allclose(pbr.get("baseColorFactor", [1] * 4)[:3], meta["tint"], atol=.00005):
             raise ValueError("Tint lost on " + name)
-        if textured:
+        if meta["alpha_mode"] == "BLEND" and m.get("alphaMode", "OPAQUE") != "BLEND":
+            raise ValueError("Translucent alphaMode=BLEND lost on " + name)
+        if meta["double_sided"] and not m.get("doubleSided", False):
+            raise ValueError("doubleSided flag lost on " + name)
+        if meta["textured"]:
             maps = [pbr["baseColorTexture"], m["normalTexture"],
                     pbr["metallicRoughnessTexture"], m["occlusionTexture"]]
             mapped[name] = [doc["textures"][t["index"]]["source"] for t in maps]
@@ -102,11 +121,52 @@ def build_softbox_world():
     return world
 
 
+def build_white_world():
+    """Unlinked pure-white Cycles world for clean silhouette extraction in QA passes."""
+    world = b.data.worlds.new("WhiteQA")
+    world.use_nodes = True
+    nt = world.node_tree
+    nt.nodes.clear()
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    bg.inputs["Strength"].default_value = 1.0
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+    return world
+
+
+def parse_match_view(arg, spec_cfg):
+    """Parse --match-view AZ,EL[,LENS|ortho] or builder spec['match_view']."""
+    if arg:
+        parts = [p.strip() for p in arg.split(",") if p.strip()]
+        az = float(parts[0]) if len(parts) >= 1 else 0.0
+        el = float(parts[1]) if len(parts) >= 2 else 0.0
+        if len(parts) >= 3 and parts[2].lower() == "ortho":
+            return dict(azimuth=az, elevation=el, ortho=True, lens=50.0)
+        lens = float(parts[2]) if len(parts) >= 3 else 50.0
+        return dict(azimuth=az, elevation=el, ortho=False, lens=lens)
+    if isinstance(spec_cfg, dict):
+        return dict(
+            azimuth=float(spec_cfg.get("azimuth", 0.0)),
+            elevation=float(spec_cfg.get("elevation", 0.0)),
+            ortho=bool(spec_cfg.get("ortho", False)),
+            lens=float(spec_cfg.get("lens", 50.0)),
+        )
+    return None
+
+
 before = measure()
 mapped = {}
 if source.suffix == ".py":
-    expected = {m.name: (list(m["expected_tint"]), bool(m.get("expected_maps")))
-                for m in b.data.materials if "expected_tint" in m and m.users}
+    expected = {
+        m.name: dict(
+            tint=list(m["expected_tint"]),
+            textured=bool(m.get("expected_maps")),
+            alpha_mode=str(m.get("expected_alpha_mode", "OPAQUE")),
+            double_sided=bool(m.get("expected_double_sided", False)),
+        )
+        for m in b.data.materials if "expected_tint" in m and m.users
+    }
     b.ops.wm.save_as_mainfile(filepath=str(dest / "master.blend"))
     path = str(dest / "model.glb")
     b.ops.export_scene.gltf(filepath=path, export_apply=True, export_format="GLB",
@@ -141,7 +201,9 @@ scene.cycles.use_denoising = True
 scene.render.resolution_x = 800
 scene.render.resolution_y = 720
 scene.render.resolution_percentage = 100
-scene.world = build_softbox_world()
+softbox_world = build_softbox_world()
+white_world = build_white_world()
+scene.world = softbox_world
 
 lo, hi = map(Vector, (after["low"], after["high"]))
 center = (lo + hi) / 2
@@ -155,7 +217,10 @@ def aim(obj, target=center):
 b.ops.mesh.primitive_plane_add(size=200 * size, location=(center.x, center.y, lo.z))
 floor = b.context.object
 floor_mat = b.data.materials.new("Studio")
-floor_mat.diffuse_color = (.57, .52, .45, 1)
+floor_mat.use_nodes = True
+floor_bs = floor_mat.node_tree.nodes.get("Principled BSDF").inputs
+floor_bs["Base Color"].default_value = (.57, .52, .45, 1.0)
+floor_bs["Roughness"].default_value = 0.88
 floor.data.materials.append(floor_mat)
 
 for xyz, power in [((-1, -1, 2), 95), ((1, 1, 1.5), 120), ((1, -2, 1), 35)]:
@@ -200,19 +265,42 @@ if "focus" in spec:
     b.ops.render.render(write_still=True)
     scene.cycles.samples = 24
 
+mv = parse_match_view(match_view_arg, spec.get("match_view"))
+if mv is not None:
+    # Single-view matched camera on a pure-white world for 1-view quantitative Silhouette IoU QA.
+    floor.hide_render = True
+    scene.world = white_world
+    az = math.radians(mv["azimuth"])
+    el = math.radians(mv["elevation"])
+    vdir = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)))
+    if mv["ortho"]:
+        cam.data.type = "ORTHO"
+        cam.data.ortho_scale = size * 1.13
+        cam.location = center + vdir * (2.0 * size)
+    else:
+        cam.data.type = "PERSP"
+        cam.data.lens = mv["lens"]
+        fov_h = 2.0 * math.atan((cam.data.sensor_width * 0.5) / cam.data.lens)
+        dist_v = (size * 0.58) / math.tan(fov_h * 0.5)
+        cam.location = center + vdir * dist_v
+    aim(cam)
+    scene.render.filepath = str(dest / "matched.png")
+    b.ops.render.render(write_still=True)
+    scene.world = softbox_world
+    floor.hide_render = False
+
 if render_turntable8:
     floor.hide_render = True
-    scene.render.film_transparent = False
-    scene.world.node_tree.nodes["Background"].inputs["Color"].default_value = (1, 1, 1, 1)
-    scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 1.0
+    scene.world = white_world
     cam.data.type = "ORTHO"
     cam.data.ortho_scale = size * 1.13
-    for i in range(8):
-        ang = math.radians(i * 45.0)
+    for idx_v in range(8):
+        ang = math.radians(idx_v * 45.0)
         cam.location = center + Vector((2.0 * math.sin(ang), -2.0 * math.cos(ang), 0.0)) * size
         aim(cam)
-        scene.render.filepath = str(dest / f"v{i}.png")
+        scene.render.filepath = str(dest / f"v{idx_v}.png")
         b.ops.render.render(write_still=True)
+    scene.world = softbox_world
     floor.hide_render = False
 
 if render_id_map:

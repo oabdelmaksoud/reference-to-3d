@@ -1,9 +1,22 @@
-"""Reusable Blender geometry and PBR tools. All spatial inputs are metres."""
+"""Reusable Blender geometry and PBR tools. All spatial inputs are metres.
+
+Pure-NumPy geometry helpers (srgb_to_linear, hex_to_linear_rgba, grid, sweep,
+patch builders) can be imported and unit-tested outside Blender without bpy.
+"""
 from pathlib import Path
-import bpy
 import numpy as np
 
+try:
+    import bpy
+except ImportError:  # Allow pure-NumPy unit tests outside Blender.
+    bpy = None
+
 TAU = 2 * np.pi
+
+
+def _require_bpy():
+    if bpy is None:
+        raise RuntimeError("This function requires Blender's bpy module")
 
 
 def srgb_to_linear(value):
@@ -24,15 +37,21 @@ def unit(x):
 
 
 def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
-             alpha=1.0, alpha_mode="OPAQUE", double_sided=False):
+             alpha=1.0, alpha_mode="OPAQUE", double_sided=False,
+             vertex_color=False):
     """Use one tile set for multiple independently tintable materials.
 
-    Supports opaque PBR wool/metal/leather/burlap and sheer translucent organza
-    (pass alpha_mode='BLEND' or a folder containing alpha.png).
+    Supports opaque PBR wool/metal/leather/burlap, sheer translucent organza
+    (pass alpha_mode='BLEND' or a folder containing alpha.png), and root-to-tip
+    vertex color shading in both Cycles and glTF (vertex_color=True).
     """
+    _require_bpy()
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
-    mat.use_backface_culling = not double_sided
+    has_alpha_map = folder is not None and (Path(folder).resolve() / "alpha.png").exists()
+    effective_alpha_mode = "BLEND" if (alpha_mode == "BLEND" or has_alpha_map) else "OPAQUE"
+    effective_double_sided = bool(double_sided or has_alpha_map)
+    mat.use_backface_culling = not effective_double_sided
     nodes, link = mat.node_tree.nodes, mat.node_tree.links.new
     bs = nodes.get("Principled BSDF").inputs
     tint = hex_to_linear_rgba(rgb, alpha=1.0)
@@ -50,11 +69,32 @@ def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
         warm = (0.95, 0.92, 0.88)
         sheen_rgb = tuple(0.30 * v + 0.70 * w for v, w in zip(tint[:3], warm))
         bs["Sheen Tint"].default_value = (*sheen_rgb, 1.0)
-    if alpha_mode == "BLEND" and hasattr(mat, "blend_method"):
+    if effective_alpha_mode == "BLEND" and hasattr(mat, "blend_method"):
         mat.blend_method = "BLEND"
     mat["expected_tint"] = list(tint[:3])
     mat["hex_color"] = rgb
+    mat["expected_alpha_mode"] = effective_alpha_mode
+    mat["expected_double_sided"] = effective_double_sided
+
+    def _wire_vertex_color(base_output=None):
+        vcol_node = nodes.new("ShaderNodeVertexColor")
+        vcol_node.layer_name = "Color"
+        vcol_node.location = (-650, 620)
+        vmix = nodes.new("ShaderNodeMix")
+        vmix.data_type = "RGBA"
+        vmix.blend_type = "MULTIPLY"
+        vmix.location = (-360, 440)
+        vmix.inputs[0].default_value = 1.0
+        if base_output is not None:
+            link(base_output, vmix.inputs[6])
+        else:
+            vmix.inputs[6].default_value = tint
+        link(vcol_node.outputs["Color"], vmix.inputs[7])
+        link(vmix.outputs[2], bs["Base Color"])
+
     if folder is None:
+        if vertex_color:
+            _wire_vertex_color(None)
         return mat
 
     folder = Path(folder).resolve()
@@ -78,7 +118,10 @@ def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
     mix.inputs[0].default_value = 1
     mix.inputs[7].default_value = tint
     link(texture("color.jpg", 500, non_color=False).outputs["Color"], mix.inputs[6])
-    link(mix.outputs[2], bs["Base Color"])
+    if vertex_color:
+        _wire_vertex_color(mix.outputs[2])
+    else:
+        link(mix.outputs[2], bs["Base Color"])
 
     norm = nodes.new("ShaderNodeNormalMap")
     norm.location = (-650, -400)
@@ -91,7 +134,7 @@ def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
     link(split.outputs[1], bs["Roughness"])
     link(split.outputs[2], bs["Metallic"])
 
-    if (folder / "alpha.png").exists() and "Alpha" in bs:
+    if has_alpha_map and "Alpha" in bs:
         a_node = texture("alpha.png", -200, non_color=True)
         if alpha < 0.999:
             a_mul = nodes.new("ShaderNodeMath")
@@ -102,9 +145,6 @@ def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
             link(a_mul.outputs["Value"], bs["Alpha"])
         else:
             link(a_node.outputs["Alpha"], bs["Alpha"])
-        if hasattr(mat, "blend_method"):
-            mat.blend_method = "BLEND"
-        mat.use_backface_culling = False
 
     group = bpy.data.node_groups.get("glTF Material Output")
     if group is None:
@@ -119,6 +159,7 @@ def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
 
 def mesh(name, points, faces, mat, uv=None, vcol=None):
     """Build a triangle mesh in bulk. UVs and optional vertex colors are per vertex."""
+    _require_bpy()
     p = np.asarray(points, dtype='f').reshape(-1, 3)
     f = np.asarray(faces, dtype='i').reshape(-1, 3)
     if not np.isfinite(p).all() or f.min() < 0 or f.max() >= len(p):
@@ -162,8 +203,11 @@ def surface(name, fn, mat, nu=128, nv=64, repeat=(1, 1)):
     return mesh(name, p, f, mat, tex)
 
 
-def sweep(path, radius, sides=12, closed=False):
-    """Follow a smooth path with parallel-transported rings and arclength UVs."""
+def sweep(path, radius, sides=12, closed=False, cap=False):
+    """Follow a smooth path with parallel-transported rings and arclength UVs.
+
+    Set cap=True on open paths to close both ends with outward-oriented triangle fans.
+    """
     p = np.asarray(path, float)
     if closed and not np.allclose(p[0], p[-1]):
         raise ValueError("Repeat the first point to close a path")
@@ -188,17 +232,37 @@ def sweep(path, radius, sides=12, closed=False):
     r = np.broadcast_to(radius, (len(p),))
     points, faces, uv = grid(p[:, None] + radial * r[:, None, None])
     uv[:, 1] = np.repeat(s / max(TAU * r.mean(), 1e-12), sides + 1)
+
+    if cap and not closed:
+        cols = sides + 1
+        n_pts = len(points)
+        c_start = n_pts
+        c_end = n_pts + 1
+        end_base = (len(p) - 1) * cols
+        j = np.arange(sides, dtype=faces.dtype)
+        # Start cap faces -t[0]; end cap faces +t[-1].
+        f_start = np.stack([np.full(sides, c_start, dtype=faces.dtype), j + 1, j], axis=1)
+        f_end = np.stack([np.full(sides, c_end, dtype=faces.dtype), end_base + j, end_base + j + 1], axis=1)
+        points = np.vstack([points, p[0][None, :], p[-1][None, :]])
+        uv = np.vstack([uv, np.array([[0.5, 0.0], [0.5, float(uv[-1, 1])]])])
+        faces = np.vstack([faces, f_start, f_end])
     return points, faces, uv
 
 
-def combine(name, patches, mat):
+def merge_patches(patches):
+    """Concatenate (points, faces, uv) patch tuples into one indexed triangle mesh."""
     points, faces, uv, offset = [], [], [], 0
     for p, f, tex in patches:
         points.append(p)
         faces.append(f + offset)
         uv.append(tex)
         offset += len(p)
-    return mesh(name, np.concatenate(points), np.concatenate(faces), mat, np.concatenate(uv))
+    return np.concatenate(points), np.concatenate(faces), np.concatenate(uv)
+
+
+def combine(name, patches, mat):
+    p, f, uv = merge_patches(patches)
+    return mesh(name, p, f, mat, uv)
 
 
 def _sphere_patch(center, radius, nu=20, nv=12):
@@ -232,8 +296,7 @@ def _torus_patch(center, normal_axis, major_r, minor_r, nu=36, nv=14, oval_aspec
     return grid(pts, (4, 1))
 
 
-def lathe(name, origin, axis, profile_rz, mat, nu=36):
-    """Build a watertight revolved solid from (radius, distance_along_axis) pairs."""
+def _lathe_patch(origin, axis, profile_rz, nu=36):
     d = unit(np.asarray(axis, float))
     t1 = unit(np.cross(d, np.eye(3)[np.argmin(np.abs(d))]))
     t2 = np.cross(d, t1)
@@ -243,18 +306,10 @@ def lathe(name, origin, axis, profile_rz, mat, nu=36):
     pts = np.asarray(origin, float) + z[..., None] * d + r[..., None] * (
         np.cos(u)[None, :, None] * t1 + np.sin(u)[None, :, None] * t2
     )
-    p, f, uv = grid(pts, (2, 1))
-    return mesh(name, p, f, mat, uv)
+    return grid(pts, (2, 1))
 
 
-def torus(name, center, normal_axis, major_r, minor_r, mat, nu=36, nv=14, oval_aspect=1.0, major_dir=None):
-    """Build a watertight circular or oval torus (key bows, eyelet rings, chain links)."""
-    p, f, uv = _torus_patch(center, normal_axis, major_r, minor_r, nu, nv, oval_aspect, major_dir)
-    return mesh(name, p, f, mat, uv)
-
-
-def gear(name, center, normal_axis, outer_r, mat, teeth=14, spokes=6, thickness=0.0036):
-    """Build a watertight toothed spoked clockwork gear."""
+def _gear_patches(center, normal_axis, outer_r, teeth=14, spokes=6, thickness=0.0036):
     c = np.asarray(center, float)
     n = unit(np.asarray(normal_axis, float))
     t1 = unit(np.cross(n, np.eye(3)[np.argmin(np.abs(n))]))
@@ -267,16 +322,17 @@ def gear(name, center, normal_axis, outer_r, mat, teeth=14, spokes=6, thickness=
     for k in range(spokes):
         ang = TAU * k / spokes
         dv = np.cos(ang) * t1 + np.sin(ang) * t2
-        patches.append(sweep([c + dv * (outer_r * 0.22), c + dv * rim_r], thickness * 0.36, sides=10))
+        patches.append(sweep([c + dv * (outer_r * 0.22), c + dv * rim_r],
+                             thickness * 0.36, sides=10, cap=True))
     for k in range(teeth):
         ang = TAU * k / teeth
         dv = np.cos(ang) * t1 + np.sin(ang) * t2
-        patches.append(sweep([c + dv * (rim_r * 0.96), c + dv * outer_r], thickness * 0.42, sides=8))
-    return combine(name, patches, mat)
+        patches.append(sweep([c + dv * (rim_r * 0.96), c + dv * outer_r],
+                             thickness * 0.42, sides=8, cap=True))
+    return patches
 
 
-def chain(name, start, end, mat, links=10, minor_r=0.0015):
-    """Build a real 3D alternating-plane interlinked metal chain between two points."""
+def _chain_patches(start, end, links=10, minor_r=0.0015):
     a, b = np.asarray(start, float), np.asarray(end, float)
     delta = b - a
     length = float(np.linalg.norm(delta))
@@ -290,16 +346,45 @@ def chain(name, start, end, mat, links=10, minor_r=0.0015):
         patches.append(_torus_patch(center, n1 if i % 2 == 0 else n2,
                                     major_r=step * 0.56, minor_r=minor_r,
                                     nu=24, nv=10, oval_aspect=1.35, major_dir=u_dir))
-    return combine(name, patches, mat)
+    return patches
 
 
-def pin(name, base, direction, shaft_mat, head_mat, length=0.045, shaft_r=0.0011, head_r=0.0048):
-    """Build a separate steel needle shaft and glossy bead pinhead pair."""
+def _pin_patches(base, direction, length=0.045, shaft_r=0.0011, head_r=0.0048):
     b = np.asarray(base, float)
     d = unit(np.asarray(direction, float))
     tip = b + d * length
-    shaft = combine(name + ".shaft", [sweep([b, tip], shaft_r, sides=12), _sphere_patch(b, shaft_r, 12, 6)], shaft_mat)
-    head = combine(name + ".head", [_sphere_patch(tip, head_r, 24, 16)], head_mat)
+    shaft_patches = [sweep([b, tip], shaft_r, sides=12, cap=True)]
+    head_patches = [_sphere_patch(tip, head_r, 24, 16)]
+    return shaft_patches, head_patches
+
+
+def lathe(name, origin, axis, profile_rz, mat, nu=36):
+    """Build a watertight revolved solid from (radius, distance_along_axis) pairs."""
+    p, f, uv = _lathe_patch(origin, axis, profile_rz, nu=nu)
+    return mesh(name, p, f, mat, uv)
+
+
+def torus(name, center, normal_axis, major_r, minor_r, mat, nu=36, nv=14, oval_aspect=1.0, major_dir=None):
+    """Build a watertight circular or oval torus (key bows, eyelet rings, chain links)."""
+    p, f, uv = _torus_patch(center, normal_axis, major_r, minor_r, nu, nv, oval_aspect, major_dir)
+    return mesh(name, p, f, mat, uv)
+
+
+def gear(name, center, normal_axis, outer_r, mat, teeth=14, spokes=6, thickness=0.0036):
+    """Build a watertight toothed spoked clockwork gear with capped spokes and teeth."""
+    return combine(name, _gear_patches(center, normal_axis, outer_r, teeth, spokes, thickness), mat)
+
+
+def chain(name, start, end, mat, links=10, minor_r=0.0015):
+    """Build a real 3D alternating-plane interlinked metal chain between two points."""
+    return combine(name, _chain_patches(start, end, links, minor_r), mat)
+
+
+def pin(name, base, direction, shaft_mat, head_mat, length=0.045, shaft_r=0.0011, head_r=0.0048):
+    """Build a separate capped steel needle shaft and glossy bead pinhead pair."""
+    shaft_patches, head_patches = _pin_patches(base, direction, length, shaft_r, head_r)
+    shaft = combine(name + ".shaft", shaft_patches, shaft_mat)
+    head = combine(name + ".head", head_patches, head_mat)
     return shaft, head
 
 
@@ -325,6 +410,7 @@ def knit(name, fn, mat, rows, pitch, radius, steps=20, sides=12):
 def fibers(obj, mat, count, length, width, seed=1803, outward_bias=0.35,
            center=None, vertex_gradient=True):
     """Attach tapered, five-triangle wool ribbons by outward-biased visible area."""
+    _require_bpy()
     if count <= 0:
         return
     rng = np.random.default_rng(seed)

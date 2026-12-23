@@ -1,15 +1,24 @@
-"""Automated multi-view Silhouette IoU & color-delta QA gate (pure NumPy + Pillow).
+"""Automated single-view & multi-view Silhouette IoU + color-delta QA gate (pure NumPy + Pillow).
 
-Supports both clean white renders and vignetted studio/parchment reference sheets
-(e.g. 8-angle turnaround sheets). Run outside Blender:
+Supports pure-white renders and vignetted studio/parchment reference images across
+three workflows:
 
-    python multiview_qa.py ref_dir render_dir audit_sheet.png --minimum 0.80
+  1. Single reference photo/sketch (1 view):
+       python multiview_qa.py reference.jpg out/matched.png out/audit_1view.png --minimum 0.80
+
+  2. Single turnaround sheet image (auto-cropped into grid cells, e.g. 2x4 or 1x4):
+       python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/ out/audit_8view.png --minimum 0.80
+
+  3. Directory of pre-sliced reference views (v0..v7):
+       python multiview_qa.py refs/ out/ out/audit_8view.png --minimum 0.80
 """
 import argparse
 import json
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
+
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 
 def extract_foreground_mask(img_rgb, thresh_white=12.0, thresh_vignette=26.0):
@@ -54,6 +63,29 @@ def bbox_align_mask(mask, size=256, pad=12):
     return np.asarray(canvas) >= 128
 
 
+def split_turnaround_sheet(sheet_img, rows=2, cols=4):
+    """Split a single turnaround sheet image into (rows * cols) ordered RGB cell images."""
+    if rows < 1 or cols < 1:
+        raise ValueError("Grid rows and cols must be >= 1")
+    im = sheet_img.convert("RGB") if isinstance(sheet_img, Image.Image) else Image.open(sheet_img).convert("RGB")
+    w, h = im.size
+    cw, ch = w / cols, h / rows
+    cells = []
+    for r in range(rows):
+        for c in range(cols):
+            box = (int(round(c * cw)), int(round(r * ch)),
+                   int(round((c + 1) * cw)), int(round((r + 1) * ch)))
+            cells.append(im.crop(box))
+    return cells
+
+
+def parse_grid(grid_str):
+    parts = grid_str.lower().split("x")
+    if len(parts) != 2:
+        raise ValueError(f"Expected grid like 2x4 or 1x4, got {grid_str!r}")
+    return int(parts[0]), int(parts[1])
+
+
 def compare_pair(ref_img, ren_img, size=256):
     """Return (iou, mean_rgb_delta, diff_image) for one reference/render view pair."""
     m_ref_raw = extract_foreground_mask(ref_img)
@@ -78,8 +110,15 @@ def compare_pair(ref_img, ren_img, size=256):
     return iou, color_delta, Image.fromarray(diff)
 
 
+def _as_rgb(item):
+    if isinstance(item, Image.Image):
+        return item.convert("RGB")
+    with Image.open(item) as im:
+        return im.convert("RGB")
+
+
 def audit_views(pairs, output_png, report_json=None):
-    """Run multi-view audit on list of (label, ref_path, ren_path) tuples."""
+    """Run single- or multi-view audit on (label, ref_path_or_img, ren_path_or_img) tuples."""
     cols = min(4, max(1, len(pairs)))
     rows = (len(pairs) + cols - 1) // cols
     cell_w, cell_h = 460, 290
@@ -87,45 +126,104 @@ def audit_views(pairs, output_png, report_json=None):
     draw = ImageDraw.Draw(sheet)
     results = []
 
-    for idx, (label, ref_p, ren_p) in enumerate(pairs):
-        with Image.open(ref_p) as r0, Image.open(ren_p) as r1:
-            ref_im = r0.convert("RGB")
-            ren_im = r1.convert("RGB")
+    for idx, (label, ref_src, ren_src) in enumerate(pairs):
+        ref_im = _as_rgb(ref_src)
+        ren_im = _as_rgb(ren_src)
         iou, cdelta, diff_im = compare_pair(ref_im, ren_im)
         results.append(dict(view=label, iou=round(iou, 5), color_delta_rgb=round(cdelta, 2)))
         col, row = idx % cols, idx // cols
         ox, oy = col * cell_w, row * cell_h
-        t_ref = ref_im.copy(); t_ref.thumbnail((165, 235))
-        t_ren = ren_im.copy(); t_ren.thumbnail((165, 235))
+        t_ref = ref_im.copy()
+        t_ref.thumbnail((165, 235))
+        t_ren = ren_im.copy()
+        t_ren.thumbnail((165, 235))
         sheet.paste(t_ref, (ox + 6, oy + 32))
         sheet.paste(t_ren, (ox + 178, oy + 32))
         sheet.paste(diff_im.resize((100, 100), Image.NEAREST), (ox + 350, oy + 90))
         draw.text((ox + 8, oy + 8), f"{label} | IoU: {iou:.3f} | dRGB: {cdelta:.1f}", fill=(30, 30, 30))
 
+    Path(output_png).parent.mkdir(parents=True, exist_ok=True)
     sheet.save(output_png)
     mean_iou = float(np.mean([r["iou"] for r in results])) if results else 0.0
     min_iou = float(np.min([r["iou"] for r in results])) if results else 0.0
-    summary = dict(mean_iou=round(mean_iou, 5), min_iou=round(min_iou, 5), views=results)
+    summary = dict(
+        mode="single_view" if len(results) == 1 else "multi_view",
+        view_count=len(results),
+        mean_iou=round(mean_iou, 5),
+        min_iou=round(min_iou, 5),
+        views=results,
+    )
     if report_json:
+        Path(report_json).parent.mkdir(parents=True, exist_ok=True)
         Path(report_json).write_text(json.dumps(summary, indent=2))
     return summary
 
 
+def _pick_single_render(ren_path):
+    """Resolve a single render file directly or auto-pick matched/front/hero inside a folder."""
+    if ren_path.is_file():
+        return ren_path
+    for candidate in ("matched.png", "v0.png", "front.png", "hero.png"):
+        p = ren_path / candidate
+        if p.exists():
+            return p
+    imgs = sorted(p for p in ren_path.iterdir() if p.suffix.lower() in IMAGE_EXTS)
+    if len(imgs) == 1:
+        return imgs[0]
+    raise SystemExit(f"Could not pick a single render inside {ren_path}; pass an explicit image file.")
+
+
+def _collect_turnaround_renders(ren_dir, expected_count):
+    """Prefer studio.py's v0..vN renders if present; otherwise fall back to sorted images."""
+    numbered = [ren_dir / f"v{i}.png" for i in range(expected_count)]
+    if all(p.exists() for p in numbered):
+        return numbered
+    return sorted(p for p in ren_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS)
+
+
 if __name__ == "__main__":
-    cli = argparse.ArgumentParser(description="Multi-view Silhouette IoU & color QA gate.")
-    cli.add_argument("ref_dir", type=Path, help="Folder of reference images (v0..v7 or sorted PNG/JPG)")
-    cli.add_argument("ren_dir", type=Path, help="Folder of matched render images")
+    cli = argparse.ArgumentParser(
+        description="Single-view & multi-view Silhouette IoU + color-delta QA gate."
+    )
+    cli.add_argument("ref_source", type=Path, nargs="?",
+                     help="Single reference image OR folder of reference views (omit when using --sheet)")
+    cli.add_argument("ren_source", type=Path,
+                     help="Single rendered image OR folder of matched renders")
     cli.add_argument("output", type=Path, help="Output contact sheet PNG path")
+    cli.add_argument("--sheet", type=Path, default=None,
+                     help="Single turnaround sheet image to auto-crop into grid views")
+    cli.add_argument("--grid", type=str, default="2x4",
+                     help="Turnaround sheet grid as ROWSxCOLS when using --sheet (default: 2x4)")
     cli.add_argument("--minimum", type=float, default=0.75, help="Minimum required mean IoU")
     cli.add_argument("--report", type=Path, default=None, help="Optional JSON metrics report path")
     args = cli.parse_args()
 
-    refs = sorted(p for p in args.ref_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg"))
-    rens = sorted(p for p in args.ren_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg"))
-    if not refs or len(refs) != len(rens):
-        raise SystemExit(f"Expected matching view counts (found {len(refs)} refs vs {len(rens)} renders)")
+    if args.sheet is not None:
+        gr, gc = parse_grid(args.grid)
+        ref_imgs = split_turnaround_sheet(args.sheet, rows=gr, cols=gc)
+        if len(ref_imgs) == 1:
+            pairs = [("v0_single", ref_imgs[0], _pick_single_render(args.ren_source))]
+        else:
+            rens = _collect_turnaround_renders(args.ren_source, len(ref_imgs))
+            if len(rens) != len(ref_imgs):
+                raise SystemExit(f"Sheet produced {len(ref_imgs)} cells vs {len(rens)} renders in {args.ren_source}")
+            pairs = [(f"v{i}", r_im, ren_p) for i, (r_im, ren_p) in enumerate(zip(ref_imgs, rens))]
+    else:
+        if args.ref_source is None:
+            cli.error("Provide ref_source (image or folder) or --sheet")
+        if args.ref_source.is_file():
+            ren_file = _pick_single_render(args.ren_source)
+            pairs = [(f"single_{args.ref_source.stem}", args.ref_source, ren_file)]
+        else:
+            refs = sorted(p for p in args.ref_source.iterdir() if p.suffix.lower() in IMAGE_EXTS)
+            if len(refs) == 1:
+                pairs = [(f"single_{refs[0].stem}", refs[0], _pick_single_render(args.ren_source))]
+            else:
+                rens = _collect_turnaround_renders(args.ren_source, len(refs))
+                if not refs or len(refs) != len(rens):
+                    raise SystemExit(f"Expected matching view counts (found {len(refs)} refs vs {len(rens)} renders)")
+                pairs = [(f"v{i}_{r.stem}", r, n) for i, (r, n) in enumerate(zip(refs, rens))]
 
-    pairs = [(f"v{i}_{r.stem}", r, n) for i, (r, n) in enumerate(zip(refs, rens))]
     summary = audit_views(pairs, args.output, args.report)
     print(json.dumps(summary, indent=2))
     if summary["mean_iou"] < args.minimum:

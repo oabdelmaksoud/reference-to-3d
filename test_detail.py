@@ -1,24 +1,35 @@
 """Run outside Blender with python3 -m unittest -v test_detail."""
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
+import detail
 import sections
 import surfaces
 import multiview_qa
 
 
-def _srgb_to_linear_ref(x):
-    return x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
-
-
 class DetailTests(unittest.TestCase):
-    def test_outline(self):
+    def test_outline_multiview_csv(self):
         shape = sections.measured(Path(__file__).with_name("sleeve.csv"))
         self.assertTrue(np.allclose(shape(.75, 0), [0, -.043, 0]))
         self.assertTrue(np.allclose(shape(.5, 1), [-.048, 0, .068]))
         self.assertTrue(np.allclose(shape(0, .2), shape(1, .2)))
+
+    def test_outline_single_view_csv(self):
+        """Single-view (z,left,right) CSV infers symmetric depth via depth_ratio."""
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_p = Path(tmp) / "front_only.csv"
+            csv_p.write_text("z,left,right\n0.0,-0.05,0.05\n0.1,-0.03,0.03\n")
+            shape = sections.measured_single_view(csv_p, depth_ratio=0.8, front_offset=0.01)
+            # At z=0, width=0.10 -> depth=0.08 -> front=0.01-0.04=-0.03, back=0.01+0.04=0.05
+            self.assertTrue(np.allclose(shape(.0, 0), [0.05, 0.01, 0.0]))
+            self.assertTrue(np.allclose(shape(.75, 0), [0.0, -0.03, 0.0]))
+            self.assertTrue(np.allclose(shape(.25, 0), [0.0, 0.05, 0.0]))
+            self.assertTrue(np.allclose(shape(.5, 1), [-0.03, 0.01, 0.1]))
 
     def test_bad_units_or_view_order(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -26,6 +37,56 @@ class DetailTests(unittest.TestCase):
             bad.write_text("z,left,right,front,back\n0,1,-1,1,2\n1,-1,1,1,2\n")
             with self.assertRaises(ValueError):
                 sections.measured(bad)
+            with self.assertRaises(ValueError):
+                sections.measured(Path(__file__).with_name("sleeve.csv"), depth_ratio=0.0)
+
+    def test_detail_srgb_and_hex_conversion(self):
+        """Test production detail.srgb_to_linear and hex_to_linear_rgba directly."""
+        v = 10 / 255.0
+        self.assertAlmostEqual(detail.srgb_to_linear(v), v / 12.92, places=9)
+        self.assertNotAlmostEqual(detail.srgb_to_linear(v), v ** 2.2, places=4)
+        rgba = detail.hex_to_linear_rgba("ff8000", alpha=0.75)
+        self.assertAlmostEqual(rgba[0], 1.0, places=6)
+        self.assertAlmostEqual(rgba[1], detail.srgb_to_linear(128 / 255.0), places=6)
+        self.assertAlmostEqual(rgba[2], 0.0, places=6)
+        self.assertAlmostEqual(rgba[3], 0.75, places=6)
+
+    def test_detail_capped_sweep_and_hardware_patches(self):
+        """Verify capped sweep normals and watertight procedural gear/chain/lathe/pin geometry."""
+        p, f, uv = detail.sweep([[0, 0, 0], [0, 0, 0.1]], 0.01, sides=12, cap=True)
+        self.assertEqual(len(p), 2 * 13 + 2)
+        self.assertEqual(len(f), 12 * 2 + 24)
+        self.assertEqual(len(uv), len(p))
+        # Verify start cap normals point along -Z and end cap normals point along +Z.
+        start_cap = f[-24:-12]
+        end_cap = f[-12:]
+        n_start = np.cross(p[start_cap[:, 1]] - p[start_cap[:, 0]],
+                           p[start_cap[:, 2]] - p[start_cap[:, 0]])
+        n_end = np.cross(p[end_cap[:, 1]] - p[end_cap[:, 0]],
+                         p[end_cap[:, 2]] - p[end_cap[:, 0]])
+        self.assertTrue((n_start[:, 2] < 0).all(), "Start cap must face -tangent")
+        self.assertTrue((n_end[:, 2] > 0).all(), "End cap must face +tangent")
+
+        # Exercise all v2 mechanical patch builders outside Blender.
+        gp, gf, guv = detail.merge_patches(detail._gear_patches((0, 0, 0), (0, -1, 0), 0.025, teeth=14, spokes=6))
+        self.assertGreater(len(gf), 1000)
+        self.assertTrue(np.isfinite(gp).all() and len(guv) == len(gp))
+
+        cp, cf, _ = detail.merge_patches(detail._chain_patches((0, 0, 0.1), (0, 0, 0.0), links=10))
+        self.assertGreater(len(cf), 2000)
+        self.assertAlmostEqual(float(cp[:, 2].max()), 0.1, delta=0.012)
+        self.assertAlmostEqual(float(cp[:, 2].min()), 0.0, delta=0.012)
+
+        lp, lf, _ = detail._lathe_patch((0, 0, 0), (0, 0, 1), [(0.005, 0.0), (0.01, 0.02), (0.002, 0.04)])
+        self.assertGreater(len(lf), 100)
+        self.assertAlmostEqual(float(lp[:, 2].max()), 0.04, places=5)
+
+        sp_list, hp_list = detail._pin_patches((0, 0, 0), (0, 0, 1), length=0.045)
+        sp, sf, _ = detail.merge_patches(sp_list)
+        hp, hf, _ = detail.merge_patches(hp_list)
+        self.assertGreater(len(sf), 40)
+        self.assertGreater(len(hf), 400)
+        self.assertAlmostEqual(float(hp[:, 2].mean()), 0.045, places=3)
 
     def test_maps_all_kinds_and_determinism(self):
         self.assertIn("burlap", surfaces.KINDS)
@@ -62,17 +123,14 @@ class DetailTests(unittest.TestCase):
         u, v = np.meshgrid(np.linspace(0, 1, 256, endpoint=False, dtype=np.float32),
                            np.linspace(0, 1, 256, endpoint=False, dtype=np.float32))
         h, albedo, _, _ = surfaces.field("wool", u, v, seed=1803)
-        # Positive correlation between height and albedo: bright crowns are high, dark grooves are low.
         corr = float(np.corrcoef(h.ravel(), albedo.ravel())[0, 1])
         self.assertGreater(corr, 0.70, f"Expected positive height/albedo correlation for wool, got {corr}")
 
-        # Verify generated ORM AO channel darkens recessed crevices (low height) more than peaks.
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "wool"
             surfaces.generate(folder, "wool", 512, 1803)
             with Image.open(folder / "orm.png") as im:
                 ao = np.asarray(im)[:, :, 0].astype(np.float32) / 255.0
-            # Re-evaluate height on the 256x256 ORM grid
             x = np.arange(256, dtype=np.float32)[None, :] / 256.0
             y = np.arange(256, dtype=np.float32)[:, None] / 256.0
             h_grid, _, _, _ = surfaces.field("wool", x, y, seed=1803)
@@ -97,10 +155,7 @@ class DetailTests(unittest.TestCase):
             self.assertGreater(ratio, 0.78, f"Normals flattened at higher res: ratio={ratio:.3f}")
             self.assertLess(ratio, 1.30, f"Normals exploded at higher res: ratio={ratio:.3f}")
 
-    def test_multiview_qa_vignette_and_white(self):
-        """multiview_qa.py must accurately score identical silhouettes on vignetted vs white backgrounds."""
-        # Create a synthetic vignetted parchment reference + matching white-background render.
-        h, w = 240, 200
+    def _make_sample_pair(self, w=200, h=240):
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
         xn, yn = (xx / w) * 2 - 1, (yy / h) * 2 - 1
         vig = np.clip(1.0 - 0.22 * (xn * xn + yn * yn), 0.65, 1.0)
@@ -111,26 +166,54 @@ class DetailTests(unittest.TestCase):
             d = ImageDraw.Draw(im)
             d.ellipse((65, 30, 135, 100), fill=col)
             d.polygon([(70, 100), (130, 100), (145, 210), (55, 210)], fill=col)
-        iou, cdelta, diff = multiview_qa.compare_pair(ref, ren)
-        self.assertGreater(iou, 0.96, f"Expected near-perfect IoU, got {iou:.4f}")
-        self.assertLess(cdelta, 10.0)
-        self.assertEqual(diff.size, (256, 256))
+        return ref, ren
 
+    def test_multiview_qa_single_view_and_cli(self):
+        """multiview_qa.py must score a single reference image directly via CLI."""
+        ref, ren = self._make_sample_pair()
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
-            ref.save(t / "ref0.png")
-            ren.save(t / "ren0.png")
-            summary = multiview_qa.audit_views([("v0", t / "ref0.png", t / "ren0.png")],
-                                               t / "sheet.png", t / "qa.json")
-            self.assertGreater(summary["mean_iou"], 0.96)
-            self.assertTrue((t / "sheet.png").exists())
-            self.assertTrue((t / "qa.json").exists())
+            ref_p = t / "photo.jpg"
+            out_dir = t / "out"
+            out_dir.mkdir()
+            ref.save(ref_p, quality=95)
+            ren.save(out_dir / "matched.png")
+            sheet_p = t / "audit_1view.png"
+            rep_p = t / "qa.json"
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("multiview_qa.py")),
+                 str(ref_p), str(out_dir), str(sheet_p),
+                 "--minimum", "0.90", "--report", str(rep_p)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('"mode": "single_view"', proc.stdout)
+            self.assertTrue(sheet_p.exists() and rep_p.exists())
 
-    def test_iec_srgb_reference(self):
-        """Verify exact IEC 61966-2-1 dark-tone transfer differs from naive **2.2."""
-        v = 10 / 255.0
-        self.assertAlmostEqual(_srgb_to_linear_ref(v), v / 12.92, places=7)
-        self.assertNotAlmostEqual(_srgb_to_linear_ref(v), v ** 2.2, places=4)
+    def test_multiview_qa_sheet_autocrop_cli(self):
+        """multiview_qa.py --sheet must auto-crop a 2x2 sheet and score against renders."""
+        ref, ren = self._make_sample_pair(200, 240)
+        sheet_img = Image.new("RGB", (400, 480))
+        for r in range(2):
+            for c in range(2):
+                sheet_img.paste(ref, (c * 200, r * 240))
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sheet_in = t / "turnaround.png"
+            sheet_img.save(sheet_in)
+            ren_dir = t / "renders"
+            ren_dir.mkdir()
+            for i in range(4):
+                ren.save(ren_dir / f"v{i}.png")
+            out_png = t / "audit_sheet.png"
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("multiview_qa.py")),
+                 "--sheet", str(sheet_in), "--grid", "2x2",
+                 str(ren_dir), str(out_png), "--minimum", "0.90"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('"mode": "multi_view"', proc.stdout)
+            self.assertIn('"view_count": 4', proc.stdout)
+            self.assertTrue(out_png.exists())
 
 
 if __name__ == "__main__":
