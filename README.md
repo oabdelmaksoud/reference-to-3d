@@ -120,11 +120,32 @@ Open `out/radio/master.blend` to edit the radio. To see a change propagate throu
 | matched.png | Optional `--match-view AZ,EL,LENS` white-background render for 1-view QA |
 | id_map.png, v0.png..v7.png | Optional `--id-map` segmentation check and `--turntable8` pure-white views for `multiview_qa.py` |
 | report.json | Mesh and material names, triangle totals and world bounds in Blender coordinates |
+| model_rigged.glb, rigged.blend, rig_poses.png | Optional `--auto-rig [CATEGORY] --clips ...` rigged & animated GLB with multi-clip NLA actions and pose verification strip |
 
 To render an existing static GLB without rebuilding it, run the following. This mode produces the report and images only.
 
 ~~~sh
 blender -b --factory-startup --python-exit-code 1 -P studio.py -- out/radio/model.glb out/review --id-map --turntable8
+~~~
+
+## Auto-Rig & Animate
+
+Any generated or imported `.glb` / `.blend` can be automatically rigged and animated locally in Blender with [auto_rig.py](auto_rig.py) (or directly via `studio.py --auto-rig`). Skeletons and clip sets adapt automatically to the 3D model category:
+
+| Category | Skeleton | Available Clips |
+| --- | --- | --- |
+| `humanoid` | 19-bone game-ready biped | `idle`, `walk`, `run`, `jump`, `wave` |
+| `biped_ears` | 22-bone stylized/mascot biped (+ articulated ears & tail) | `idle`, `walk`, `run`, `jump`, `wave` |
+| `quadruped` | 20-bone four-legged creature (+ articulated tail) | `idle`, `trot`, `gallop`, `jump` |
+| `avian` | 11-bone bird/penguin (+ articulated wings/flippers & tail) | `idle`, `waddle`, `flap` |
+| `prop` | 2-bone collectible/product rig | `idle_hover`, `turntable_360`, `inspect_bounce` |
+
+~~~sh
+# Standalone Auto-Rig & Animate on any GLB (exports multi-clip NLA actions in one GLB + pose sheet)
+blender -b --factory-startup --python-exit-code 1 -P auto_rig.py -- model.glb out/model_rigged.glb --category auto --clips idle,walk,run,jump --preview out/rig_poses.png
+
+# Or build + QA + auto-rig in one studio.py pass
+blender -b --factory-startup --python-exit-code 1 -P studio.py -- examples.py out/penguin_rigged bird --auto-rig avian --clips idle,waddle,flap
 ~~~
 
 ## Beyond the examples

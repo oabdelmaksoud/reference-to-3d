@@ -90,6 +90,7 @@ Use Blender directly or write a trusted Python builder alongside the project. Re
 ~~~sh
 blender -b --factory-startup --python-exit-code 1 -P studio.py -- my_builder.py out/v01 --id-map --light-sweep --match-view 0,0,50
 blender -b --factory-startup --python-exit-code 1 -P studio.py -- existing.glb out/review --id-map --light-sweep --turntable8
+blender -b --factory-startup --python-exit-code 1 -P auto_rig.py -- existing.glb out/rigged.glb --category auto --clips idle,walk,run,jump --preview out/rig_poses.png
 python pack_swatch.py swatch_2x2.png tiles/custom_fabric --size 2048
 python multiview_qa.py reference.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82 --report out/v01/qa.json
 python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
@@ -100,3 +101,4 @@ Use a new destination each run. Review scripts before execution. Never run untru
 In builder mode compare report.json before and after export. Diagnose differences in mesh names, material names, triangle totals or world bounds. In GLB mode only the imported state is available. Inspect hero, front, side and back images visually. Add the matched source camera and close-ups separately. Rotate the key light to distinguish painted highlights from surface relief. Retest after fixes.
 
 Deliver the editable master, requested interchange files, previews and a short report listing measured dimensions, mesh counts, assumptions, deviations and outstanding checks. Keep optimized copies separate. Verify budget, materials, motion and performance in the target application before claiming runtime readiness.
+   - **Auto-Rig & Animate (`auto_rig.py`)**: whenever a character or prop needs a skeleton and motion clips, run `auto_rig.py` (or pass `--auto-rig [auto|humanoid|biped_ears|quadruped|avian|prop] --clips ...` to `studio.py`). It auto-detects the archetype (`humanoid`, `biped_ears` with bouncing ears/tail, `quadruped`, `avian`, or `prop`), fits a skeleton to the mesh proportions, computes bleed-free anatomical top-4 skin weights across all modular parts and child fiber layers, bakes multi-clip NLA animations (`idle`, `walk`, `run`, `jump`, `wave`, `trot`, `gallop`, `waddle`, `flap`, `idle_hover`, `turntable_360`), exports `model_rigged.glb`, and renders `rig_poses.png` for visual pose verification.

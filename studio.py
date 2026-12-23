@@ -10,6 +10,8 @@ render_id_map = False
 render_turntable8 = False
 render_light_sweep = False
 match_view_arg = None
+auto_rig_category = None
+auto_rig_clips = None
 pos_args = []
 i = 0
 while i < len(raw_args):
@@ -25,6 +27,19 @@ while i < len(raw_args):
     elif tok == "--match-view" and i + 1 < len(raw_args):
         match_view_arg = raw_args[i + 1]
         i += 1
+    elif tok == "--auto-rig":
+        if i + 1 < len(raw_args) and not raw_args[i + 1].startswith("-"):
+            auto_rig_category = raw_args[i + 1]
+            i += 1
+        else:
+            auto_rig_category = "auto"
+    elif tok.startswith("--auto-rig="):
+        auto_rig_category = tok.split("=", 1)[1]
+    elif tok == "--clips" and i + 1 < len(raw_args):
+        auto_rig_clips = [c.strip() for c in raw_args[i + 1].split(",") if c.strip()]
+        i += 1
+    elif tok.startswith("--clips="):
+        auto_rig_clips = [c.strip() for c in tok.split("=", 1)[1].split(",") if c.strip()]
     else:
         pos_args.append(tok)
     i += 1
@@ -389,3 +404,31 @@ if render_id_map:
     scene.cycles.samples = 16
     scene.render.filepath = str(dest / "id_map.png")
     b.ops.render.render(write_still=True)
+
+if auto_rig_category is not None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import auto_rig
+    rig_src = (dest / "model.glb") if (dest / "model.glb").exists() else source
+    b.ops.wm.read_factory_settings(use_empty=True)
+    b.ops.import_scene.gltf(filepath=str(rig_src))
+    rig_meshes = [o for o in b.context.scene.objects if o.type == "MESH"]
+    arm_obj, skel, created_clips = auto_rig.build_rig_and_animations_in_blender(
+        rig_meshes, category=auto_rig_category, clips=auto_rig_clips
+    )
+    b.ops.wm.save_as_mainfile(filepath=str(dest / "rigged.blend"))
+    b.ops.export_scene.gltf(
+        filepath=str(dest / "model_rigged.glb"),
+        export_format="GLB",
+        export_skins=True,
+        export_animations=True,
+        export_nla_strips=True,
+        export_cameras=False,
+        export_lights=False,
+    )
+    auto_rig.render_pose_preview_sheet(arm_obj, rig_meshes, created_clips, dest / "rig_poses.png")
+    (dest / "rig_report.json").write_text(json.dumps({
+        "category": skel.category,
+        "bone_count": len(skel.bone_names),
+        "bones": skel.bone_names,
+        "clips": created_clips,
+    }, indent=2))

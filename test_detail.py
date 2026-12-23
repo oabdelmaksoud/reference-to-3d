@@ -14,6 +14,7 @@ import pack_swatch
 import shader_dsl
 import segment_parts
 import rig_utils
+import auto_rig
 
 
 class DetailTests(unittest.TestCase):
@@ -611,6 +612,50 @@ link x.Color -> out.Surface
         sd = client.shutdown()
         self.assertEqual(sd["status"], "shutting_down")
         loop_t.join(timeout=5.0)
+
+    def test_auto_rig_categories_skeletons_skinning_and_clips(self):
+        """Verify category auto-detection, all 5 skeletons, bleed-free skinning, and animation clips."""
+        # 1. Category detection from geometry & part names
+        quad_pts = np.array([[-0.2, -0.8, 0.0], [0.2, 0.8, 0.6]])
+        self.assertEqual(auto_rig.detect_category(quad_pts), "quadruped")
+        prop_pts = np.array([[-0.2, -0.2, 0.0], [0.2, 0.2, 0.25]])
+        self.assertEqual(auto_rig.detect_category(prop_pts), "prop")
+        self.assertEqual(auto_rig.detect_category(prop_pts, ["Penguin_Wing_L", "Penguin_Body"]), "avian")
+        self.assertEqual(auto_rig.detect_category(prop_pts, ["Basil_HeadAndEars", "Basil_Boots"]), "biped_ears")
+
+        # Standing humanoid box-like point cloud with leg split and solid crown
+        rng = np.random.default_rng(19)
+        legs_l = rng.uniform([0.06, -0.08, 0.0], [0.16, 0.08, 0.45], (200, 3))
+        legs_r = rng.uniform([-0.16, -0.08, 0.0], [-0.06, 0.08, 0.45], (200, 3))
+        torso = rng.uniform([-0.24, -0.10, 0.45], [0.24, 0.10, 0.82], (300, 3))
+        head = rng.uniform([-0.10, -0.10, 0.82], [0.10, 0.10, 1.00], (200, 3))
+        hum_pts = np.vstack([legs_l, legs_r, torso, head])
+        self.assertEqual(auto_rig.detect_category(hum_pts), "humanoid")
+
+        # 2. All 5 skeleton archetypes fit validly and generate non-empty animation clips
+        for cat in auto_rig.CATEGORIES:
+            pts = quad_pts if cat == "quadruped" else (prop_pts if cat == "prop" else hum_pts)
+            skel = auto_rig.fit_skeleton(pts, category=cat)
+            self.assertEqual(skel.category, cat)
+            self.assertEqual(len(skel.bone_names), len(skel.parents))
+            self.assertEqual(skel.parents[0], -1)
+            for i, p in enumerate(skel.parents):
+                self.assertLess(p, i, f"Parent index {p} must precede bone {i} in {cat}")
+            for clip in auto_rig.ALL_CLIPS[cat]:
+                end_f, kfs = auto_rig.generate_clip_keyframes(cat, clip)
+                self.assertGreaterEqual(end_f, 12)
+                self.assertGreater(len(kfs), 0)
+                for bname in kfs:
+                    self.assertIn(bname, skel.bone_names)
+
+        # 3. Bleed-free anatomical skinning: left leg (+X) must have 0 weight on right-leg (-X) bones
+        skel_h = auto_rig.fit_skeleton(hum_pts, category="humanoid")
+        w = auto_rig.compute_capsule_skin_weights(hum_pts, skel_h, max_influences=4)
+        self.assertEqual(w.shape, (len(hum_pts), len(skel_h.bone_names)))
+        self.assertTrue(np.allclose(w.sum(axis=1), 1.0, atol=1e-5))
+        self.assertTrue(((w > 0).sum(axis=1) <= 4).all())
+        right_leg_cols = [i for i, r in enumerate(skel_h.regions) if r == "leg_R"]
+        self.assertAlmostEqual(float(w[:200, right_leg_cols].max()), 0.0, places=6)
 
 
 if __name__ == "__main__":

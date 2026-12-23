@@ -22,7 +22,10 @@ def finish(name, color, metal=0, rough=.42, mat_group=None):
         inputs["Roughness"].default_value = rough
         mat["hex_color"] = color
     obj.data.materials.append(b.data.materials[mat_name])
-    b.ops.object.shade_smooth_by_angle()
+    try:
+        b.ops.object.shade_smooth_by_angle()
+    except AttributeError:
+        b.ops.object.shade_smooth()
     return obj
 
 
