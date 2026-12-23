@@ -30,11 +30,37 @@ The static art master has **2,480,390 triangles**, including **110,000 tapered f
 
 Red Scarf inspired this workflow. It was built with a custom procedural script. The gallery shares the artwork and renders only. The three examples above are the builds you can reproduce with this repository.
 
+## Clockwork Seamstress
+
+| Original reference | Final 3D model (v2 Hybrid Precision) |
+|:---:|:---:|
+| <img src="clockwork-seamstress-reference.png" width="380" alt="Front view from the original eight-view Clockwork Seamstress artwork"> | <img src="clockwork-seamstress-model.png" width="380" alt="Matching front render of the Clockwork Seamstress v2 modular 3D model"> |
+
+[See all eight original views](clockwork-seamstress-sheet.jpg)
+
+Built with the **5-Pillar Hybrid Precision** workflow introduced in v2, Clockwork Seamstress pairs an organic sculpted wool body with watertight procedural mechanical props and layered translucent fabrics: a plain-weave burlap face with obsidian glass bead eyes, sheer ruby-crimson organza sleeves and underskirt ruffle (`BLEND`) over opaque knitted inner arms and a tucked pleated petticoat, an antique brass wind-up key protruding cleanly from the upper back, a 14-tooth 6-spoke hair-spool gear, a 10-link interlinked brass medallion chain, three steel pins with glass heads, 3D criss-cross red boot laces, and 24 flowing yarn hair wisps.
+
+| Macro close-ups | 360° turntable |
+|:---:|:---:|
+| <img src="clockwork-seamstress-details.jpg" width="560" alt="Four macro close-ups: woven burlap face and obsidian bead eye, sheer organza sleeve over knitted inner arm, waist scissors with pins and 10-link brass medallion chain, and protruding back wind-up key"> | <img src="clockwork-seamstress-spin.gif" width="240" alt="Looping 360-degree turntable of Clockwork Seamstress v2"> |
+
+[Inspect the macro close-ups at full size](clockwork-seamstress-details.jpg)
+
+### Modular editing & 8-view silhouette audit
+
+<img src="clockwork-seamstress-recolor.jpg" width="760" alt="Live one-click modular recoloring of independent Clockwork Seamstress parts alongside a macro view of the boots and 3D red laces">
+
+The modular GLB separates the character into **28 independent named parts and materials** (plus dedicated `*_WoolFibers` layers totaling **120,000 outward-biased fibers**), packed with a tintable 8K albedo map, 4K 4:4:4 ORM map, 4K normal map and a 1K procedural organza gauze alpha map. Recoloring the hair, sheer sleeves, bodice, pincushion, brass hardware or boot laces requires changing only the target material's `baseColorFactor`.
+
+<img src="clockwork-seamstress-audit.jpg" width="760" alt="Automated 8-view quantitative Silhouette IoU audit comparing Clockwork Seamstress v2 against all eight views of the reference turnaround">
+
+[Inspect the 8-view Silhouette IoU audit at full size](clockwork-seamstress-audit.jpg) — Every view (`v0`–`v7`) improved over the v1 baseline (`+0.0213` on `v6 Left`, `+0.0175` on `v2 Right`, `+0.0109` mean IoU across all 8 angles) using the automated QA gate in [multiview_qa.py](multiview_qa.py).
+
 ## Build at close-up detail
 
-Follow the [high-detail guide](DETAIL.md) to measure your own reference and build a custom master. The included [studies](studies.py) turn the smooth penguin into a knitted figure with 110,000 tapered fibers and build a brass dial with modeled grip ridges. Both were exported and reopened with 8K color and 4K normal and ORM maps.
+Follow the [high-detail guide](DETAIL.md) and the **5-Pillar Hybrid Precision Architecture** in [SKILL.md](SKILL.md) to measure your own reference and build a custom master. The included [studies](studies.py) turn the smooth penguin into a knitted figure with 110,000 outward-biased tapered fibers and build a brass dial with modeled grip ridges. Both export and reopen with resolution-invariant 8K color and 4K normal and ORM maps.
 
-For your own subject, start with [measured sections](sections.py) or write a custom Blender builder using [surface and geometry tools](detail.py). The agent interprets the reference. The tools build geometry, generate material maps and check the result. The original Red Scarf character builder remains separate.
+For your own subject, combine [measured sections](sections.py), procedural PBR tiles (`surfaces.py`: `wool`, `burlap`, `organza`, `brushed`, `wood`, `stone`, `leather`, `ceramic`), watertight mechanical prop helpers in [detail.py](detail.py) (`lathe`, `torus`, `gear`, `chain`, `pin`), and automated multi-view Silhouette IoU & color-delta QA via [multiview_qa.py](multiview_qa.py).
 
 > Use $reference-to-3d in high-detail mode on my attached reference. Measure the silhouette and repeating details, build a proof, then create an editable master. Show matched views, material close-ups, any inferred areas and the GLB inspection report.
 
@@ -68,7 +94,9 @@ Open `out/radio/master.blend` to edit the radio. To see a change propagate throu
 | --- | --- |
 | master.blend | Editable parts and modifiers before studio lights are added |
 | model.glb | Portable geometry and materials |
-| hero.png, front.png, side.png, back.png | Reopened asset under consistent lighting |
+| hero.png, front.png, side.png, back.png | 50 mm perspective hero + orthographic elevations under procedural 3-panel softbox lighting |
+| macro.png | 48-sample 85 mm macro close-up when builder returns `focus` and `width` |
+| id_map.png, v0.png..v7.png | Optional `--id-map` segmentation check and `--turntable8` views for `multiview_qa.py` |
 | report.json | Mesh and material names, triangle totals and world bounds in Blender coordinates |
 
 To render an existing static GLB without rebuilding it, run the following. This mode produces the report and images only. Both measurements describe the same import.
