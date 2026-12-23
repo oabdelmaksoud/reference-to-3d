@@ -25,6 +25,7 @@ import json
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -142,6 +143,47 @@ def inspect_glb_stats(glb_path: Any) -> Dict[str, Any]:
     }
 
 
+def _is_webp(img: Dict[str, Any]) -> bool:
+    """Return True for a WebP image; ``mimeType`` is optional when the image has a URI."""
+    if "mimeType" in img:
+        return img["mimeType"] == "image/webp"
+    uri = str(img.get("uri", "")).lower()
+    return uri.startswith("data:image/webp") or uri.split("?")[0].endswith(".webp")
+
+
+def _sync_webp_textures(doc: Dict[str, Any]) -> None:
+    """Make texture references valid for the current image formats, in place.
+
+    glTF allows only PNG or JPEG in ``texture.source``. A WebP image belongs in the
+    ``EXT_texture_webp`` extension, which is required when there is no PNG/JPEG fallback.
+    """
+    ext_name = "EXT_texture_webp"
+    webp = {i for i, img in enumerate(doc.get("images", [])) if _is_webp(img)}
+    used = required = False
+    for tex in doc.get("textures", []):
+        exts = tex.get("extensions", {})
+        ext = exts.pop(ext_name, None)
+        candidates = [i for i in ((ext or {}).get("source"), tex.pop("source", None)) if i is not None]
+        webp_src = next((i for i in candidates if i in webp), None)
+        plain_src = next((i for i in reversed(candidates) if i not in webp), None)
+        if plain_src is not None:
+            tex["source"] = plain_src
+        if webp_src is not None:
+            exts[ext_name] = {**(ext or {}), "source": webp_src}
+            used = True
+            required = required or plain_src is None
+        if exts:
+            tex["extensions"] = exts
+        else:
+            tex.pop("extensions", None)
+    for key, needed in (("extensionsUsed", used), ("extensionsRequired", required)):
+        names = [n for n in doc.get(key, []) if n != ext_name] + ([ext_name] if needed else [])
+        if names:
+            doc[key] = names
+        else:
+            doc.pop(key, None)
+
+
 def optimize_glb_realtime(
     in_glb: Any,
     out_glb: Any,
@@ -159,8 +201,8 @@ def optimize_glb_realtime(
       ``metallicRoughnessTexture`` / ``occlusionTexture`` and encodes them at higher
       ``normal_quality`` (or lossless WebP when ``normal_quality >= 100``) to prevent
       specular or tangent-space normal artifacts.
-    - When ``image_format == "webp"``, emits standards-compliant ``EXT_texture_webp``
-      on textures and updates ``extensionsUsed``.
+    - When ``image_format == "webp"``, references WebP images through ``EXT_texture_webp``
+      and lists it in ``extensionsRequired``, so viewers without WebP support cannot open the file.
     - Repacks the BIN chunk cleanly (eliminating orphaned old image bytes) with strict
       4-byte alignment on every bufferView and chunk.
     """
@@ -200,6 +242,13 @@ def optimize_glb_realtime(
                 if ext_src is not None:
                     data_img_indices.add(int(ext_src))
 
+    # A PNG/JPEG that backs up a WebP texture must stay readable by viewers without WebP.
+    fallback_images = {
+        tex["source"] for tex in textures
+        if "source" in tex and "EXT_texture_webp" in tex.get("extensions", {})
+        and not _is_webp(images[tex["source"]])
+    }
+
     # Map image bufferViews so we can rebuild a compact BIN chunk with zero dead bytes
     img_bv_set = {int(img["bufferView"]) for img in images if "bufferView" in img}
     bv_to_img: Dict[int, int] = {
@@ -207,7 +256,6 @@ def optimize_glb_realtime(
     }
 
     reencoded: Dict[int, Tuple[bytes, str]] = {}
-    used_webp = False
 
     for idx, img in enumerate(images):
         if "bufferView" not in img:
@@ -217,6 +265,9 @@ def optimize_glb_realtime(
         nbytes = int(bv["byteLength"])
         raw = bin_blob[off:off + nbytes]
         orig_mime = img.get("mimeType", "image/png")
+        img_fmt = fmt
+        if fmt == "webp" and idx in fallback_images:
+            img_fmt = "jpeg" if orig_mime == "image/jpeg" else "png"
 
         try:
             with Image.open(io.BytesIO(raw)) as im:
@@ -235,7 +286,7 @@ def optimize_glb_realtime(
                 is_data = idx in data_img_indices
                 q_use = int(normal_quality if is_data else quality)
                 buf = io.BytesIO()
-                if fmt == "webp":
+                if img_fmt == "webp":
                     work.save(
                         buf,
                         format="WEBP",
@@ -244,15 +295,16 @@ def optimize_glb_realtime(
                         method=4,
                     )
                     new_bytes, new_mime = buf.getvalue(), "image/webp"
-                elif fmt == "jpeg" and not has_alpha:
+                elif img_fmt == "jpeg" and not has_alpha:
                     work.save(buf, format="JPEG", quality=min(q_use, 98), optimize=True)
                     new_bytes, new_mime = buf.getvalue(), "image/jpeg"
                 else:
                     work.save(buf, format="PNG", optimize=True)
                     new_bytes, new_mime = buf.getvalue(), "image/png"
 
-                # Keep re-encoded buffer only if smaller OR resized
-                if len(new_bytes) < len(raw) or max(w, h) > int(max_dim):
+                # Keep the re-encoded image only if it is smaller, resized, or must stop being WebP
+                must_convert = orig_mime == "image/webp" and fmt != "webp"
+                if must_convert or len(new_bytes) < len(raw) or max(w, h) > int(max_dim):
                     reencoded[idx] = (new_bytes, new_mime)
                 else:
                     reencoded[idx] = (raw, orig_mime)
@@ -273,8 +325,6 @@ def optimize_glb_realtime(
             bv["byteOffset"] = new_off
             bv["byteLength"] = len(payload)
             images[img_idx]["mimeType"] = new_mime
-            if new_mime == "image/webp":
-                used_webp = True
         else:
             old_off = int(bv.get("byteOffset", 0))
             old_len = int(bv["byteLength"])
@@ -284,18 +334,8 @@ def optimize_glb_realtime(
     if doc.get("buffers"):
         doc["buffers"][0]["byteLength"] = len(new_bin)
 
-    # Register EXT_texture_webp cleanly on textures referencing WebP images
-    if used_webp:
-        webp_imgs = {i for i, img in enumerate(images) if img.get("mimeType") == "image/webp"}
-        for tex in textures:
-            src_i = tex.get("source")
-            if src_i in webp_imgs:
-                exts = tex.setdefault("extensions", {})
-                exts["EXT_texture_webp"] = {"source": int(src_i)}
-        ext_used = list(doc.get("extensionsUsed", []))
-        if "EXT_texture_webp" not in ext_used:
-            ext_used.append("EXT_texture_webp")
-            doc["extensionsUsed"] = ext_used
+    _sync_webp_textures(doc)
+    used_webp = "EXT_texture_webp" in doc.get("extensionsUsed", [])
 
     _write_glb(dst, doc, bytes(new_bin))
 
@@ -345,6 +385,9 @@ def quad_retopo_and_bake(
       3. Smart-UV-unwrap the low-poly quad cage into clean non-overlapping islands.
       4. Bake Cycles Tangent-Space Normal, Ambient Occlusion, and Diffuse Color from ``high_obj``
          onto ``tex_size`` images and build a clean PBR Principled BSDF material on the quad mesh.
+
+    If QuadriFlow rejects the mesh, it is decimated instead. ``low_obj["retopo_method"]`` is
+    ``"quadriflow"`` or ``"decimate"``, so callers can tell which one they got.
     """
     import bpy
 
@@ -364,18 +407,24 @@ def quad_retopo_and_bake(
     low_obj.name = f"{high_obj.name}_QuadRetopo"
     low_obj.data.name = low_obj.name
 
+    # Blender rejects unsuitable meshes (non-manifold or inconsistent normals) by returning
+    # CANCELLED with only a warning, and raises RuntimeError when the solver itself fails.
+    reason = "it must be manifold with consistent normals"
     try:
-        bpy.ops.object.quadriflow_remesh(
+        status = bpy.ops.object.quadriflow_remesh(
             use_mesh_symmetry=False,
             use_preserve_sharp=True,
             use_preserve_boundary=True,
-            preserve_paint_mask=False,
             smooth_normals=True,
             mode="FACES",
             target_faces=int(target_faces),
         )
-    except Exception:
-        # Clean fallback if input mesh is non-manifold for QuadriFlow
+    except RuntimeError as exc:
+        status, reason = {"CANCELLED"}, str(exc).strip()
+    low_obj["retopo_method"] = "quadriflow" if "FINISHED" in status else "decimate"
+    if low_obj["retopo_method"] == "decimate":
+        print(f"WARNING: QuadriFlow could not remesh {high_obj.name} ({reason}). "
+              "Decimated instead, so the result is not a quad mesh.", file=sys.stderr)
         dec = low_obj.modifiers.new("FallbackDecimate", "DECIMATE")
         cur_f = max(len(low_obj.data.polygons), 1)
         dec.ratio = max(0.02, min(1.0, float(target_faces) / float(cur_f)))

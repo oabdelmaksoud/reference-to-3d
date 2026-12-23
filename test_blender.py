@@ -157,6 +157,77 @@ class SeamAudit(BlenderCase):
         self.assertGreater(qa["max_p99_edge_stretch"], 1.01)
 
 
+class Retopology(BlenderCase):
+    def test_quadriflow_makes_quads_and_bakes(self):
+        import retopo_bake
+        high = add_ellipsoid("Blob", (0, 0, 0), (1, 1, 1))
+        with tempfile.TemporaryDirectory() as tmp:
+            low, maps = retopo_bake.quad_retopo_and_bake(
+                high, target_faces=300, tex_size=32, out_dir=tmp, bake_samples=1
+            )
+            self.assertEqual(set(maps), {"albedo", "normal", "ao"})
+            self.assertTrue(all(Path(p).stat().st_size for p in maps.values()))
+        self.assertEqual(low["retopo_method"], "quadriflow")
+        sides = [len(p.vertices) for p in low.data.polygons]
+        self.assertEqual(set(sides), {4})
+        self.assertTrue(150 < len(sides) < 600, len(sides))
+
+    def test_unusable_mesh_is_reported_as_decimated(self):
+        import retopo_bake
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=12, y_subdivisions=12)
+        sheet = bpy.context.object
+        mesh = sheet.data
+        verts = [tuple(v.co) for v in mesh.vertices] + [(0.0, 0.0, 1.0)]
+        a, b = mesh.polygons[60].edge_keys[0]
+        faces = [tuple(p.vertices) for p in mesh.polygons] + [(a, b, len(verts) - 1)]  # three faces on one edge
+        mesh.clear_geometry()
+        mesh.from_pydata(verts, [], faces)
+        low, _ = retopo_bake.quad_retopo_and_bake(sheet, target_faces=60, tex_size=16, bake_samples=1)
+        self.assertEqual(low["retopo_method"], "decimate")
+
+
+    def test_solver_failure_is_reported_as_decimated(self):
+        import retopo_bake
+        high = add_ellipsoid("Blob", (0, 0, 0), (1, 1, 1))
+        low, _ = retopo_bake.quad_retopo_and_bake(high, target_faces=2, tex_size=16, bake_samples=1)
+        self.assertEqual(low["retopo_method"], "decimate")
+
+
+class DepthViews(BlenderCase):
+    def test_depth_map_is_not_mirrored_or_upside_down(self):
+        import segment_parts
+        mesh = bpy.data.meshes.new("Wedge")  # right angle at the lower left as seen from the front
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 0, 1)], [], [(0, 1, 2)])
+        wedge = bpy.data.objects.new("Wedge", mesh)
+        bpy.context.scene.collection.objects.link(wedge)
+        bpy.context.view_layer.update()
+        with tempfile.TemporaryDirectory() as tmp:
+            segment_parts.render_multiview_depth(wedge, tmp, views=1, resolution=64)
+            hit = np.load(Path(tmp) / "depth_00.npy") < 100.0
+        self.assertGreater(hit[:, :32].sum(), 2 * hit[:, 32:].sum())  # columns run left to right
+        self.assertGreater(hit[32:].sum(), 2 * hit[:32].sum())  # rows run top to bottom
+
+    def test_depth_maps_locate_surface_and_label_faces(self):
+        import json
+        import segment_parts
+        body = add_ellipsoid("Blob", (0.2, 0.0, 0.5), (0.3, 0.3, 0.5))  # off-centre and taller than wide
+        size = 64
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = json.loads(segment_parts.render_multiview_depth(body, tmp, views=4, resolution=size).read_text())
+            views = meta["views"]
+            depth = np.stack([np.load(Path(tmp) / v["depth"]) for v in views])
+        self.assertEqual(depth.shape, (4, size, size))
+        self.assertGreater(len({d.tobytes() for d in depth}), 1)  # each view has its own map
+        verts = np.array([body.matrix_world @ v.co for v in body.data.vertices])
+        body.data.calc_loop_triangles()
+        faces = np.array([t.vertices for t in body.data.loop_triangles])
+        labels = segment_parts.backproject_2d_masks_to_faces(
+            verts, faces, np.ones((4, size, size), int), depth,
+            np.array([v["c2w"] for v in views]), meta["fovy_deg"], depth_tol=0.05,
+        )
+        self.assertGreater(float((labels == 1).mean()), 0.8)
+
+
 class WithoutPillow(BlenderCase):
     def test_deliverables_bundle(self):
         arm, skel = self.rig("prop", ["idle_hover", "turntable_360"])

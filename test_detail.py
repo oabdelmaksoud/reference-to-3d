@@ -1167,6 +1167,74 @@ link x.Color -> out.Surface
                 self.assertEqual(im["mimeType"], "image/webp")
                 self.assertEqual(im["size"], [128, 128])
 
+            # glTF allows only PNG/JPEG in texture.source, so WebP must live in the extension alone.
+            out_doc, _ = retopo_bake._read_glb(out_glb)
+            self.assertEqual(out_doc["textures"], [
+                {"extensions": {"EXT_texture_webp": {"source": 0}}},
+                {"extensions": {"EXT_texture_webp": {"source": 1}}},
+            ])
+            self.assertIn("EXT_texture_webp", out_doc["extensionsRequired"])
+
+            # Converting back must restore plain textures and drop the extension everywhere.
+            png_glb = Path(td) / "png.glb"
+            back = retopo_bake.optimize_glb_realtime(out_glb, png_glb, max_dim=128, image_format="png")
+            self.assertFalse(back["used_webp"])
+            png_doc, _ = retopo_bake._read_glb(png_glb)
+            self.assertEqual(png_doc["textures"], [{"source": 0}, {"source": 1}])
+            self.assertNotIn("extensionsUsed", png_doc)
+            self.assertNotIn("extensionsRequired", png_doc)
+
+    def test_webp_texture_keeps_a_valid_png_fallback(self):
+        import retopo_bake
+
+        doc = {
+            "images": [{"mimeType": "image/png"}, {"mimeType": "image/webp"}],
+            "textures": [{"source": 0, "extensions": {"EXT_texture_webp": {"source": 1}}}],
+            "extensionsUsed": ["EXT_texture_webp"],
+        }
+        retopo_bake._sync_webp_textures(doc)
+        self.assertEqual(doc["textures"], [{"source": 0, "extensions": {"EXT_texture_webp": {"source": 1}}}])
+        self.assertNotIn("extensionsRequired", doc)
+
+    def test_webp_uri_without_mime_type_keeps_extension(self):
+        import retopo_bake
+
+        for uri in ("cloth.webp", "data:image/webp;base64,AAAA"):
+            with self.subTest(uri=uri):
+                texture = {"extensions": {"EXT_texture_webp": {"source": 0}}}
+                doc = {"images": [{"uri": uri}], "textures": [texture]}
+                retopo_bake._sync_webp_textures(doc)
+                self.assertEqual(doc["textures"], [{"extensions": {"EXT_texture_webp": {"source": 0}}}])
+                self.assertEqual(doc["extensionsRequired"], ["EXT_texture_webp"])
+
+    def test_webp_optimizer_does_not_convert_png_fallback(self):
+        import io
+        from PIL import Image
+        import retopo_bake
+
+        blob, views, images = bytearray(), [], []
+        noise = np.random.default_rng(1).integers(0, 255, (64, 64, 3), dtype=np.uint8)
+        for fmt in ("PNG", "WEBP"):
+            buf = io.BytesIO()
+            Image.fromarray(noise).save(buf, format=fmt)
+            blob.extend(b"\x00" * (-len(blob) % 4))
+            views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(buf.getvalue())})
+            images.append({"mimeType": f"image/{fmt.lower()}", "bufferView": len(images)})
+            blob.extend(buf.getvalue())
+        texture = {"source": 0, "extensions": {"EXT_texture_webp": {"source": 1}}}
+        doc = {
+            "asset": {"version": "2.0"}, "buffers": [{"byteLength": len(blob)}], "bufferViews": views,
+            "images": images, "textures": [texture], "extensionsUsed": ["EXT_texture_webp"],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = Path(td) / "in.glb", Path(td) / "out.glb"
+            retopo_bake._write_glb(src, doc, bytes(blob))
+            retopo_bake.optimize_glb_realtime(src, dst, max_dim=32, image_format="webp")
+            out, _ = retopo_bake._read_glb(dst)
+        self.assertEqual([i["mimeType"] for i in out["images"]], ["image/png", "image/webp"])
+        self.assertEqual(out["textures"], [{"source": 0, "extensions": {"EXT_texture_webp": {"source": 1}}}])
+        self.assertNotIn("extensionsRequired", out)
+
 
 if __name__ == "__main__":
     unittest.main()

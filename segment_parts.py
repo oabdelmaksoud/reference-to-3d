@@ -10,7 +10,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -915,6 +915,50 @@ def separate_contacts_in_blender(
     }
 
 
+def _setup_depth_output(scene: Any, out: Path) -> Callable[[int], Path]:
+    """Make each render also write its Z pass as EXR.
+
+    Returns a function that takes the frame number about to be rendered and
+    gives the depth file for it. Blender 5 replaced the scene compositor tree
+    with a node group and changed how File Output nodes name their files.
+    """
+    import bpy
+
+    is_blender_5 = hasattr(scene, "compositing_node_group")
+    if is_blender_5:
+        tree = bpy.data.node_groups.new("DepthOutput", "CompositorNodeTree")
+        tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+        scene.compositing_node_group = tree
+        final = tree.nodes.new("NodeGroupOutput")
+    else:
+        scene.use_nodes = True
+        tree = scene.node_tree
+        tree.nodes.clear()
+        final = tree.nodes.new("CompositorNodeComposite")
+    layers = tree.nodes.new("CompositorNodeRLayers")
+    tree.links.new(layers.outputs["Image"], final.inputs[0])
+
+    writer = tree.nodes.new("CompositorNodeOutputFile")
+    if is_blender_5:
+        writer.format.media_type = "IMAGE"
+        writer.directory = str(out)
+        writer.file_output_items.new("FLOAT", "z")
+    else:
+        writer.base_path = str(out)
+        writer.file_slots[0].path = "depth_"
+    writer.format.file_format = "OPEN_EXR"
+    writer.format.color_depth = "32"
+    tree.links.new(layers.outputs["Depth"], writer.inputs[0])
+
+    def depth_file(frame: int) -> Path:
+        if not is_blender_5:
+            return out / f"depth_{frame:04d}.exr"
+        writer.file_name = f"depth_{frame:04d}_"
+        return out / f"depth_{frame:04d}_z.exr"
+
+    return depth_file
+
+
 def render_multiview_depth(
     obj: Any,
     out_dir: Any,
@@ -939,19 +983,7 @@ def render_multiview_depth(
     scene.render.resolution_y = int(resolution)
     scene.view_layers[0].use_pass_z = True
 
-    # Enable compositor depth viewer/file output via pure math from Render Layers Z pass
-    scene.use_nodes = True
-    ct = scene.node_tree
-    ct.nodes.clear()
-    rl = ct.nodes.new("CompositorNodeRLayers")
-    comp = ct.nodes.new("CompositorNodeComposite")
-    ct.links.new(rl.outputs["Image"], comp.inputs["Image"])
-    fout = ct.nodes.new("CompositorNodeOutputFile")
-    fout.base_path = str(out)
-    fout.format.file_format = "OPEN_EXR"
-    fout.format.color_depth = "32"
-    fout.file_slots[0].path = "depth_"
-    ct.links.new(rl.outputs["Depth"], fout.inputs[0])
+    depth_file = _setup_depth_output(scene, out)
 
     # Compute object bounding sphere
     corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
@@ -987,15 +1019,17 @@ def render_multiview_depth(
             scene.frame_set(idx + 1)
             rgb_path = out / f"view_{idx:02d}.png"
             scene.render.filepath = str(rgb_path)
+            exr_path = depth_file(idx + 1)
+            exr_path.unlink(missing_ok=True)  # never read a depth map left by an earlier run
             bpy.ops.render.render(write_still=True)
+            if not exr_path.exists():
+                raise RuntimeError(f"Blender did not write the depth map {exr_path}")
 
-            exr_path = out / f"depth_{idx + 1:04d}.exr"
             depth_npy = out / f"depth_{idx:02d}.npy"
-            if exr_path.exists():
-                dim = bpy.data.images.load(str(exr_path))
-                px = np.asarray(dim.pixels[:], dtype=np.float32).reshape(resolution, resolution, 4)[::-1, :, 0]
-                np.save(depth_npy, px)
-                bpy.data.images.remove(dim)
+            dim = bpy.data.images.load(str(exr_path))
+            px = np.asarray(dim.pixels[:], dtype=np.float32).reshape(resolution, resolution, -1)[::-1, :, 0]
+            np.save(depth_npy, px)
+            bpy.data.images.remove(dim)
 
             c2w = np.asarray(cam.matrix_world, dtype=np.float64).tolist()
             meta_views.append({

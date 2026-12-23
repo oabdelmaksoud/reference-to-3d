@@ -23,3 +23,18 @@ jobs:
         run: python -m py_compile *.py
       - name: Run unit tests
         run: python -m unittest -v test_detail
+
+  blender-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender (official Blender Foundation snap)
+        run: sudo snap install blender --classic --channel=5.3/stable
+      - name: Run integration tests in Blender
+        run: blender -b --factory-startup --python-exit-code 1 -P test_blender.py
+      - name: Build, rig and animate the penguin (README step 5)
+        run: |
+          blender -b --factory-startup --python-exit-code 1 -P studio.py -- \
+            examples.py out/penguin_rigged bird --auto-rig avian --clips idle,waddle,flap
+          test -s out/penguin_rigged/model_rigged.glb

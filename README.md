@@ -106,7 +106,7 @@ python3 multiview_qa.py reference.png out/v01/matched.png out/v01/audit_1view.pn
 python3 multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80
 
 # 7. Optimize any GLB for 60-FPS realtime delivery (WebP EXT_texture_webp + compact 4-byte repack)
-python3 retopo_bake.py optimize character_rigged_realtime.glb character_webp.glb --max-dim 2048 --format webp
+python3 retopo_bake.py optimize character_rigged_realtime.glb character_webp.glb --max-dim 2048 --format webp  # viewer must support WebP; use --format png or jpeg otherwise
 ```
 
 > On macOS, substitute `/Applications/Blender.app/Contents/MacOS/Blender` if `blender` is not on `PATH`. Review third-party builder scripts before running them, as Blender executes them with local Python file access.
@@ -171,7 +171,7 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 
 ## Testing & CI
 
-Run the 31 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
+Run the 34 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
 
 ```sh
 python3 -m pip install -r requirements.txt
@@ -179,7 +179,7 @@ python3 -m py_compile *.py
 python3 -m unittest -v test_detail
 ```
 
-Run the rig, pose-sheet and shader-swatch integration tests in real Blender (not part of GitHub Actions yet):
+Run the rig, retopology, depth-render, pose-sheet and shader-swatch integration tests in real Blender (GitHub Actions runs them on Blender 5.3):
 
 ```sh
 blender -b --factory-startup --python-exit-code 1 -P test_blender.py
