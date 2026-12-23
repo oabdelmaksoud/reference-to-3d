@@ -804,5 +804,328 @@ link x.Color -> out.Surface
         self.assertTrue(post_qa["passed"])
 
 
+    def test_phase1_heat_diffusion_skinning_and_numpy_cg_parity(self):
+        import builtins
+        import auto_rig
+
+        verts = []
+        faces = []
+
+        def _add_sheet(x_pos, z0, z1, y0, y1, nx=4, nz=6):
+            base = len(verts)
+            for iz in range(nz + 1):
+                for iy in range(nx + 1):
+                    y = y0 + (y1 - y0) * iy / nx
+                    z = z0 + (z1 - z0) * iz / nz
+                    verts.append([x_pos, y, z])
+            cols = nx + 1
+            for iz in range(nz):
+                for iy in range(nx):
+                    a = base + iz * cols + iy
+                    b = a + 1
+                    c = a + cols
+                    d = c + 1
+                    faces.append([a, b, d])
+                    faces.append([a, d, c])
+
+        _add_sheet(-0.14, 0.2, 0.8, -0.05, 0.05)
+        _add_sheet(0.14, 0.2, 0.8, -0.05, 0.05)
+        v = np.asarray(verts, dtype=np.float64)
+        f = np.asarray(faces, dtype=np.int32)
+
+        bbox_v = np.array([[-0.20, -0.10, 0.0], [0.20, 0.10, 1.0]], dtype=np.float64)
+        skel = auto_rig.fit_skeleton(bbox_v, category="humanoid")
+        w_scipy = auto_rig.compute_heat_diffusion_skin_weights(v, f, skel, max_influences=4)
+        self.assertEqual(w_scipy.shape, (len(v), len(skel.bone_names)))
+        np.testing.assert_allclose(w_scipy.sum(axis=1), 1.0, atol=1e-4)
+        self.assertTrue(np.all((w_scipy > 1e-6).sum(axis=1) <= 4))
+
+        # Force pure-NumPy CG fallback by blocking scipy import and verify tight numerical parity
+        real_import = builtins.__import__
+
+        def _block_scipy(name, *args, **kwargs):
+            if name == "scipy" or name.startswith("scipy."):
+                raise ImportError("blocked for CG fallback test")
+            return real_import(name, *args, **kwargs)
+
+        builtins.__import__ = _block_scipy
+        try:
+            w_cg = auto_rig.compute_heat_diffusion_skin_weights(v, f, skel, max_influences=4)
+        finally:
+            builtins.__import__ = real_import
+
+        self.assertEqual(w_cg.shape, w_scipy.shape)
+        np.testing.assert_allclose(w_cg.sum(axis=1), 1.0, atol=1e-4)
+        self.assertLess(float(np.max(np.abs(w_cg - w_scipy))), 1e-3)
+
+    def test_phase1_two_bone_ik_and_foot_grounding(self):
+        import math
+        import auto_rig
+
+        L1, L2 = 0.25, 0.24
+        hip = np.array([0.0, 0.0, 0.49])
+        knee = np.array([0.0, 0.0, 0.24])
+        ankle = np.array([0.0, 0.0, 0.0])
+        target = np.array([0.0, -0.10, 0.08])
+        hip_deg, knee_deg = auto_rig.solve_two_bone_ik(hip, knee, ankle, target)
+        self.assertLess(knee_deg, -5.0)  # negative X bends knee backward cleanly
+        th = math.radians(hip_deg)
+        tk = math.radians(hip_deg + knee_deg)
+        knee_p = hip + np.array([0.0, -math.sin(th) * L1, -math.cos(th) * L1])
+        ankle_p = knee_p + np.array([0.0, -math.sin(tk) * L2, -math.cos(tk) * L2])
+        self.assertLess(float(np.linalg.norm(ankle_p - target)), 1e-5)
+
+        bbox_v = np.array([[-0.25, -0.15, 0.0], [0.25, 0.15, 1.0]], dtype=np.float64)
+        skel = auto_rig.fit_skeleton(bbox_v, category="humanoid")
+        # Feed a keyframe where hips dip heavily (-0.08m) so feet penetrate the floor;
+        # apply_foot_grounding_ik must lift hips / flex knees so Z >= floor_z.
+        raw_kf = {
+            "hips": [(1, (0.0, 0.0, -0.08), (0.0, 0.0, 0.0))],
+            "thigh_L": [(1, (0.0, 0.0, 0.0), (15.0, 0.0, 0.0))],
+            "shin_L": [(1, (0.0, 0.0, 0.0), (-5.0, 0.0, 0.0))],
+            "thigh_R": [(1, (0.0, 0.0, 0.0), (-10.0, 0.0, 0.0))],
+            "shin_R": [(1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))],
+        }
+        grounded = auto_rig.apply_foot_grounding_ik(skel, raw_kf, frame_end=24, floor_z=0.0)
+        self.assertGreater(grounded["hips"][0][1][2], -0.08)
+
+    def test_phase1_secondary_spring_and_physics_qa(self):
+        import auto_rig
+
+        t = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
+        driver = 0.08 * np.sin(t)
+        resp = auto_rig.simulate_damped_spring_chain(
+            driver, fps=24.0, natural_freq_hz=2.4, damping_ratio=0.42, coupling=0.45, periodic=True
+        )
+        self.assertEqual(resp.shape, driver.shape)
+        self.assertTrue(np.all(np.isfinite(resp)))
+        self.assertGreater(float(np.max(np.abs(resp))), 0.002)
+        self.assertLess(float(np.max(np.abs(resp))), 5.0)
+
+        bbox_v = np.array([[-0.22, -0.15, 0.0], [0.22, 0.15, 1.0]], dtype=np.float64)
+        skel = auto_rig.fit_skeleton(bbox_v, category="biped_ears")
+        _fe0, kf_plain = auto_rig.generate_clip_keyframes(
+            "biped_ears", "Jump", skel=skel, ground_feet=True, secondary_physics=False
+        )
+        _fe1, kf_spring = auto_rig.generate_clip_keyframes(
+            "biped_ears", "Jump", skel=skel, ground_feet=True, secondary_physics=True
+        )
+        self.assertIn("ear_L", kf_spring)
+        self.assertIn("ear_R", kf_spring)
+        ear_plain = np.array([k[2] for k in kf_plain["ear_L"]])
+        ear_spring = np.array([k[2] for k in kf_spring["ear_L"]])
+        self.assertGreater(float(np.max(np.abs(ear_spring - ear_plain))), 0.1)
+
+        v_clean_a = np.array([[0.0, 0.0, 0.05], [0.05, 0.0, 0.05], [0.0, 0.05, 0.05]])
+        v_clean_b = np.array([[0.20, 0.0, 0.05], [0.25, 0.0, 0.05], [0.20, 0.05, 0.05]])
+        rest_parts = {"arm": v_clean_a, "satchel": v_clean_b}
+        qa_ok = auto_rig.audit_pose_physics(rest_parts, rest_parts, floor_z=0.0)
+        self.assertEqual(qa_ok["max_floor_penetration_mm"], 0.0)
+        self.assertEqual(qa_ok["collision_vertex_count"], 0)
+
+        v_bad_a = np.array([[0.0, 0.0, -0.015], [0.20, 0.0, 0.05], [0.201, 0.0, 0.05]])
+        qa_bad = auto_rig.audit_pose_physics(rest_parts, {"arm": v_bad_a, "satchel": v_clean_b}, floor_z=0.0)
+        self.assertGreater(qa_bad["max_floor_penetration_mm"], 10.0)
+        self.assertGreaterEqual(qa_bad["collision_vertex_count"], 2)
+
+    def test_phase2_multimodal_mrf_respects_roughness_boundary_and_locks(self):
+        import segment_parts
+
+        nx, ny = 10, 8
+        verts = [[i * 0.01, j * 0.01, 0.0] for j in range(ny + 1) for i in range(nx + 1)]
+        faces = []
+        for j in range(ny):
+            for i in range(nx):
+                a = j * (nx + 1) + i
+                b = a + 1
+                c = a + (nx + 1)
+                d = c + 1
+                faces.append([a, b, d])
+                faces.append([a, d, c])
+        v = np.asarray(verts, dtype=np.float64)
+        f = np.asarray(faces, dtype=np.int32)
+        cent = (v[f[:, 0]] + v[f[:, 1]] + v[f[:, 2]]) / 3.0
+
+        gt = np.where(cent[:, 0] < 0.05, 1, 2).astype(np.int32)
+        stud_idx = int(np.argmin(np.linalg.norm(cent[:, :2] - np.array([0.075, 0.04]), axis=1)))
+        gt[stud_idx] = 3
+
+        face_rgb = np.full((len(f), 3), 0.35, dtype=np.float64)
+        face_rough = np.where(gt == 1, 0.92, np.where(gt == 2, 0.32, 0.20)).astype(np.float64)
+        face_metal = np.where(gt == 3, 1.0, 0.0).astype(np.float64)
+
+        noisy = gt.copy()
+        sp1 = int(np.argmin(np.linalg.norm(cent[:, :2] - np.array([0.025, 0.04]), axis=1)))
+        sp2 = int(np.argmin(np.linalg.norm(cent[:, :2] - np.array([0.085, 0.06]), axis=1)))
+        noisy[sp1] = 2
+        noisy[sp2] = 1
+
+        refined = segment_parts.refine_labels_multimodal_mrf(
+            noisy,
+            v,
+            f,
+            face_rgb=face_rgb,
+            face_roughness=face_rough,
+            face_metallic=face_metal,
+            locked_labels=(3,),
+        )
+        self.assertEqual(int(refined[sp1]), 1)
+        self.assertEqual(int(refined[sp2]), 2)
+        self.assertEqual(int(refined[stud_idx]), 3)
+        self.assertTrue(np.array_equal(refined, gt))
+
+    def test_phase2_contact_bridge_severing_and_watertight_capping(self):
+        import segment_parts
+
+        def _make_box(cx, cy, cz, sx, sy, sz):
+            hx, hy, hz = sx / 2.0, sy / 2.0, sz / 2.0
+            bv = np.array([
+                [cx - hx, cy - hy, cz - hz], [cx + hx, cy - hy, cz - hz],
+                [cx + hx, cy + hy, cz - hz], [cx - hx, cy + hy, cz - hz],
+                [cx - hx, cy - hy, cz + hz], [cx + hx, cy - hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz + hz],
+            ], dtype=np.float64)
+            bf = np.array([
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ], dtype=np.int32)
+            return bv, bf
+
+        va, fa = _make_box(0.0, 0.0, 0.0, 0.10, 0.10, 0.10)
+        vb, fb = _make_box(0.10, 0.0, 0.0, 0.10, 0.10, 0.10)
+        v = np.vstack([va, vb])
+        f = np.vstack([fa, fb + len(va)])
+        lbl = np.array([1] * len(fa) + [2] * len(fb), dtype=np.int32)
+
+        det = segment_parts.detect_fused_contact_bridges(v, f, lbl, part_a=1, part_b=2, clearance=0.015)
+        self.assertGreater(det["welded_face_count"], 0)
+        self.assertEqual(det["min_clearance_mm"], 0.0)
+
+        res = segment_parts.sever_contact_and_recess(
+            v, f, lbl, part_a=1, part_b=2, clearance=0.015, recess_dist=0.008, cap_holes=True
+        )
+        self.assertGreater(res["removed_bridge_faces"], 0)
+        self.assertGreaterEqual(res["loops_capped_a"], 1)
+        self.assertGreater(res["after_clearance_mm"], res["before_clearance_mm"])
+
+        va_out, fa_out = res["part_a_mesh"]
+        edge_set = set()
+        for tri in fa_out:
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            edge_set.update({(a, b), (b, c), (c, a)})
+        open_edges = [(a, b) for (a, b) in edge_set if (b, a) not in edge_set]
+        self.assertEqual(len(open_edges), 0)
+
+    def test_phase3_surfaces_16bit_normal_height_and_tangent_flow(self):
+        from PIL import Image
+        import surfaces
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "wool16"
+            surfaces.generate(
+                out, "wool", 512, 1803, bit_depth=16, export_height=True, export_tangent=True
+            )
+            self.assertTrue((out / "normal.png").is_file())
+            self.assertTrue((out / "height.png").is_file())
+            self.assertTrue((out / "tangent.png").is_file())
+            self.assertEqual(surfaces.read_png_header(out / "normal.png"), (256, 256, 16, 2))
+            self.assertEqual(surfaces.read_png_header(out / "height.png"), (256, 256, 16, 0))
+            with Image.open(out / "tangent.png") as tim:
+                self.assertEqual(tim.size, (256, 256))
+                self.assertEqual(tim.mode, "RGB")
+
+            u = np.linspace(0.0, 1.0, 32, endpoint=False)[None, :]
+            v = np.linspace(0.0, 1.0, 32, endpoint=False)[:, None]
+            for kind in ("wool", "brushed", "wood", "burlap", "felt"):
+                tx, ty = surfaces.tangent_flow(kind, u, v, 1803)
+                mag = np.sqrt(tx * tx + ty * ty)
+                np.testing.assert_allclose(mag, 1.0, atol=1e-5)
+
+    def test_phase3_glb_realtime_optimizer_webp_roundtrip(self):
+        import io
+        from PIL import Image
+        import retopo_bake
+
+        rng = np.random.default_rng(42)
+        pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32).tobytes()
+        idx = np.array([0, 1, 2], dtype=np.uint16).tobytes()
+        pad_idx = idx + b"\x00\x00"
+
+        def _make_png_bytes(mode, size=512):
+            arr = rng.integers(0, 255, size=(size, size, 4 if mode == "RGBA" else 3), dtype=np.uint8)
+            buf = io.BytesIO()
+            Image.fromarray(arr, mode=mode).save(buf, format="PNG")
+            return buf.getvalue()
+
+        col_png = _make_png_bytes("RGBA", 512)
+        nrm_png = _make_png_bytes("RGB", 512)
+
+        bin_blob = bytearray()
+        bvs = []
+
+        def _append_bv(payload):
+            pad = (4 - (len(bin_blob) % 4)) % 4
+            bin_blob.extend(b"\x00" * pad)
+            off = len(bin_blob)
+            bin_blob.extend(payload)
+            bvs.append({"buffer": 0, "byteOffset": off, "byteLength": len(payload)})
+            return len(bvs) - 1
+
+        bv_pos = _append_bv(pos)
+        bv_idx = _append_bv(pad_idx)
+        bv_col = _append_bv(col_png)
+        bv_nrm = _append_bv(nrm_png)
+
+        doc = {
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": len(bin_blob)}],
+            "bufferViews": bvs,
+            "accessors": [
+                {"bufferView": bv_pos, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+                {"bufferView": bv_idx, "componentType": 5123, "count": 3, "type": "SCALAR"},
+            ],
+            "images": [
+                {"name": "albedo", "mimeType": "image/png", "bufferView": bv_col},
+                {"name": "normal", "mimeType": "image/png", "bufferView": bv_nrm},
+            ],
+            "textures": [{"source": 0}, {"source": 1}],
+            "materials": [{
+                "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                "normalTexture": {"index": 1},
+            }],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0,
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            in_glb = Path(td) / "hero.glb"
+            out_glb = Path(td) / "realtime.glb"
+            retopo_bake._write_glb(in_glb, doc, bytes(bin_blob))
+
+            pre = retopo_bake.inspect_glb_stats(in_glb)
+            self.assertEqual(pre["triangles"], 1)
+            self.assertEqual(pre["images"][0]["size"], [512, 512])
+
+            res = retopo_bake.optimize_glb_realtime(
+                in_glb, out_glb, max_dim=128, image_format="webp", quality=82, normal_quality=94
+            )
+            self.assertTrue(res["used_webp"])
+            self.assertGreater(res["reduction_pct"], 80.0)
+
+            post = retopo_bake.inspect_glb_stats(out_glb)
+            self.assertEqual(post["triangles"], 1)
+            self.assertIn("EXT_texture_webp", post["extensionsUsed"])
+            for im in post["images"]:
+                self.assertEqual(im["mimeType"], "image/webp")
+                self.assertEqual(im["size"], [128, 128])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@
 Supports five character/asset archetypes (with automatic category detection):
   - ``humanoid``   : 19-bone game-ready biped skeleton (idle, walk, run, jump, wave)
   - ``biped_ears`` : 22-bone stylized/mascot biped with articulated ears & tail (idle, walk, run, jump, wave)
-  - ``quadruped``  : 20-bone four-legged creature skeleton (idle, trot, gallop, jump)
+  - ``quadruped``  : 19-bone four-legged creature skeleton (idle, trot, gallop, jump)
   - ``avian``      : 11-bone bird/penguin skeleton with articulated wings/flippers (idle, waddle, flap)
   - ``prop``       : 2-bone collectible/product rig (idle_hover, turntable_360, inspect_bounce)
 
@@ -595,16 +595,428 @@ def compute_capsule_skin_weights(
     )
 
 
+def compute_heat_diffusion_skin_weights(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    skel: SkeletonSpec,
+    *,
+    weld_eps: float = 1e-4,
+    diffusion_scale: float = 1.0,
+    seed_strength: float = 6.0,
+    max_influences: int = 4,
+    part_hint: str = "",
+    falloff_power: float = 3.2,
+) -> np.ndarray:
+    """Compute topology-aware surface Laplacian heat-diffusion skinning weights (N, B).
+
+    Welds UV-split duplicate vertices into unique 3D spatial nodes so UV seams
+    never block diffusion, builds a symmetric edge-weighted surface graph
+    Laplacian ``L = D - W`` across connected mesh topology only, and solves the
+    screened heat equilibrium system ``(L + diag(c)) U = diag(c) P`` for all
+    bones simultaneously.
+
+    Because diffusion travels strictly along connected mesh edges, bone heat
+    never jumps across empty air between disconnected or non-adjacent surfaces
+    (e.g., an arm hanging beside a coat skirt or satchel). Uses
+    ``scipy.sparse.linalg.spsolve`` when SciPy is installed and falls back to a
+    deterministic pure-NumPy Jacobi/CG solver otherwise.
+    """
+    pts = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int32)
+    n_v = len(pts)
+    n_b = len(skel.bone_names)
+    if n_v == 0:
+        return np.zeros((0, n_b), dtype=np.float32)
+
+    prior = compute_capsule_skin_weights(
+        pts, skel, falloff_power=falloff_power, max_influences=n_b, part_hint=part_hint
+    ).astype(np.float64)
+    if len(f) == 0:
+        return rig_utils.normalize_skin_weights(
+            prior.astype(np.float32), max_influences=max_influences, min_weight=1e-4, soft_top_k=True
+        )
+
+    # 1. Weld UV-split vertices sharing the same 3D coordinates (tolerance weld_eps)
+    if weld_eps > 0.0:
+        q = np.round(pts / float(weld_eps)).astype(np.int64)
+        _, unique_idx, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
+        inv = inv.ravel()
+        n_u = len(unique_idx)
+        u_pts = pts[unique_idx]
+        u_prior = np.zeros((n_u, n_b), dtype=np.float64)
+        u_cnt = np.bincount(inv, minlength=n_u).astype(np.float64)
+        for bi in range(n_b):
+            np.add.at(u_prior[:, bi], inv, prior[:, bi])
+        u_prior /= np.maximum(u_cnt[:, None], 1.0)
+        wf = inv[f]
+    else:
+        n_u = n_v
+        inv = np.arange(n_v, dtype=np.int32)
+        u_pts = pts
+        u_prior = prior
+        wf = f
+
+    # 2. Build undirected connected-surface edges with inverse-length Gaussian weights
+    e01 = wf[:, [0, 1]]
+    e12 = wf[:, [1, 2]]
+    e20 = wf[:, [2, 0]]
+    edges = np.vstack([e01, e12, e20])
+    lo = np.minimum(edges[:, 0], edges[:, 1])
+    hi = np.maximum(edges[:, 0], edges[:, 1])
+    valid_e = lo != hi
+    lo, hi = lo[valid_e], hi[valid_e]
+    if len(lo) == 0:
+        return rig_utils.normalize_skin_weights(
+            prior.astype(np.float32), max_influences=max_influences, min_weight=1e-4, soft_top_k=True
+        )
+    pairs = np.unique(np.stack([lo, hi], axis=1), axis=0)
+    ia, ib = pairs[:, 0], pairs[:, 1]
+    elens = np.linalg.norm(u_pts[ib] - u_pts[ia], axis=1)
+    mean_e = max(float(np.median(elens)), 1e-5)
+    ew = float(max(diffusion_scale, 1e-3)) / np.maximum(elens / mean_e, 0.25)
+
+    # 3. Confidence weights c_i: strongest where vertex lies closest to its nearest bone segment
+    d2 = _point_to_segment_dist2(u_pts, skel.heads, skel.tails)
+    scale = max(float(np.linalg.norm(skel.heads.max(axis=0) - skel.heads.min(axis=0))), 0.1)
+    d_min = np.sqrt(np.maximum(d2.min(axis=1), 0.0))
+    # High confidence on vertices near bone cores; smooth decay farther out so heat diffuses cleanly
+    sigma_c = 0.085 * scale
+    conf = np.exp(-0.5 * (d_min / max(sigma_c, 1e-5)) ** 2)
+    # Ensure every connected component has non-zero anchoring even if far from skeleton
+    c_diag = float(max(seed_strength, 1e-3)) * (0.04 + 0.96 * conf)
+
+    # 4. Solve (L + diag(c_diag)) U = diag(c_diag) * u_prior
+    deg = np.zeros(n_u, dtype=np.float64)
+    np.add.at(deg, ia, ew)
+    np.add.at(deg, ib, ew)
+    rhs = c_diag[:, None] * u_prior
+
+    u_sol: Optional[np.ndarray] = None
+    try:
+        import scipy.sparse as sp
+        import scipy.sparse.linalg as spla
+
+        rows = np.concatenate([ia, ib, np.arange(n_u, dtype=np.int64)])
+        cols = np.concatenate([ib, ia, np.arange(n_u, dtype=np.int64)])
+        vals = np.concatenate([-ew, -ew, deg + c_diag])
+        mat = sp.csc_matrix((vals, (rows, cols)), shape=(n_u, n_u))
+        u_sol = np.asarray(spla.spsolve(mat, rhs), dtype=np.float64)
+        if u_sol.ndim == 1:
+            u_sol = u_sol[:, None]
+    except Exception:
+        # Pure-NumPy diagonally preconditioned Conjugate Gradient fallback (SPD matrix)
+        diag_a = deg + c_diag
+        inv_diag = 1.0 / np.maximum(diag_a, 1e-12)
+
+        def _matvec(X: np.ndarray) -> np.ndarray:
+            Y = diag_a[:, None] * X
+            np.add.at(Y, ia, -ew[:, None] * X[ib])
+            np.add.at(Y, ib, -ew[:, None] * X[ia])
+            return Y
+
+        X = u_prior.copy()
+        R = rhs - _matvec(X)
+        Z = inv_diag[:, None] * R
+        P = Z.copy()
+        rz_old = np.sum(R * Z, axis=0)
+        for _ in range(120):
+            if float(np.max(np.abs(R))) < 1e-6:
+                break
+            AP = _matvec(P)
+            denom = np.maximum(np.sum(P * AP, axis=0), 1e-18)
+            alpha = rz_old / denom
+            X = X + P * alpha[None, :]
+            R = R - AP * alpha[None, :]
+            Z = inv_diag[:, None] * R
+            rz_new = np.sum(R * Z, axis=0)
+            beta = rz_new / np.maximum(rz_old, 1e-18)
+            P = Z + P * beta[None, :]
+            rz_old = rz_new
+        u_sol = X
+
+    u_sol = np.maximum(u_sol, 0.0)
+    full = u_sol[inv].astype(np.float32)
+    return rig_utils.normalize_skin_weights(
+        full, max_influences=max_influences, min_weight=1e-4, soft_top_k=True
+    )
+
+
+def solve_two_bone_ik(
+    hip: Sequence[float],
+    knee: Sequence[float],
+    ankle: Sequence[float],
+    target_ankle: Sequence[float],
+) -> Tuple[float, float]:
+    """Analytical 2-bone sagittal-plane (Y-Z) leg IK returning ``(thigh_pitch_deg, shin_pitch_deg)``.
+
+    Uses the law of cosines on rest upper-leg length ``L1`` and lower-leg length
+    ``L2`` to compute exact forward-pitch deltas (in degrees, matching canonical
+    local ``+X`` forward-pitch convention where negative shin pitch bends the
+    knee backward).
+    """
+    h = np.asarray(hip, dtype=np.float64)
+    k = np.asarray(knee, dtype=np.float64)
+    a = np.asarray(ankle, dtype=np.float64)
+    t = np.asarray(target_ankle, dtype=np.float64)
+
+    l1 = max(float(np.linalg.norm(k - h)), 1e-5)
+    l2 = max(float(np.linalg.norm(a - k)), 1e-5)
+    rel = t - h
+    # Sagittal Y-Z projection (-Y is forward, -Z is downward)
+    fwd = -float(rel[1])
+    down = -float(rel[2])
+    dist = math.hypot(fwd, down)
+    dist = max(abs(l1 - l2) + 1e-4, min(l1 + l2 - 1e-4, dist))
+
+    # Interior knee angle via law of cosines
+    cos_knee = max(-1.0, min(1.0, (l1 * l1 + l2 * l2 - dist * dist) / (2.0 * l1 * l2)))
+    knee_bend = math.pi - math.acos(cos_knee)  # >= 0, bends knee backward (-X)
+
+    cos_hip_off = max(-1.0, min(1.0, (l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist)))
+    hip_off = math.acos(cos_hip_off)
+    aim_angle = math.atan2(fwd, max(down, 1e-6))
+    thigh_pitch = aim_angle + hip_off
+    shin_pitch = -knee_bend
+    return math.degrees(thigh_pitch), math.degrees(shin_pitch)
+
+
+def _rot_x(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def apply_foot_grounding_ik(
+    skel: SkeletonSpec,
+    keyframes: Dict[str, List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float]]]],
+    frame_end: int,
+    *,
+    floor_z: Optional[float] = None,
+) -> Dict[str, List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float]]]]:
+    """Ground biped feet cleanly to ``floor_z`` using forward kinematics + 2-bone leg IK.
+
+    Evaluates left/right leg chains at every keyframe; whenever a posed foot
+    dips below ``floor_z``, lifts ``hips`` or applies analytical 2-bone knee
+    flexion so stance feet remain planted at ``Z >= floor_z`` with zero floor
+    penetration.
+    """
+    if skel.category not in ("humanoid", "biped_ears"):
+        return keyframes
+    bmap = {b: i for i, b in enumerate(skel.bone_names)}
+    req = ("hips", "thigh_L", "shin_L", "foot_L", "thigh_R", "shin_R", "foot_R")
+    if any(r not in bmap for r in req):
+        return keyframes
+
+    rest_foot_z = min(
+        float(skel.heads[bmap["foot_L"], 2]),
+        float(skel.tails[bmap["foot_L"], 2]),
+        float(skel.heads[bmap["foot_R"], 2]),
+        float(skel.tails[bmap["foot_R"], 2]),
+    )
+    fz = rest_foot_z if floor_z is None else float(floor_z)
+
+    out: Dict[str, List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float]]]] = {
+        k: list(v) for k, v in keyframes.items()
+    }
+    frames = sorted({fr for keys in out.values() for fr, _, _ in keys})
+    if not frames:
+        return out
+
+    def _get(bname: str, fr: int) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+        for f_i, loc, rot in out.get(bname, ()):
+            if f_i == fr:
+                return loc, rot
+        return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+
+    def _set(bname: str, fr: int, loc: Tuple[float, float, float], rot: Tuple[float, float, float]) -> None:
+        lst = out.setdefault(bname, [])
+        for idx, (f_i, _, _) in enumerate(lst):
+            if f_i == fr:
+                lst[idx] = (fr, loc, rot)
+                return
+        lst.append((fr, loc, rot))
+        lst.sort(key=lambda item: item[0])
+
+    def _eval_foot_z(side: str, hip_dz: float, hip_rx: float, th_rx: float, sh_rx: float) -> Tuple[np.ndarray, np.ndarray]:
+        ih = bmap["hips"]
+        it = bmap[f"thigh_{side}"]
+        is_ = bmap[f"shin_{side}"]
+        if_ = bmap[f"foot_{side}"]
+        hip_pos = skel.heads[ih] + np.array([0.0, 0.0, hip_dz])
+        r_hip = _rot_x(hip_rx)
+        th_head = hip_pos + r_hip @ (skel.heads[it] - skel.heads[ih])
+        r_th = r_hip @ _rot_x(th_rx)
+        sh_head = th_head + r_th @ (skel.heads[is_] - skel.heads[it])
+        r_sh = r_th @ _rot_x(sh_rx)
+        ft_head = sh_head + r_sh @ (skel.heads[if_] - skel.heads[is_])
+        ft_tail = sh_head + r_sh @ (skel.tails[if_] - skel.heads[is_])
+        return ft_head, ft_tail
+
+    for fr in frames:
+        h_loc, h_rot = _get("hips", fr)
+        thL_loc, thL_rot = _get("thigh_L", fr)
+        shL_loc, shL_rot = _get("shin_L", fr)
+        thR_loc, thR_rot = _get("thigh_R", fr)
+        shR_loc, shR_rot = _get("shin_R", fr)
+
+        fLh, fLt = _eval_foot_z("L", h_loc[2], h_rot[0], thL_rot[0], shL_rot[0])
+        fRh, fRt = _eval_foot_z("R", h_loc[2], h_rot[0], thR_rot[0], shR_rot[0])
+        min_z = min(float(fLh[2]), float(fLt[2]), float(fRh[2]), float(fRt[2]))
+
+        if min_z < fz - 1e-4:
+            lift = (fz - min_z)
+            new_h_loc = (h_loc[0], h_loc[1], h_loc[2] + lift)
+            _set("hips", fr, new_h_loc, h_rot)
+            # If one leg was raised and the other still dips slightly after torso pitch, refine via 2-bone IK
+            for side, (th_loc, th_rot), (sh_loc, sh_rot) in (
+                ("L", (thL_loc, thL_rot), (shL_loc, shL_rot)),
+                ("R", (thR_loc, thR_rot), (shR_loc, shR_rot)),
+            ):
+                fh, ft = _eval_foot_z(side, new_h_loc[2], h_rot[0], th_rot[0], sh_rot[0])
+                low_pt = fh if fh[2] <= ft[2] else ft
+                if low_pt[2] < fz - 1e-4:
+                    tgt = fh.copy()
+                    tgt[2] += (fz - low_pt[2])
+                    hip_w = skel.heads[bmap[f"thigh_{side}"]] + np.array([0.0, 0.0, new_h_loc[2]])
+                    knee_w = skel.heads[bmap[f"shin_{side}"]] + np.array([0.0, 0.0, new_h_loc[2]])
+                    ank_w = skel.heads[bmap[f"foot_{side}"]] + np.array([0.0, 0.0, new_h_loc[2]])
+                    ik_th, ik_sh = solve_two_bone_ik(hip_w, knee_w, ank_w, tgt)
+                    _set(f"thigh_{side}", fr, th_loc, (ik_th - h_rot[0], th_rot[1], th_rot[2]))
+                    _set(f"shin_{side}", fr, sh_loc, (ik_sh, sh_rot[1], sh_rot[2]))
+
+    return out
+
+
+def simulate_damped_spring_chain(
+    driver_signal: Sequence[float],
+    *,
+    fps: float = 24.0,
+    natural_freq_hz: float = 2.4,
+    damping_ratio: float = 0.42,
+    coupling: float = 0.45,
+    periodic: bool = True,
+) -> np.ndarray:
+    """Simulate a 2nd-order damped harmonic secondary-motion chain from a parent acceleration signal.
+
+    Integrates ``theta'' + 2*zeta*w*theta' + w^2*theta = -coupling * driver''(t)``
+    with semi-implicit Euler across 3 warm-up cycles when ``periodic=True`` so
+    looping clips wrap seamlessly with physical lag, overshoot, and settle.
+    """
+    sig = np.asarray(driver_signal, dtype=np.float64)
+    n = len(sig)
+    if n < 3:
+        return np.zeros(n, dtype=np.float64)
+    dt = 1.0 / max(float(fps), 1.0)
+    w = 2.0 * math.pi * max(float(natural_freq_hz), 0.1)
+    zeta = max(0.05, float(damping_ratio))
+
+    if periodic:
+        acc = (np.roll(sig, -1) - 2.0 * sig + np.roll(sig, 1)) / (dt * dt)
+    else:
+        acc = np.zeros_like(sig)
+        acc[1:-1] = (sig[2:] - 2.0 * sig[1:-1] + sig[:-2]) / (dt * dt)
+
+    cycles = 3 if periodic else 1
+    theta = 0.0
+    vel = 0.0
+    out = np.zeros(n, dtype=np.float64)
+    substeps = 4
+    h = dt / substeps
+    for cyc in range(cycles):
+        for i in range(n):
+            a_drv = float(acc[i])
+            for _ in range(substeps):
+                a_spring = -float(coupling) * a_drv - 2.0 * zeta * w * vel - (w * w) * theta
+                vel += a_spring * h
+                theta += vel * h
+            if cyc == cycles - 1:
+                out[i] = theta
+    return out
+
+
+def add_secondary_spring_motion(
+    keyframes: Dict[str, List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float]]]],
+    frame_end: int,
+    category: str,
+    *,
+    fps: int = 24,
+) -> Dict[str, List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float]]]]:
+    """Overlay damped-spring secondary bounce/lag onto trailing bones (ears, tail)."""
+    out: Dict[str, List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float]]]] = {
+        k: list(v) for k, v in keyframes.items()
+    }
+    if frame_end < 4 or "hips" not in out:
+        return out
+    hip_keys = sorted(out["hips"], key=lambda x: x[0])
+    if len(hip_keys) < 3:
+        return out
+
+    kf_frames = np.array([k[0] for k in hip_keys], dtype=np.float64)
+    kf_dz = np.array([k[1][2] for k in hip_keys], dtype=np.float64)
+    kf_yaw = np.array([k[2][2] for k in hip_keys], dtype=np.float64)
+    dense_f = np.arange(0, frame_end, dtype=np.float64)
+    dz_dense = np.interp(dense_f, kf_frames, kf_dz)
+    yaw_dense = np.interp(dense_f, kf_frames, kf_yaw)
+
+    spring_pitch = np.clip(
+        simulate_damped_spring_chain(dz_dense * 90.0, fps=fps, natural_freq_hz=2.5, damping_ratio=0.45, coupling=0.35),
+        -18.0, 18.0,
+    )
+    spring_sway = np.clip(
+        simulate_damped_spring_chain(yaw_dense, fps=fps, natural_freq_hz=2.1, damping_ratio=0.40, coupling=0.28),
+        -20.0, 20.0,
+    )
+
+    secondary_map: Dict[str, Tuple[float, float]] = {}
+    if category == "biped_ears":
+        secondary_map = {"ear_L": (0.85, 0.35), "ear_R": (0.85, -0.35), "tail": (0.75, 0.90)}
+    elif category == "quadruped":
+        secondary_map = {"tail_01": (0.65, 0.75), "tail_02": (0.95, 1.15)}
+    elif category == "avian":
+        secondary_map = {"tail": (0.70, 0.85)}
+
+    for bname, (g_pitch, g_sway) in secondary_map.items():
+        if bname not in out:
+            continue
+        updated = []
+        for fr, loc, rot in out[bname]:
+            idx = int(fr) % frame_end
+            updated.append((
+                fr,
+                loc,
+                (rot[0] + g_pitch * float(spring_pitch[idx]), rot[1], rot[2] + g_sway * float(spring_sway[idx])),
+            ))
+        out[bname] = updated
+    return out
+
+
 def generate_clip_keyframes(
     category: str,
     clip_name: str,
     fps: int = 24,
+    *,
+    skel: Optional[SkeletonSpec] = None,
+    ground_feet: bool = False,
+    secondary_physics: bool = False,
 ) -> Tuple[int, Dict[str, List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float]]]]]:
     """Generate procedural looping/action keyframes ``{bone_name: [(frame, loc_delta, rot_euler_deg), ...]}``.
 
     Returns:
         (frame_end, keyframes_by_bone)
     """
+    end, kf = _generate_raw_clip_keyframes(category, clip_name, fps=fps)
+    if ground_feet and skel is not None and clip_name.lower() in ("idle", "walk", "run", "jump"):
+        kf = apply_foot_grounding_ik(skel, kf, end)
+    if secondary_physics:
+        kf = add_secondary_spring_motion(kf, end, category.lower(), fps=fps)
+    return end, kf
+
+
+def _generate_raw_clip_keyframes(
+    category: str,
+    clip_name: str,
+    fps: int = 24,
+) -> Tuple[int, Dict[str, List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float]]]]]:
     cat = category.lower()
     clip = clip_name.lower()
     if clip not in ALL_CLIPS.get(cat, ()):
@@ -861,6 +1273,9 @@ def build_rig_and_animations_in_blender(
     clips: Optional[Sequence[str]] = None,
     fps: int = 24,
     rig_name: str = "CharacterRig",
+    skinning_mode: str = "capsule",
+    ground_feet: bool = True,
+    secondary_physics: bool = True,
 ) -> Tuple[Any, SkeletonSpec, List[str]]:
     """Auto-rig one or more Blender meshes and bake category-aware NLA animation clips."""
     import bpy
@@ -943,7 +1358,14 @@ def build_rig_and_animations_in_blender(
             continue
         co = np.empty((nv, 3), dtype=np.float64)
         o.data.vertices.foreach_get("co", co.ravel())
-        w = compute_capsule_skin_weights(co, skel, part_hint=o.name)
+        if skinning_mode == "heat" and not _is_fiber_object(o.name) and len(o.data.polygons) > 0:
+            o.data.calc_loop_triangles()
+            n_tri = len(o.data.loop_triangles)
+            tri_idx = np.empty((n_tri, 3), dtype=np.int32)
+            o.data.loop_triangles.foreach_get("vertices", tri_idx.ravel())
+            w = compute_heat_diffusion_skin_weights(co, tri_idx, skel, part_hint=o.name)
+        else:
+            w = compute_capsule_skin_weights(co, skel, part_hint=o.name)
         mod = rig_utils.bind_skin_weights(o, arm_obj, w, skel.bone_names, max_influences=4)
         # Dual-Quaternion skinning eliminates candy-wrapper joint collapse & preserves plush volume!
         mod.use_deform_preserve_volume = True
@@ -955,7 +1377,14 @@ def build_rig_and_animations_in_blender(
     created_clips: List[str] = []
 
     for clip_name in clip_list:
-        frame_end, keyframes = generate_clip_keyframes(skel.category, clip_name, fps=fps)
+        frame_end, keyframes = generate_clip_keyframes(
+            skel.category,
+            clip_name,
+            fps=fps,
+            skel=skel,
+            ground_feet=ground_feet,
+            secondary_physics=secondary_physics,
+        )
         action = bpy.data.actions.new(name=clip_name)
         arm_obj.animation_data.action = action
 
@@ -1020,11 +1449,16 @@ def render_pose_preview_sheet(
     scene.render.resolution_y = int(round(size * 1.15))
     scene.render.film_transparent = False
     try:
-        scene.view_settings.view_transform = "Filmic"
-        scene.view_settings.look = "Medium Contrast"
-        scene.view_settings.exposure = -0.35
+        scene.view_settings.view_transform = "AgX"
+        scene.view_settings.look = "AgX - Medium High Contrast"
+        scene.view_settings.exposure = -0.20
     except Exception:
-        scene.view_settings.view_transform = "Standard"
+        try:
+            scene.view_settings.view_transform = "Filmic"
+            scene.view_settings.look = "Medium Contrast"
+            scene.view_settings.exposure = -0.35
+        except Exception:
+            scene.view_settings.view_transform = "Standard"
 
     for o in list(scene.objects):
         if o.type in ("CAMERA", "LIGHT"):
@@ -1125,6 +1559,82 @@ def _is_fiber_object(name: str) -> bool:
     return any(tok in nl for tok in (".fibers", "wool_fibers", "woolfibers", "_fibers"))
 
 
+def audit_pose_physics(
+    rest_verts_by_part: Dict[str, np.ndarray],
+    posed_verts_by_part: Dict[str, np.ndarray],
+    *,
+    floor_z: Optional[float] = None,
+    rest_min_sep_mm: float = 6.0,
+    collision_thresh_mm: float = 2.0,
+) -> Dict[str, Any]:
+    """Pure-Python animation physics QA: floor penetration and non-touching cross-part collisions.
+
+    - ``max_floor_penetration_mm``: deepest vertex dip below ``floor_z`` (default: rest minimum Z).
+    - ``collision_pairs`` / ``collision_vertex_count``: pairs of modular parts that were separated
+      by at least ``rest_min_sep_mm`` at rest but closed within ``collision_thresh_mm`` during motion.
+    """
+    if not rest_verts_by_part or not posed_verts_by_part:
+        return {"max_floor_penetration_mm": 0.0, "collision_vertex_count": 0, "collision_pairs": []}
+
+    if floor_z is None:
+        fz = min(float(v[:, 2].min()) for v in rest_verts_by_part.values() if len(v) > 0)
+    else:
+        fz = float(floor_z)
+
+    min_posed_z = min(float(v[:, 2].min()) for v in posed_verts_by_part.values() if len(v) > 0)
+    floor_pen_mm = max(0.0, (fz - min_posed_z) * 1000.0)
+
+    rest_sep = float(rest_min_sep_mm) / 1000.0
+    col_thr = float(collision_thresh_mm) / 1000.0
+    names = sorted(k for k in rest_verts_by_part if k in posed_verts_by_part and len(rest_verts_by_part[k]) > 0)
+
+    def _nn_min_dist(va: np.ndarray, vb: np.ndarray) -> np.ndarray:
+        try:
+            from scipy.spatial import cKDTree
+            d, _ = cKDTree(vb).query(va, k=1)
+            return np.asarray(d, dtype=np.float64)
+        except Exception:
+            # Bounded chunked NumPy fallback
+            out = np.empty(len(va), dtype=np.float64)
+            for s in range(0, len(va), 256):
+                chunk = va[s:s + 256]
+                d2 = np.sum((chunk[:, None, :] - vb[None, :, :]) ** 2, axis=2)
+                out[s:s + 256] = np.sqrt(np.maximum(d2.min(axis=1), 0.0))
+            return out
+
+    col_pairs: List[str] = []
+    col_verts = 0
+    for i in range(len(names)):
+        na = names[i]
+        ra, pa = rest_verts_by_part[na], posed_verts_by_part[na]
+        step_a = max(1, len(ra) // 1500)
+        ra_s, pa_s = ra[::step_a], pa[::step_a]
+        p_lo_a, p_hi_a = pa_s.min(axis=0), pa_s.max(axis=0)
+        for j in range(i + 1, len(names)):
+            nb = names[j]
+            rb, pb = rest_verts_by_part[nb], posed_verts_by_part[nb]
+            step_b = max(1, len(rb) // 1500)
+            rb_s, pb_s = rb[::step_b], pb[::step_b]
+            p_lo_b, p_hi_b = pb_s.min(axis=0), pb_s.max(axis=0)
+            if np.any(p_lo_a > p_hi_b + col_thr) or np.any(p_lo_b > p_hi_a + col_thr):
+                continue
+            # Only flag pairs that were genuinely separated at rest (not intentional seams)
+            d_rest = _nn_min_dist(ra_s, rb_s)
+            if float(d_rest.min()) < rest_sep:
+                continue
+            d_pose = _nn_min_dist(pa_s, pb_s)
+            hits = int((d_pose < col_thr).sum())
+            if hits > 0:
+                col_verts += hits
+                col_pairs.append(f"{na}<->{nb}")
+
+    return {
+        "max_floor_penetration_mm": round(float(floor_pen_mm), 2),
+        "collision_vertex_count": int(col_verts),
+        "collision_pairs": col_pairs,
+    }
+
+
 def audit_rig_deformation(
     arm_obj: Any,
     mesh_objs: Sequence[Any],
@@ -1199,7 +1709,10 @@ def audit_rig_deformation(
 
     max_p95_crack_mm = 0.0
     p99_stretch = 1.0
+    max_floor_pen_mm = 0.0
+    total_col_verts = 0
     clip_metrics: Dict[str, Dict[str, float]] = {}
+    rest_floor_z = min((float(v[:, 2].min()) for v in rest_verts.values() if len(v) > 0), default=0.0)
 
     for cname in clips:
         act = bpy.data.actions.get(cname)
@@ -1233,11 +1746,16 @@ def audit_rig_deformation(
         else:
             p95_cr, max_cr = 0.0, 0.0
         max_p95_crack_mm = max(max_p95_crack_mm, p95_cr)
+        phys = audit_pose_physics(rest_verts, pose_verts, floor_z=rest_floor_z)
+        max_floor_pen_mm = max(max_floor_pen_mm, float(phys["max_floor_penetration_mm"]))
+        total_col_verts += int(phys["collision_vertex_count"])
         clip_metrics[cname] = {
             "peak_frame": int(peak_f),
             "p99_edge_stretch": round(c_stretch, 4),
             "p95_seam_crack_mm": round(p95_cr, 2),
             "max_seam_crack_mm": round(max_cr, 2),
+            "floor_penetration_mm": phys["max_floor_penetration_mm"],
+            "collision_vertex_count": phys["collision_vertex_count"],
         }
 
     if ad is not None:
@@ -1256,6 +1774,8 @@ def audit_rig_deformation(
         "paired_seam_groups": len(seam_pairs),
         "max_p99_edge_stretch": round(p99_stretch, 4),
         "max_p95_seam_crack_mm": round(max_p95_crack_mm, 2),
+        "max_floor_penetration_mm": round(max_floor_pen_mm, 2),
+        "total_collision_vertices": int(total_col_verts),
         "clips": clip_metrics,
     }
 
@@ -1273,6 +1793,7 @@ def export_standard_deliverables(
     pose_samples: int = 36,
     reel_samples: int = 16,
     render_reel: bool = True,
+    optimize_realtime: bool = False,
 ) -> Dict[str, Any]:
     """Build the complete standard Auto-Rig & Animate deliverable bundle for any run.
 
@@ -1386,6 +1907,17 @@ def export_standard_deliverables(
         export_cameras=False,
         export_lights=False,
     )
+    if optimize_realtime and rt_glb.exists():
+        try:
+            import retopo_bake
+            opt_tmp = dest / f"_{stem}_rt_opt.glb"
+            retopo_bake.optimize_glb_realtime(rt_glb, opt_tmp, max_dim=2048, image_format="webp", quality=86)
+            if opt_tmp.exists() and opt_tmp.stat().st_size < rt_glb.stat().st_size:
+                opt_tmp.replace(rt_glb)
+            else:
+                opt_tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     # 5. Render smooth H.264 Animated Motion Reel looping ALL clips (using realtime scene + balanced lighting)
     reel_created = False
@@ -1504,6 +2036,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--report", default="", help="Optional JSON summary path")
     ap.add_argument("--deliverables-dir", default="", help="Output directory for the full standard deliverable bundle (Hero GLB, Realtime GLB, HD Pose Sheet, MP4 Reel, QA JSON, ZIP)")
     ap.add_argument("--no-reel", action="store_true", help="Skip MP4 animation reel rendering when building deliverables")
+    ap.add_argument("--skinning", default="capsule", choices=("capsule", "heat"), help="Skinning solver: continuous 3D Gaussian 'capsule' (default) or surface Laplacian 'heat' diffusion")
+    ap.add_argument("--no-ground-feet", action="store_true", help="Disable analytical 2-bone foot-grounding IK")
+    ap.add_argument("--no-secondary-physics", action="store_true", help="Disable damped-spring secondary motion on ears/tail")
+    ap.add_argument("--optimize-realtime", action="store_true", help="Recompress realtime GLB textures to WebP (<=2K) via retopo_bake")
     ns = ap.parse_args(args_raw)
 
     inp = Path(ns.input)
@@ -1519,7 +2055,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
     req_clips = [c.strip() for c in ns.clips.split(",") if c.strip()] or None
     arm_obj, skel, created = build_rig_and_animations_in_blender(
-        meshes, category=ns.category, clips=req_clips, fps=ns.fps
+        meshes,
+        category=ns.category,
+        clips=req_clips,
+        fps=ns.fps,
+        skinning_mode=ns.skinning,
+        ground_feet=not ns.no_ground_feet,
+        secondary_physics=not ns.no_secondary_physics,
     )
 
     if ns.deliverables_dir:
@@ -1534,6 +2076,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             fps=ns.fps,
             hero_glb_path=out,
             render_reel=not ns.no_reel,
+            optimize_realtime=ns.optimize_realtime,
         )
         if ns.report:
             Path(ns.report).write_text(json.dumps(summary, indent=2))

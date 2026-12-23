@@ -1,5 +1,7 @@
 """Generate seamless, reusable PBR tiles outside Blender. Requires numpy and Pillow."""
 import argparse
+import struct
+import zlib
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -141,7 +143,83 @@ def organza_alpha(u, v):
     return np.clip(0.58 + 0.38 * thread + shimmer, 0.54, 0.97)
 
 
-def generate(folder, kind, size, seed):
+def write_png_16bit(path, arr_u16):
+    """Write a spec-compliant 16-bit big-endian grayscale (H,W) or RGB (H,W,3) PNG using stdlib only."""
+    a = np.asarray(arr_u16, dtype=">u2")
+    if a.ndim == 2:
+        h, w = a.shape
+        color_type = 0  # 16-bit grayscale
+    elif a.ndim == 3 and a.shape[2] == 3:
+        h, w, _ = a.shape
+        color_type = 2  # 16-bit RGB
+    else:
+        raise ValueError(f"Expected (H,W) or (H,W,3) uint16 array, got {a.shape}")
+
+    raw_rows = bytearray()
+    for r in range(h):
+        raw_rows.append(0)  # PNG filter type 0 (None)
+        raw_rows.extend(a[r].tobytes())
+    compressed = zlib.compress(bytes(raw_rows), level=6)
+
+    def _chunk(tag, payload):
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 16, color_type, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", compressed)
+        + _chunk(b"IEND", b"")
+    )
+    Path(path).write_bytes(png)
+
+
+def read_png_header(path):
+    """Return ``(width, height, bit_depth, color_type)`` from a PNG file's IHDR chunk."""
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("Not a PNG file")
+    w, h, bit_depth, color_type = struct.unpack(">IIBB", data[16:26])
+    return int(w), int(h), int(bit_depth), int(color_type)
+
+
+def tangent_flow(kind, u, v, seed):
+    """Return unit anisotropic tangent direction ``(tx, ty)`` in [-1, 1] for yarn ply, weave, or metal grain."""
+    a, b = 2 * np.pi * u, 2 * np.pi * v
+    wave = np.sin(5 * a + 3 * b) + .45 * np.sin(13 * a - 8 * b)
+    if kind == "wool":
+        # Follows the helical wool ply twist angle (~20.5 deg + local wave perturbation)
+        ang = np.arctan2(9.0, 24.0) + 0.14 * wave
+    elif kind == "brushed":
+        # Fine horizontal brushed-metal grooves along U
+        ang = 0.03 * wave
+    elif kind == "wood":
+        # Vertical wood-grain rings with organic undulation
+        ang = (0.5 * np.pi) + 0.18 * np.sin(2.0 * b + 0.6 * wave)
+    elif kind in ("burlap", "oatmeal_linen", "organza"):
+        # Alternating warp/weft thread direction
+        freq = 96.0 if kind == "organza" else (44.0 if kind == "burlap" else 38.0)
+        warp_dom = np.abs(np.cos(freq * a)) >= np.abs(np.cos(freq * b))
+        ang = np.where(warp_dom, 0.0, 0.5 * np.pi)
+    elif kind == "felt":
+        # Smooth chaotic multi-directional swirl field
+        warp = _periodic_grain(u, v, seed + 203, base_res=96)
+        ang = np.pi * warp
+    else:
+        ang = 0.25 * wave
+    tx = np.cos(ang).astype(np.float32)
+    ty = np.sin(ang).astype(np.float32)
+    return tx, ty
+
+
+def generate(folder, kind, size, seed, *, bit_depth=8, export_height=False, export_tangent=False):
+    if bit_depth not in (8, 16):
+        raise ValueError(f"bit_depth must be 8 or 16, got {bit_depth}")
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=False)
     for n, color in [(size, True), (size // 2, False)]:
@@ -150,12 +228,16 @@ def generate(folder, kind, size, seed):
             base = Image.new("L", (n, n))
             alpha_img = Image.new("RGBA", (n, n)) if kind == "organza" else None
         else:
-            normal = Image.new("RGB", (n, n))
+            normal = None if bit_depth == 16 else Image.new("RGB", (n, n))
+            normal_u16 = np.empty((n, n, 3), dtype=np.uint16) if bit_depth == 16 else None
+            height_u16 = np.empty((n, n), dtype=np.uint16) if export_height else None
+            tangent_img = Image.new("RGB", (n, n)) if export_tangent else None
             orm = Image.new("RGB", (n, n))
         # Resolution-invariant derivative scale (calibrated to the 512 normal reference).
         grad_scale = 0.58 * (n / 512.0)
         for start in range(0, n, 128):
-            y = np.arange(start - 1, start + 129) % n
+            rows_n = min(128, n - start)
+            y = np.arange(start - 1, start + rows_n + 1) % n
             yv = y[:, None].astype('f') / n
             h, value, rough, metal = field(kind, x, yv, seed)
 
@@ -176,7 +258,18 @@ def generate(folder, kind, size, seed):
             dx = (np.roll(mid, 1, 1) - np.roll(mid, -1, 1)) * grad_scale
             dy = (h[2:] - h[:-2]) * grad_scale
             z = 1.0 / np.sqrt(1.0 + dx * dx + dy * dy)
-            normal.paste(tile(.5 + .5 * np.stack((dx * z, dy * z, z), -1)), (0, start))
+            nrm = .5 + .5 * np.stack((dx * z, dy * z, z), -1)
+            if bit_depth == 16:
+                normal_u16[start:start + rows_n] = np.clip(nrm * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
+            else:
+                normal.paste(tile(nrm), (0, start))
+            if height_u16 is not None:
+                h01 = np.clip(0.5 + 0.35 * mid, 0.0, 1.0)
+                height_u16[start:start + rows_n] = np.clip(h01 * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
+            if tangent_img is not None:
+                tx, ty = tangent_flow(kind, x, yv[1:-1], seed)
+                t_rgb = np.stack((0.5 + 0.5 * tx, 0.5 + 0.5 * ty, np.full_like(tx, 0.5)), -1)
+                tangent_img.paste(tile(t_rgb), (0, start))
             # Physical crevice AO: darken recessed valleys (mid < 0), keep raised peaks bright (1.0).
             valley = np.maximum(-mid, 0.0)
             ao = np.clip(1.0 - 0.38 * valley, 0.50, 1.0)
@@ -189,7 +282,14 @@ def generate(folder, kind, size, seed):
             if alpha_img is not None:
                 alpha_img.save(folder / "alpha.png", compress_level=1)
         else:
-            normal.save(folder / "normal.png", compress_level=1)
+            if bit_depth == 16:
+                write_png_16bit(folder / "normal.png", normal_u16)
+            else:
+                normal.save(folder / "normal.png", compress_level=1)
+            if height_u16 is not None:
+                write_png_16bit(folder / "height.png", height_u16)
+            if tangent_img is not None:
+                tangent_img.save(folder / "tangent.png", compress_level=1)
             orm.save(folder / "orm.png", compress_level=1)
 
 
@@ -199,5 +299,10 @@ if __name__ == "__main__":
     p.add_argument("kind", choices=KINDS)
     p.add_argument("--size", type=int, choices=[512, 1024, 2048, 4096, 8192], default=1024)
     p.add_argument("--seed", type=int, default=1803)
+    p.add_argument("--bit-depth", type=int, choices=[8, 16], default=8,
+                   help="Normal map precision: 8-bit (default) or 16-bit RGB PNG")
+    p.add_argument("--height", action="store_true", help="Also export 16-bit grayscale height.png")
+    p.add_argument("--tangent", action="store_true", help="Also export anisotropic tangent.png flow map")
     args = p.parse_args()
-    generate(args.folder, args.kind, args.size, args.seed)
+    generate(args.folder, args.kind, args.size, args.seed,
+             bit_depth=args.bit_depth, export_height=args.height, export_tangent=args.tangent)

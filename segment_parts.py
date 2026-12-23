@@ -493,6 +493,428 @@ def audit_label_cleanliness(
     }
 
 
+def refine_labels_multimodal_mrf(
+    face_labels: np.ndarray,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    face_rgb: Optional[np.ndarray] = None,
+    face_roughness: Optional[np.ndarray] = None,
+    face_metallic: Optional[np.ndarray] = None,
+    weld_eps: float = 1e-4,
+    iterations: int = 8,
+    data_weight: float = 1.25,
+    smooth_weight: float = 1.0,
+    rgb_sigma: float = 0.18,
+    roughness_sigma: float = 0.14,
+    metallic_sigma: float = 0.20,
+    normal_sigma: float = 0.35,
+    locked_labels: Sequence[int] = (),
+) -> np.ndarray:
+    """Multi-modal 3D Potts-MRF / bilateral Graph-Cut label refinement.
+
+    Minimizes the discrete pairwise energy over UV-seam-welded 3D face adjacency:
+
+        E(L) = sum_i data_weight * [L_i != L_i^0]
+             + sum_(i,j) smooth_weight * w_ij * [L_i != L_j]
+
+    where each edge coupling ``w_ij`` decays exponentially across:
+      - PBR roughness contrast (e.g., matte yarn ``0.93`` vs. glossy leather ``0.40``),
+      - PBR metallic contrast (e.g., brass hardware ``1.0`` vs. dielectric cloth ``0.0``),
+      - RGB albedo contrast, and
+      - dihedral surface-normal crease angle ``(1 - n_i . n_j)``.
+
+    Edges crossing a real material or geometric boundary receive near-zero
+    coupling weight (blocking cross-part bleed even when two touching parts
+    share identical RGB color), while interior speckles and stitch-valley
+    outliers are cleanly absorbed into their surrounding part.
+    """
+    init = np.asarray(face_labels, dtype=np.int32).copy()
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int32)
+    n_f = len(f)
+    if n_f == 0:
+        return init
+
+    adj = build_face_adjacency(f, vertices=v, weld_eps=weld_eps)
+    # Build flat directed edge arrays (u -> v) for fast vectorized message passing
+    eu_list: List[int] = []
+    ev_list: List[int] = []
+    for fi, nbs in adj.items():
+        for fj in nbs:
+            if fi < fj:
+                eu_list.append(fi)
+                ev_list.append(fj)
+    if not eu_list:
+        return init
+    eu = np.asarray(eu_list, dtype=np.int32)
+    ev = np.asarray(ev_list, dtype=np.int32)
+
+    # Compute unit face normals for dihedral crease weighting
+    e1 = v[f[:, 1]] - v[f[:, 0]]
+    e2 = v[f[:, 2]] - v[f[:, 0]]
+    nrm = np.cross(e1, e2)
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+
+    # Pairwise bilateral edge affinity w_ij in (0, 1]
+    cos_ang = np.clip(np.einsum("ij,ij->i", nrm[eu], nrm[ev]), -1.0, 1.0)
+    w_edge = np.exp(-((1.0 - cos_ang) / max(float(normal_sigma), 1e-4)))
+
+    if face_rgb is not None:
+        rgb = np.asarray(face_rgb, dtype=np.float64)
+        d2_rgb = np.sum((rgb[eu] - rgb[ev]) ** 2, axis=1)
+        w_edge *= np.exp(-0.5 * d2_rgb / max(float(rgb_sigma) ** 2, 1e-6))
+    if face_roughness is not None:
+        rgh = np.asarray(face_roughness, dtype=np.float64).ravel()
+        d2_r = (rgh[eu] - rgh[ev]) ** 2
+        w_edge *= np.exp(-0.5 * d2_r / max(float(roughness_sigma) ** 2, 1e-6))
+    if face_metallic is not None:
+        met = np.asarray(face_metallic, dtype=np.float64).ravel()
+        d2_m = (met[eu] - met[ev]) ** 2
+        w_edge *= np.exp(-0.5 * d2_m / max(float(metallic_sigma) ** 2, 1e-6))
+
+    w_edge = (float(smooth_weight) * w_edge).astype(np.float64)
+
+    # Symmetric directed edge lists
+    src = np.concatenate([eu, ev])
+    dst = np.concatenate([ev, eu])
+    w_dir = np.concatenate([w_edge, w_edge])
+
+    uniq = [int(u) for u in np.unique(init) if int(u) > 0]
+    if len(uniq) <= 1:
+        return init
+
+    locked_set = {int(x) for x in locked_labels}
+    is_locked = np.isin(init, list(locked_set)) if locked_set else np.zeros(n_f, dtype=bool)
+    cur = init.copy()
+    has_data = init > 0
+
+    for _ in range(max(1, int(iterations))):
+        best_score = np.full(n_f, -1e18, dtype=np.float64)
+        best_lbl = cur.copy()
+        for u in uniq:
+            score = np.zeros(n_f, dtype=np.float64)
+            score[(init == u) & has_data] += float(data_weight)
+            same_nb = cur[src] == u
+            if np.any(same_nb):
+                np.add.at(score, dst[same_nb], w_dir[same_nb])
+            better = score > best_score
+            best_score[better] = score[better]
+            best_lbl[better] = u
+
+        if locked_set:
+            best_lbl[is_locked] = init[is_locked]
+        if np.array_equal(best_lbl, cur):
+            break
+        cur = best_lbl
+
+    return cur
+
+
+def _min_point_distances(pts_a: np.ndarray, pts_b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Return ``(min_dist, nearest_b_index)`` for each point in ``pts_a`` to ``pts_b``."""
+    try:
+        from scipy.spatial import cKDTree
+        d, idx = cKDTree(pts_b).query(pts_a, k=1)
+        return np.asarray(d, dtype=np.float64), np.asarray(idx, dtype=np.int32)
+    except Exception:
+        n_a = len(pts_a)
+        d_out = np.empty(n_a, dtype=np.float64)
+        i_out = np.empty(n_a, dtype=np.int32)
+        for s in range(0, n_a, 256):
+            chunk = pts_a[s:s + 256]
+            d2 = np.sum((chunk[:, None, :] - pts_b[None, :, :]) ** 2, axis=2)
+            bi = np.argmin(d2, axis=1)
+            i_out[s:s + 256] = bi
+            d_out[s:s + 256] = np.sqrt(np.maximum(d2[np.arange(len(chunk)), bi], 0.0))
+        return d_out, i_out
+
+
+def detect_fused_contact_bridges(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    face_labels: np.ndarray,
+    part_a: int,
+    part_b: int,
+    *,
+    clearance: float = 0.008,
+    weld_eps: float = 1e-4,
+    protect_mask: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Detect topologically welded or sub-clearance bridge faces on ``part_a`` touching ``part_b``.
+
+    Generalizes surgical arm-to-satchel / hand-to-hip contact auditing for any
+    modular character mesh.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int32)
+    lbl = np.asarray(face_labels, dtype=np.int32)
+    mask_a = lbl == int(part_a)
+    mask_b = lbl == int(part_b)
+    n_f = len(f)
+    if not np.any(mask_a) or not np.any(mask_b):
+        return {
+            "bridge_mask": np.zeros(n_f, dtype=bool),
+            "welded_face_count": 0,
+            "proximity_face_count": 0,
+            "min_clearance_mm": float("inf"),
+        }
+
+    adj = build_face_adjacency(f, vertices=v, weld_eps=weld_eps)
+    welded = np.zeros(n_f, dtype=bool)
+    for fi in np.where(mask_a)[0]:
+        for fj in adj.get(int(fi), ()):
+            if mask_b[fj]:
+                welded[fi] = True
+                break
+
+    cent_a = (v[f[mask_a, 0]] + v[f[mask_a, 1]] + v[f[mask_a, 2]]) / 3.0
+    verts_b = v[np.unique(f[mask_b].ravel())]
+    verts_a = v[np.unique(f[mask_a].ravel())]
+    d_a, _ = _min_point_distances(cent_a, verts_b)
+    d_va, _ = _min_point_distances(verts_a, verts_b)
+    min_clear_mm = float(d_va.min() * 1000.0) if len(d_va) > 0 else float("inf")
+
+    prox = np.zeros(n_f, dtype=bool)
+    idx_a = np.where(mask_a)[0]
+    prox[idx_a[d_a < float(clearance)]] = True
+
+    bridge = welded | prox
+    if protect_mask is not None:
+        bridge &= ~np.asarray(protect_mask, dtype=bool)
+
+    return {
+        "bridge_mask": bridge,
+        "welded_face_count": int(welded.sum()),
+        "proximity_face_count": int(prox.sum()),
+        "bridge_face_count": int(bridge.sum()),
+        "min_clearance_mm": round(min_clear_mm, 3),
+    }
+
+
+def cap_open_boundary_loops(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, int]:
+    """Close open boundary edge loops on a triangle mesh with consistently oriented centroid fans.
+
+    Returns ``(new_vertices, new_faces, loops_capped)``. Every boundary half-edge
+    ``(a -> b)`` with no opposite twin ``(b -> a)`` is chained into closed loops;
+    each loop is capped with outward-oriented triangles ``(b, a, center_idx)``
+    matching the adjacent surface winding.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int32)
+    if len(f) == 0:
+        return v.copy(), f.copy(), 0
+
+    directed_counts: Dict[Tuple[int, int], int] = defaultdict(int)
+    for tri in f:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        directed_counts[(a, b)] += 1
+        directed_counts[(b, c)] += 1
+        directed_counts[(c, a)] += 1
+
+    # Boundary half-edges have no opposite directed edge (b, a)
+    next_map: Dict[int, List[int]] = defaultdict(list)
+    boundary_edges: Set[Tuple[int, int]] = set()
+    for (a, b), cnt in directed_counts.items():
+        if cnt == 1 and directed_counts.get((b, a), 0) == 0:
+            next_map[a].append(b)
+            boundary_edges.add((a, b))
+
+    if not boundary_edges:
+        return v.copy(), f.copy(), 0
+
+    visited: Set[Tuple[int, int]] = set()
+    extra_verts: List[np.ndarray] = []
+    extra_faces: List[Tuple[int, int, int]] = []
+    base_nv = len(v)
+    loops_capped = 0
+
+    for start_edge in sorted(boundary_edges):
+        if start_edge in visited:
+            continue
+        loop_edges: List[Tuple[int, int]] = []
+        cur = start_edge
+        while cur not in visited:
+            visited.add(cur)
+            loop_edges.append(cur)
+            nxt_cands = [nb for nb in next_map.get(cur[1], ()) if (cur[1], nb) not in visited]
+            if not nxt_cands:
+                break
+            cur = (cur[1], nxt_cands[0])
+            if cur[0] == start_edge[0]:
+                break
+        # Require a closed loop of at least 3 edges
+        if len(loop_edges) >= 3 and loop_edges[-1][1] == loop_edges[0][0]:
+            loop_v = [e[0] for e in loop_edges]
+            c_idx = base_nv + len(extra_verts)
+            extra_verts.append(v[loop_v].mean(axis=0))
+            # Reverse boundary direction (b, a, c) so the cap matches existing outward winding
+            for a, b in loop_edges:
+                extra_faces.append((b, a, c_idx))
+            loops_capped += 1
+
+    if not extra_verts:
+        return v.copy(), f.copy(), 0
+
+    new_v = np.vstack([v, np.asarray(extra_verts, dtype=np.float64)])
+    new_f = np.vstack([f, np.asarray(extra_faces, dtype=np.int32)])
+    return new_v, new_f, loops_capped
+
+
+def sever_contact_and_recess(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    face_labels: np.ndarray,
+    part_a: int,
+    part_b: int,
+    *,
+    clearance: float = 0.008,
+    recess_dist: float = 0.004,
+    cap_holes: bool = True,
+    weld_eps: float = 1e-4,
+    protect_mask: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Surgically sever a fused contact bridge between ``part_a`` and ``part_b``, recess rims, and cap openings.
+
+    Returns clean separated meshes ``part_a_mesh`` and ``part_b_mesh`` as
+    ``(vertices, faces)`` tuples along with before/after clearance metrics.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int32)
+    lbl = np.asarray(face_labels, dtype=np.int32)
+
+    det = detect_fused_contact_bridges(
+        v, f, lbl, part_a, part_b, clearance=clearance, weld_eps=weld_eps, protect_mask=protect_mask
+    )
+    bridge = det["bridge_mask"]
+
+    keep_a = (lbl == int(part_a)) & ~bridge
+    keep_b = lbl == int(part_b)
+
+    def _extract_submesh(mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        sub_f = f[mask]
+        if len(sub_f) == 0:
+            return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int32)
+        u_v, inv = np.unique(sub_f.ravel(), return_inverse=True)
+        return v[u_v].copy(), inv.reshape(-1, 3).astype(np.int32)
+
+    va, fa = _extract_submesh(keep_a)
+    vb, fb = _extract_submesh(keep_b)
+
+    # Smoothly recess near-contact vertices on part_a away from part_b to guarantee clearance
+    if len(va) > 0 and len(vb) > 0 and recess_dist > 0.0:
+        da, idx_nb = _min_point_distances(va, vb)
+        near = da < (float(clearance) + float(recess_dist))
+        if np.any(near):
+            away = va[near] - vb[idx_nb[near]]
+            alen = np.linalg.norm(away, axis=1, keepdims=True)
+            # Fallback push direction away from part_b centroid if coincident
+            fallback = va[near] - vb.mean(axis=0, keepdims=True)
+            fallback /= np.maximum(np.linalg.norm(fallback, axis=1, keepdims=True), 1e-9)
+            dir_v = np.where(alen > 1e-7, away / np.maximum(alen, 1e-7), fallback)
+            t = np.clip(1.0 - da[near] / max(float(clearance) + float(recess_dist), 1e-6), 0.0, 1.0)
+            push = (t * t * (3.0 - 2.0 * t)) * float(recess_dist)
+            va[near] += dir_v * push[:, None]
+
+    loops_a = 0
+    loops_b = 0
+    if cap_holes:
+        va, fa, loops_a = cap_open_boundary_loops(va, fa)
+        vb, fb, loops_b = cap_open_boundary_loops(vb, fb)
+
+    if len(va) > 0 and len(vb) > 0:
+        d_after, _ = _min_point_distances(va, vb)
+        after_mm = round(float(d_after.min() * 1000.0), 3)
+    else:
+        after_mm = float("inf")
+
+    return {
+        "part_a_mesh": (va, fa),
+        "part_b_mesh": (vb, fb),
+        "removed_bridge_faces": int(bridge.sum()),
+        "loops_capped_a": int(loops_a),
+        "loops_capped_b": int(loops_b),
+        "before_clearance_mm": det["min_clearance_mm"],
+        "after_clearance_mm": after_mm,
+    }
+
+
+def separate_contacts_in_blender(
+    obj_a: Any,
+    obj_b: Any,
+    *,
+    clearance: float = 0.008,
+    recess_dist: float = 0.004,
+    cap_holes: bool = True,
+) -> Dict[str, Any]:
+    """Remove sub-clearance contact faces on ``obj_a`` touching ``obj_b``, recess rims, and cap openings in Blender."""
+    import bmesh
+
+    def _world_verts(o: Any) -> np.ndarray:
+        nv = len(o.data.vertices)
+        co = np.empty((nv, 3), dtype=np.float64)
+        o.data.vertices.foreach_get("co", co.ravel())
+        mw = np.asarray(o.matrix_world, dtype=np.float64)
+        return (co @ mw[:3, :3].T) + mw[:3, 3]
+
+    vb = _world_verts(obj_b)
+    va = _world_verts(obj_a)
+    if len(va) == 0 or len(vb) == 0:
+        return {"removed_faces": 0, "before_clearance_mm": float("inf"), "after_clearance_mm": float("inf")}
+
+    d_before, _ = _min_point_distances(va, vb)
+    bm = bmesh.new()
+    bm.from_mesh(obj_a.data)
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+
+    mw = np.asarray(obj_a.matrix_world, dtype=np.float64)
+    mw_inv = np.linalg.inv(mw)
+    f_cents = np.array([tuple(f.calc_center_median()) for f in bm.faces], dtype=np.float64)
+    f_cents_w = (f_cents @ mw[:3, :3].T) + mw[:3, 3]
+    df, _ = _min_point_distances(f_cents_w, vb)
+    del_faces = [bm.faces[i] for i in np.where(df < float(clearance))[0]]
+    if del_faces:
+        bmesh.ops.delete(bm, geom=del_faces, context="FACES")
+        bm.verts.ensure_lookup_table()
+
+    # Smoothly push remaining close vertices away from obj_b
+    if len(bm.verts) > 0 and recess_dist > 0.0:
+        rem_local = np.array([tuple(v.co) for v in bm.verts], dtype=np.float64)
+        rem_w = (rem_local @ mw[:3, :3].T) + mw[:3, 3]
+        dv, idx_nb = _min_point_distances(rem_w, vb)
+        near = dv < (float(clearance) + float(recess_dist))
+        if np.any(near):
+            away = rem_w[near] - vb[idx_nb[near]]
+            alen = np.linalg.norm(away, axis=1, keepdims=True)
+            dir_v = away / np.maximum(alen, 1e-7)
+            t = np.clip(1.0 - dv[near] / max(float(clearance) + float(recess_dist), 1e-6), 0.0, 1.0)
+            rem_w[near] += dir_v * ((t * t * (3.0 - 2.0 * t)) * float(recess_dist))[:, None]
+            new_local = (rem_w @ mw_inv[:3, :3].T) + mw_inv[:3, 3]
+            for idx_v in np.where(near)[0]:
+                bm.verts[idx_v].co = tuple(new_local[idx_v].tolist())
+
+    if cap_holes:
+        open_edges = [e for e in bm.edges if e.is_boundary]
+        if open_edges:
+            bmesh.ops.holes_fill(bm, edges=open_edges, sides=0)
+
+    bm.to_mesh(obj_a.data)
+    bm.free()
+    obj_a.data.update()
+
+    va_after = _world_verts(obj_a)
+    d_after, _ = _min_point_distances(va_after, vb) if len(va_after) > 0 else (np.array([float("inf")]), None)
+    return {
+        "removed_faces": len(del_faces),
+        "before_clearance_mm": round(float(d_before.min() * 1000.0), 3),
+        "after_clearance_mm": round(float(d_after.min() * 1000.0), 3),
+    }
+
+
 def render_multiview_depth(
     obj: Any,
     out_dir: Any,

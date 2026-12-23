@@ -91,6 +91,8 @@ blender -b --factory-startup --python-exit-code 1 -P studio.py -- \
 blender -b --factory-startup --python-exit-code 1 -P auto_rig.py -- \
   character.glb out/character_rigged.glb \
   --category auto \
+  --skinning heat \
+  --optimize-realtime \
   --clips idle,walk,run,jump,wave \
   --deliverables-dir out/deliverables
 
@@ -102,6 +104,9 @@ blender -b --factory-startup --python-exit-code 1 -P studio.py -- \
 # 6. Quantitative Silhouette IoU & texture-energy QA (single photo or turnaround sheet)
 python3 multiview_qa.py reference.png out/v01/matched.png out/v01/audit_1view.png --minimum 0.82
 python3 multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80
+
+# 7. Optimize any GLB for 60-FPS realtime delivery (WebP EXT_texture_webp + compact 4-byte repack)
+python3 retopo_bake.py optimize character_rigged_realtime.glb character_webp.glb --max-dim 2048 --format webp
 ```
 
 > On macOS, substitute `/Applications/Blender.app/Contents/MacOS/Blender` if `blender` is not on `PATH`. Review third-party builder scripts before running them, as Blender executes them with local Python file access.
@@ -122,11 +127,11 @@ flowchart LR
 
 | Stage | Modules | Capabilities & Automated Gates |
 | --- | --- | --- |
-| **Geometry & Modularity** | [sections.py](sections.py), [detail.py](detail.py), [segment_parts.py](segment_parts.py), [sleeve.csv](sleeve.csv) | Front/side or single-view (`depth_ratio`) measured cross-sections; watertight `gear`, `chain`, `lathe`, `pin`, `bow`, `pleated_surface`, `curl_lock`, `organic_displace`, `knit_displace`, `running_stitch`, `felt_fuzz`, `pack_uv_atlas`; depth-buffered 2D-to-3D part splitting with UV-seam welding (`weld_eps=1e-4`), `locked_labels`, 3D spatial k-NN cleanup (`refine_labels_spatial_knn`), and `audit_label_cleanliness` |
-| **PBR & Shaders** | [surfaces.py](surfaces.py), [pack_swatch.py](pack_swatch.py), [shader_dsl.py](shader_dsl.py) | 11 resolution-invariant procedural PBR tiles (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `wood`, `stone`, `leather`, `ceramic`) with recessed ply grooves + valley AO; 2×2 periodic swatch seam sealing + inverted-Y normal fix; ShaderAgent-compatible node-graph DSL |
+| **Geometry & Modularity** | [sections.py](sections.py), [detail.py](detail.py), [segment_parts.py](segment_parts.py), [sleeve.csv](sleeve.csv) | Front/side or single-view (`depth_ratio`) measured cross-sections; watertight `gear`, `chain`, `lathe`, `pin`, `bow`, `pleated_surface`, `curl_lock`, `organic_displace`, `knit_displace`, `running_stitch`, `felt_fuzz`, `pack_uv_atlas`; depth-buffered 2D-to-3D part splitting with UV-seam welding (`weld_eps=1e-4`), `locked_labels`, multi-modal RGB + roughness + metallic + normal Potts-MRF (`refine_labels_multimodal_mrf`), 3D k-NN speckle QA (`audit_label_cleanliness`), and fused-contact severing + watertight loop capping (`sever_contact_and_recess`, `separate_contacts_in_blender`) |
+| **PBR, Shaders & Retopo** | [surfaces.py](surfaces.py), [pack_swatch.py](pack_swatch.py), [shader_dsl.py](shader_dsl.py), [retopo_bake.py](retopo_bake.py) | 11 resolution-invariant procedural PBR tiles (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `wood`, `stone`, `leather`, `ceramic`) with 8- or 16-bit normal/height PNG export (`--bit-depth 16 --height`) and anisotropic `--tangent` flow maps; 2×2 periodic swatch seam sealing; ShaderAgent-compatible DSL; QuadriFlow quad retopology + Cycles Normal/AO/Diffuse baking (`quad_retopo_and_bake`) and WebP/Draco GLB optimization (`optimize_glb_realtime`) |
 | **Studio & QA** | [studio.py](studio.py), [multiview_qa.py](multiview_qa.py), [compare_masks.py](compare_masks.py) | Headless Cycles renderer (`--id-map`, `--light-sweep`, `--match-view`, `--turntable8`, `--auto-rig`); GLB round-trip parity (`< 0.1 mm` bound drift, linear tint, ORM, `BLEND` checks); 1-view / sheet Silhouette IoU (RGBA alpha, studio white, or `--ref-mask`), shadow trimming, signed proportion diagnostics, and tactile texture-energy grading |
-| **Rigging & Worker** | [auto_rig.py](auto_rig.py), [rig_utils.py](rig_utils.py) | 5 parametric skeletons, part-bounds seam fitting, Dual-Quaternion continuous 3D Gaussian skinning, Umeyama similarity alignment, $C^0$ soft top-4 glTF weight normalization, deformation QA (`audit_rig_deformation`), and stdlib HTTP Blender worker |
-| **Examples, Tests & Guides** | [examples.py](examples.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 22 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](SKILL.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
+| **Rigging & Worker** | [auto_rig.py](auto_rig.py), [rig_utils.py](rig_utils.py) | 5 parametric skeletons, part-bounds seam fitting, Dual-Quaternion continuous 3D Gaussian or surface Laplacian heat-diffusion skinning (`--skinning capsule\|heat`), 2-bone sagittal leg IK foot grounding, damped-spring secondary physics (ears/tails), Umeyama alignment, $C^0$ soft top-4 glTF weights, deformation & physics QA (`audit_rig_deformation`, `audit_pose_physics`), AgX lookdev, and stdlib HTTP Blender worker |
+| **Examples, Tests & Guides** | [examples.py](examples.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 29 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](SKILL.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
 
 ---
 
@@ -135,10 +140,12 @@ flowchart LR
 ### Skinning Mechanics
 
 - **Continuous 3D Gaussian Field**: Evaluates one localized 3D Gaussian field across all structural body and garment meshes, giving vertices at shared rest-pose coordinates across adjacent modular parts identical bone weights.
+- **Surface Heat-Diffusion Skinning (`--skinning heat`)**: Solves the UV-seam-welded sparse surface Laplacian heat equilibrium $(L + \operatorname{diag}(c)) U = \operatorname{diag}(c) P$ (via `scipy.sparse.linalg.spsolve` with a built-in pure-NumPy preconditioned Conjugate Gradient fallback), preventing bone influence from jumping across air gaps between arms, skirts, and satchels.
+- **2-Bone Foot-Grounding IK & Secondary Spring Physics**: Automatically solves analytical law-of-cosines leg IK to plant stance feet at $Z \ge \text{floor}$ (`--no-ground-feet` to disable) and integrates a periodic 2nd-order damped harmonic oscillator onto trailing ears and tails (`--no-secondary-physics` to disable).
 - **Per-Segment $C^1$ Lower-Z Arm Floor Gates**: Smoothly gates `upper_arm`, `forearm`, and `hand` capsules from below (in addition to the upper-Z neck guard), keeping flared coat skirts and hip geometry beneath resting hands at `0.0` arm weight.
 - **$C^0$ Soft Top-4 glTF Pruning**: Applies $w_i' = \max(0, w_i - w_{(5)})$ before renormalization so rank-4/5 bone swaps across seams stay continuous while satisfying glTF 2.0 4-joint normalization ($\sum_i \hat{w}_i = 1$).
 - **Hanging-Accessory Bone Isolation**: Automatically isolates `satchel`, `bag`, `pouch`, `strap`, `sling`, `backpack`, `quiver`, `holster`, `snap`, `buckle`, `button`, `badge`, and `apron`+`bow` to torso bones; `scarf`, `cloak`, and `cape` to torso + head; and `braid`, `ponytail`, `pigtail`, `hair`, `bow`, `ribbon`, `scrunchie`, `earring`, `glasses`, `goggles`, and `beret` to head bones.
-- **Boundary-Locked Realtime Export**: Locks open part-seam edges (`_BoundaryLock`) prior to decimation and strips `.fibers` / `_WoolFibers` companion meshes for lightweight realtime delivery.
+- **Boundary-Locked & WebP Realtime Export**: Locks open part-seam edges (`_BoundaryLock`) prior to decimation, strips `.fibers` / `_WoolFibers` companion meshes, and optionally repacks textures with `--optimize-realtime` (`EXT_texture_webp`, e.g., shrinking the Teal-Coat realtime GLB from `60.89 MB` to `16.47 MB` / `-72.95%` with identical triangle count).
 
 ### Categories & Standard 8-File Deliverable Bundle
 
@@ -154,9 +161,9 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 1. `<stem>_rigged.glb` — Full-detail hero glTF 2.0 (all modular parts, PBR maps, fiber layers, skeleton, NLA clips)
 2. `<stem>_rigged_realtime.glb` — Lightweight 60-FPS realtime glTF 2.0 (boundary-locked decimation, fibers stripped)
 3. `<stem>_rigged.blend` — Editable Blender master scene (Dual-Quaternion armature + named NLA tracks)
-4. `<stem>_all_poses_hd.png` — Balanced Filmic Cycles HD pose contact sheet covering all generated clips
+4. `<stem>_all_poses_hd.png` — Balanced AgX (with Filmic fallback) Cycles HD pose contact sheet covering all generated clips
 5. `<stem>_animation_reel.mp4` — H.264 looping showcase video across all clips (requires `ffmpeg`; pass `--no-reel` to skip)
-6. `<stem>_rig_report.json` — Rig metadata and paired-seam deformation QA (`p95_seam_crack_mm`, `p99_edge_stretch`)
+6. `<stem>_rig_report.json` — Rig metadata, paired-seam deformation QA (`p95_seam_crack_mm`, `p99_edge_stretch`), and pose physics QA (`max_floor_penetration_mm`, `total_collision_vertices`)
 7. `README.txt` — Bundle manifest and engine import notes
 8. `<stem>_deliverables.zip` — Portable archive of the bundle
 
@@ -164,7 +171,7 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 
 ## Testing & CI
 
-Run the 22 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
+Run the 29 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
 
 ```sh
 python3 -m pip install -r requirements.txt
