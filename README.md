@@ -14,7 +14,7 @@ These are Cycles renders of the three GLBs after reimport. Each example is built
 
 | Original reference | Final 3D model |
 |:---:|:---:|
-| ![Front view from the original eight-view artwork](red-scarf-reference.png) | ![Matching front render of the finished crochet figure](red-scarf-model.png) |
+| <img src="red-scarf-reference.png" width="380" alt="Front view from the original eight-view artwork"> | <img src="red-scarf-model.png" width="380" alt="Matching front render of the finished crochet figure"> |
 
 [See all eight original views](red-scarf-sheet.png) · [Watch the 360° turntable (MP4, 4 seconds)](https://github.com/oabdelmaksoud/reference-to-3d/raw/refs/heads/main/red-scarf-360.mp4)
 
