@@ -30,6 +30,14 @@ The static art master has **2,480,390 triangles**, including **110,000 tapered f
 
 Red Scarf inspired this workflow. It was built with a custom procedural script. The gallery shares the artwork and renders only. The three examples above are the builds you can reproduce with this repository.
 
+## Build at close-up detail
+
+Follow the [high-detail guide](DETAIL.md) to measure your own reference and build a custom master. The included [studies](studies.py) turn the smooth penguin into a knitted figure with 110,000 tapered fibers and build a brass dial with modeled grip ridges. Both were exported and reopened with 8K color and 4K normal and ORM maps.
+
+For your own subject, start with [measured sections](sections.py) or write a custom Blender builder using [surface and geometry tools](detail.py). The agent interprets the reference. The tools build geometry, generate material maps and check the result. The original Red Scarf character builder remains separate.
+
+> Use $reference-to-3d in high-detail mode on my attached reference. Measure the silhouette and repeating details, build a proof, then create an editable master. Show matched views, material close-ups, any inferred areas and the GLB inspection report.
+
 ## Start with your own object
 
 Clone the repository into a new folder and open it in your coding agent. For a project that discovers skills under `.agents/skills`, run this from the project root.
