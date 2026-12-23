@@ -485,21 +485,40 @@ def compute_capsule_skin_weights(
                 raw[:, bmap[eb]] *= (g_z * g_x).astype(np.float32)
 
         # 2. Arms smoothly gated outside torso core & below neck (keeps chest/bib/apron immune to arm swing!)
+        #    Plus smooth lower-Z floor gates per arm segment so flared coat skirts, tunics, or hips
+        #    directly underneath resting hands NEVER absorb arm bone weights and stretch upward!
         z_neck_j = float(skel.heads[bmap["neck"], 2]) if "neck" in bmap else float(skel.tails[0, 2])
         z_knee_j = float(skel.heads[bmap["shin_L"], 2]) if "shin_L" in bmap else (0.24 * scale)
         g_above_boot = _smoothstep(z_knee_j - 0.055 * scale, z_knee_j + 0.015 * scale, vz)
         for side, sgn in (("L", 1.0), ("R", -1.0)):
             sh_b = f"shoulder_{side}"
             ua_b = f"upper_arm_{side}"
+            fa_b = f"forearm_{side}"
+            ha_b = f"hand_{side}"
             if sh_b in bmap and ua_b in bmap:
                 sh_outer_x = abs(float(skel.tails[bmap[sh_b], 0]) - cx)
                 g_arm_x = _smoothstep(sh_outer_x * 0.68, sh_outer_x * 1.12, sgn * vx)
                 g_arm_z = 1.0 - _smoothstep(z_neck_j - 0.01 * scale, z_neck_j + 0.05 * scale, vz)
                 g_sh_x = _smoothstep(sh_outer_x * 0.30, sh_outer_x * 0.85, sgn * vx)
                 raw[:, bmap[sh_b]] *= (g_sh_x * g_arm_z).astype(np.float32)
-                for bname in (ua_b, f"forearm_{side}", f"hand_{side}"):
+                z_el = min(float(skel.heads[bmap[ua_b], 2]), float(skel.tails[bmap[ua_b], 2]))
+                z_wr = (
+                    min(float(skel.heads[bmap[fa_b], 2]), float(skel.tails[bmap[fa_b], 2]))
+                    if fa_b in bmap else z_el
+                )
+                z_ha = (
+                    min(float(skel.heads[bmap[ha_b], 2]), float(skel.tails[bmap[ha_b], 2]))
+                    if ha_b in bmap else z_wr
+                )
+                seg_floors = (
+                    (ua_b, z_el - 0.065 * scale, z_el - 0.010 * scale),
+                    (fa_b, z_wr - 0.065 * scale, z_wr - 0.010 * scale),
+                    (ha_b, z_ha - 0.065 * scale, z_ha - 0.010 * scale),
+                )
+                for bname, z_lo, z_hi in seg_floors:
                     if bname in bmap:
-                        raw[:, bmap[bname]] *= (g_arm_x * g_arm_z).astype(np.float32)
+                        g_floor = _smoothstep(z_lo, z_hi, vz)
+                        raw[:, bmap[bname]] *= (g_arm_x * g_arm_z * g_floor).astype(np.float32)
 
         # 3. Legs smoothly gated below waist so upper torso/bib never stretches during high-knee run!
         #    and laterally inside the leg column ONLY above the knee so wide boots keep 100% leg weight

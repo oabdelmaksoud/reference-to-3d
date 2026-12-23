@@ -721,6 +721,19 @@ link x.Color -> out.Surface
         )
         self.assertTrue(np.allclose(w_apron_bow[:, torso_cols].sum(axis=1), 1.0, atol=1e-5))
 
+        # 6. Lower-Z arm floor gate: flared coat-skirt hem below resting hand must get 0 arm weight,
+        #    while the actual hand vertex at hand Z keeps strong arm weight (seam-continuous!)
+        ha_R = bmap["hand_R"]
+        z_ha_R = min(float(skel_pb.heads[ha_R, 2]), float(skel_pb.tails[ha_R, 2]))
+        x_ha_R = float(skel_pb.tails[ha_R, 0])
+        skirt_vs_hand = np.array([
+            [x_ha_R, 0.0, z_ha_R - 0.10],  # flared coat hem well below resting hand
+            [x_ha_R, 0.0, z_ha_R + 0.01],  # actual right hand vertex
+        ])
+        w_sh = auto_rig.compute_capsule_skin_weights(skirt_vs_hand, skel_pb, part_hint="08_Teal_Coat")
+        self.assertAlmostEqual(float(w_sh[0, arm_cols].sum()), 0.0, places=5)
+        self.assertGreater(float(w_sh[1, arm_cols].sum()), 0.85)
+
     def test_segment_parts_uv_seam_weld_and_spatial_knn_hardening(self):
         """Verify UV-seam-welded adjacency, locked_labels preservation, and 3D k-NN speckle cleanup."""
         # Build a 12x12 triangulated grid split down the middle along a duplicated-vertex UV seam

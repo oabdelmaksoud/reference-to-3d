@@ -44,6 +44,7 @@ Any modular or monolithic `.glb` / `.blend` can be rigged, animated, deformation
 
 1. **Seam-Continuity Theorem (Unified 3D Skinning Field)**
    Per-object bone masks create discontinuous weight cliffs wherever two modular parts share an open border (e.g., head-to-collar, sleeve-to-hand, overalls-to-boots). For `humanoid`, `biped_ears`, and `quadruped` characters, `auto_rig.py` evaluates a **single continuous 3D localized Gaussian skinning field** $W(x, y, z)$ across all structural body and garment meshes using log-sum-exp stabilization, a $C^1$ zero-anchored midline smoothstep, and knee-conditioned lateral leg gates. Any two vertices on adjacent parts sharing rest-pose position $(x, y, z)$ receive **mathematically identical bone weights**, guaranteeing zero inter-part cracking under motion.
+   - **Per-segment $C^1$ lower-Z arm floor gates**: Every arm capsule (`upper_arm`, `forearm`, `hand`) is gated smoothly from below (`z_seg - 0.065·H` to `z_seg - 0.010·H`) in addition to the upper-Z neck guard, ensuring flared coat skirts, aprons, and pouches hanging beneath resting hands receive **0.0 arm weight** while preserving seamless cuff-to-hand continuity.
 
 2. **$C^0$ Continuous Soft Top-K Weight Pruning (`rig_utils.py`)**
    Standard glTF 2.0 restricts skinning to at most $K = 4$ bone influences per vertex. Naive hard top-K truncation introduces a discontinuous step cliff whenever the 4th and 5th ranked weights swap across a seam. `normalize_skin_weights(..., soft_top_k=True)` applies soft thresholding prior to renormalization:
