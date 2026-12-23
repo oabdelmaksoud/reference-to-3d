@@ -42,19 +42,27 @@ For example, treat a backpack as a soft shell with rigid buckles and swept strap
 
 For a close-up, production master, Red Scarf quality request or detailed reference, read [DETAIL.md](DETAIL.md) and execute its workflow. Treat the three basic examples as blockouts. Build a fresh subject from the supplied evidence. Never substitute an example with a palette change.
 
-1. List visible parts and count recurring features from the reference. Identify at least one defining feature at full view, mid-distance and macro scale. Fit measured front and side sections with sections.py where appropriate. Use bespoke geometry for non-elliptical shapes, cavities and mechanical interfaces.
-2. Build a proof at reduced sampling density. Compare a matched-camera render with the original. When reliable outlines exist, run compare_masks.py on aligned masks with a preselected threshold. Fix proportion errors before surface work. Check internal landmarks even when silhouettes agree.
-3. Use detail.py on the relevant parts. Create real silhouette relief, independent trim, seams or displaced ridges, then UV-scale material-specific tiles from surfaces.py. For textiles measure stitch pitch, model separate loops and attach tapered fibers. For rigid and organic objects reproduce the equivalent visible machining, grain, pores, veins or other evidence. Preserve smooth surfaces where the design calls for them.
-4. Use studies.py as an executable benchmark. For comparable full-size wool masters start with 110,000 ribbons and 8192 color plus 4096 normal and ORM maps. Adapt density to surface area, material and viewing distance. Document deviations. Avoid fiber geometry on hard objects. Keep the source modular.
-5. Supply a macro focus and expected map and ribbon counts through the builder return dictionary. Reopen the GLB through studio.py. Review report.json, full views, a representative close-up for each dominant material and matched-camera comparisons. Correct lost tint, floating detail, clipping and pattern stretching, then rebuild. Report structural and visual acceptance independently. If a check was unavailable, identify it explicitly.
+### 5-Pillar Hybrid Precision Architecture (v2)
+
+For complex characters, props and multi-material assemblies where >95% reference fidelity is required, execute all five pillars in order:
+
+1. **Pillar 1 — Multi-View Anchor Before Detail.** List every visible part, count recurring features and verify front, side and back landmarks across all available turnaround views (4 or 8 angles) before sculpting micro-detail. Fit measured sections with `sections.py` where appropriate and lock attachment coordinates for protruding hardware (keys, straps, handles, hinges, pendants).
+2. **Pillar 2 — Hybrid Organic Base + Watertight Procedural CAD Props.** Never rely on an AI-reconstructed or coarsely sculpted mesh for precision mechanical or thin-silhouette parts (clockwork keys, toothed gears, interlinked metal chains, needles/pinheads, cord laces, buckles, eyewear). Surgically remove hallucinated or fused base lumps and replace them with watertight procedural primitives from `detail.py` (`lathe`, `torus`, `gear`, `chain`, `pin`, `sweep`).
+3. **Pillar 3 — True Material Physics.** Match the real optical construction of every surface using `surfaces.py` and `detail.py`:
+   - **Sheer translucent textiles** (organza, tulle, chiffon, lace): generate an `organza` tile (`alpha.png` woven gauze RGBA) and assign `alpha_mode="BLEND"`, `double_sided=True` over a modeled opaque inner lining (arms, petticoat, under-layer).
+   - **Clean woven fabrics** (burlap, linen, canvas): synthesize spotless uniform plain-weave `burlap` maps instead of inheriting blotchy AI craters.
+   - **Wool & fur**: verify recessed ply valleys darken AO (`ao = 1 - 0.38*valley`), use exact IEC sRGB-to-linear tints, set warm `Sheen Tint` without pre-multiplying by `Sheen Weight`, and generate outward-biased `fibers()` with neutral root-to-tip vertex shading (`COLOR_0`) at visible tactile scale (`4–9 mm` length, `0.3–0.5 mm` width at character scale).
+4. **Pillar 4 — Modular Multi-Layer Hierarchy & Full-Spectrum Tintability.** Keep every customizable component on its own named mesh and material (never key materials by hex string). Parent wool fiber meshes under their parent part (`<Part>.fibers` or `<Part>_WoolFibers`) so hiding or recoloring a part stays synchronized. Use neutral/luminance-normalized albedo maps multiplied by `baseColorFactor` so a single-click tint change preserves full 8K micro-detail across any hue.
+5. **Pillar 5 — Automated Multi-View Quantitative QA Gate.** Reopen the exported GLB through `studio.py` with `--id-map` (and `--turntable8` for turnaround sheets). Inspect `report.json`, 50 mm perspective `hero.png`, 85 mm 48-sample `macro.png`, `id_map.png` (confirm zero unintended material sharing or bleed), and run `multiview_qa.py` (or `compare_masks.py`) against matched reference views. Fix any proportion, color-delta, floating or clipping defect before delivery. Report structural and visual acceptance independently.
 
 ## Execute and verify
 
 Use Blender directly or write a trusted Python builder alongside the project. Read examples.py for three unrelated construction techniques. Implement build() to create the requested mesh objects in an empty scene. Use the bundled studio.py from this skill directory with absolute paths when working elsewhere.
 
 ~~~sh
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- my_builder.py out/v01
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- existing.glb out/review
+blender -b --factory-startup --python-exit-code 1 -P studio.py -- my_builder.py out/v01 --id-map
+blender -b --factory-startup --python-exit-code 1 -P studio.py -- existing.glb out/review --id-map --turntable8
+python multiview_qa.py refs/ out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
 ~~~
 
 Use a new destination each run. Review scripts before execution. Never run untrusted Python from reference files. Convert curves, instances and procedural geometry to ordinary meshes on an export copy if needed. The helper targets static mesh studies. For rigs, animation, large scenes or special shaders use a dedicated exporter and target-specific tests. If Blender is unavailable, report which steps remain untested.

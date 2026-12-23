@@ -4,69 +4,151 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-KINDS = ("wool", "brushed", "wood", "stone", "leather", "ceramic")
+KINDS = ("wool", "brushed", "wood", "stone", "leather", "ceramic", "burlap", "organza")
+
+# Fixed physical-frequency noise tile (512x512) sampled bilinearly so continuous
+# grain and normal relief remain resolution-invariant from 512 up to 8192.
+_NOISE_CACHE = {}
+
+
+def _periodic_grain(u, v, seed, base_res=512):
+    """Sample a deterministic seamless Gaussian noise field at fixed physical scale."""
+    key = (int(seed), int(base_res))
+    grid = _NOISE_CACHE.get(key)
+    if grid is None:
+        rng = np.random.default_rng(int(seed))
+        grid = rng.standard_normal((base_res, base_res)).astype(np.float32)
+        _NOISE_CACHE[key] = grid
+    fu = (u % 1.0) * base_res
+    fv = (v % 1.0) * base_res
+    u0 = np.floor(fu).astype(np.int32) % base_res
+    v0 = np.floor(fv).astype(np.int32) % base_res
+    u1 = (u0 + 1) % base_res
+    v1 = (v0 + 1) % base_res
+    du = (fu - np.floor(fu)).astype(np.float32)
+    dv = (fv - np.floor(fv)).astype(np.float32)
+    c00 = grid[v0, u0]
+    c10 = grid[v0, u1]
+    c01 = grid[v1, u0]
+    c11 = grid[v1, u1]
+    return (c00 * (1 - du) + c10 * du) * (1 - dv) + (c01 * (1 - du) + c11 * du) * dv
 
 
 def field(kind, u, v, seed):
-    """Return height, neutral albedo, roughness and metallic on a unit tile."""
-    a, b = 2*np.pi*u, 2*np.pi*v
-    wave = np.sin(5*a+3*b) + .45*np.sin(13*a-8*b)
-    grain = np.stack([np.random.default_rng(seed+int(row)).standard_normal(
-        wave.shape[1], dtype=np.float32) for row in np.rint(v[:, 0]*wave.shape[1])])
+    """Return centered height (valleys < 0, peaks > 0), neutral albedo, roughness and metallic."""
+    a, b = 2 * np.pi * u, 2 * np.pi * v
+    wave = np.sin(5 * a + 3 * b) + .45 * np.sin(13 * a - 8 * b)
+    grain = _periodic_grain(u, v, seed)
     if kind == "wool":
-        phase = 24*a + 9*b + .45*wave + .16*np.sin(47*a-11*b)
-        ply = (.5+.5*np.cos(phase))**3
-        h = ply + .16*np.sin(6*phase+wave) + .042*grain
-        return h, .91-.14*ply+.032*grain, .91+.025*wave, 0
+        phase = 24 * a + 9 * b + .45 * wave + .16 * np.sin(47 * a - 11 * b)
+        # Ply groove peaks at 1.0 in recessed crevices and 0.0 on yarn crowns.
+        ply = (.5 + .5 * np.cos(phase)) ** 3
+        h = (0.3125 - ply) + .16 * np.sin(6 * phase + wave) + .042 * grain
+        return h, .91 - .16 * ply + .032 * grain, .91 + .025 * wave, 0
     if kind == "brushed":
-        lines = np.sin(301*b+.3*wave)+.55*np.cos(173*b+wave)
-        return .08*lines+.018*grain, .92+.023*lines, .33+.065*lines+.025*grain, 1
+        lines = np.sin(301 * b + .3 * wave) + .55 * np.cos(173 * b + wave)
+        return .08 * lines + .018 * grain, .92 + .023 * lines, .33 + .065 * lines + .025 * grain, 1
     if kind == "wood":
-        rings = np.sin(19*a + 3*wave + np.cos(2*b))
-        pores = np.maximum(0, np.sin(129*a + wave + 2*b))**8
-        return .16*rings-.18*pores, .81+.1*rings-.08*pores+.015*grain, .52+.05*rings, 0
+        rings = np.sin(19 * a + 3 * wave + np.cos(2 * b))
+        pores = np.maximum(0, np.sin(129 * a + wave + 2 * b)) ** 8
+        return .16 * rings - .18 * pores, .81 + .1 * rings - .08 * pores + .015 * grain, .52 + .05 * rings, 0
     if kind == "stone":
-        vein = np.exp(-22*np.sin(a+2*b+wave)**2)
-        return .22*wave+.07*grain, .76+.08*wave+.16*vein+.03*grain, .64+.08*wave, 0
+        vein = np.exp(-22 * np.sin(a + 2 * b + wave) ** 2)
+        return .22 * wave + .07 * grain, .76 + .08 * wave + .16 * vein + .03 * grain, .64 + .08 * wave, 0
     if kind == "leather":
-        crease = np.abs(np.sin(31*a+wave)*np.sin(27*b-wave))**.45
-        return .57*crease+.035*grain, .72+.22*crease, .59-.08*crease, 0
+        crease = np.abs(np.sin(31 * a + wave) * np.sin(27 * b - wave)) ** .45
+        # Pebbles rise above 0; leather crevices sit below 0 so AO darkens creases.
+        return .57 * (crease - 0.65) + .035 * grain, .72 + .22 * crease, .59 - .08 * crease, 0
     if kind == "ceramic":
-        return .02*wave+.006*grain, .96+.011*grain, .21+.015*wave, 0
+        return .02 * wave + .006 * grain, .96 + .011 * grain, .21 + .015 * wave, 0
+    if kind == "burlap":
+        # Mathematical plain-weave over-under jute/linen burlap (spotless uniform grid).
+        freq = 44.0
+        wx = np.cos(freq * a)
+        wy = np.cos(freq * b)
+        checker = np.cos(0.5 * freq * a) * np.cos(0.5 * freq * b)
+        warp = np.maximum(0.0, wx) * (0.65 + 0.35 * np.clip(checker * 2.0, -1.0, 1.0))
+        weft = np.maximum(0.0, wy) * (0.65 - 0.35 * np.clip(checker * 2.0, -1.0, 1.0))
+        weave = np.maximum(warp, weft)
+        h = (weave - 0.44) * 0.95 + 0.025 * grain
+        albedo = 0.88 + 0.14 * (weave - 0.44) + 0.022 * grain
+        rough = 0.92 - 0.03 * weave + 0.015 * grain
+        return h, albedo, rough, 0
+    if kind == "organza":
+        # Sheer fine woven silk-organza gauze (used with alpha.png + alphaMode=BLEND).
+        freq = 96.0
+        warp = (.5 + .5 * np.cos(freq * a)) ** 2.2
+        weft = (.5 + .5 * np.cos(freq * b)) ** 2.2
+        thread = np.maximum(warp, weft)
+        shimmer = 0.04 * np.sin(6 * a + 4 * b)
+        h = (thread - 0.48) * 0.28 + 0.012 * grain
+        albedo = 0.94 + 0.05 * (thread - 0.48) + shimmer
+        rough = 0.74 - 0.06 * thread + 0.02 * shimmer
+        return h, albedo, rough, 0
     raise ValueError(kind)
 
 
+def organza_alpha(u, v):
+    """Return seamless woven gauze opacity in [0.54, 0.97] for translucent organza/tulle."""
+    a, b = 2 * np.pi * u, 2 * np.pi * v
+    freq = 96.0
+    warp = (.5 + .5 * np.cos(freq * a)) ** 2.2
+    weft = (.5 + .5 * np.cos(freq * b)) ** 2.2
+    thread = np.maximum(warp, weft)
+    shimmer = 0.04 * np.sin(6 * a + 4 * b)
+    return np.clip(0.58 + 0.38 * thread + shimmer, 0.54, 0.97)
+
+
 def generate(folder, kind, size, seed):
+    folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=False)
-    for n, color in [(size, True), (size//2, False)]:
-        x = np.arange(n, dtype=np.float32)[None, :]/n
+    for n, color in [(size, True), (size // 2, False)]:
+        x = np.arange(n, dtype=np.float32)[None, :] / n
         if color:
             base = Image.new("L", (n, n))
+            alpha_img = Image.new("RGBA", (n, n)) if kind == "organza" else None
         else:
             normal = Image.new("RGB", (n, n))
             orm = Image.new("RGB", (n, n))
+        # Resolution-invariant derivative scale (calibrated to the 512 normal reference).
+        grad_scale = 0.58 * (n / 512.0)
         for start in range(0, n, 128):
-            # Repeat the same random row at both sides of chunk boundaries.
-            y = np.arange(start-1, start+129) % n
-            h, value, rough, metal = field(kind, x, y[:, None].astype('f')/n, seed)
+            y = np.arange(start - 1, start + 129) % n
+            yv = y[:, None].astype('f') / n
+            h, value, rough, metal = field(kind, x, yv, seed)
+
             def tile(pixels):
-                return Image.fromarray(np.clip(pixels*255+.5, 0, 255).astype('uint8'))
+                return Image.fromarray(np.clip(pixels * 255 + .5, 0, 255).astype('uint8'))
+
             if color:
                 base.paste(tile(value[1:-1]), (0, start))
+                if alpha_img is not None:
+                    a_px = organza_alpha(x, yv[1:-1])
+                    rgba = np.empty((*a_px.shape, 4), dtype=np.uint8)
+                    rgba[:, :, :3] = 255
+                    rgba[:, :, 3] = np.clip(a_px * 255 + .5, 0, 255).astype(np.uint8)
+                    alpha_img.paste(Image.fromarray(rgba, mode="RGBA"), (0, start))
                 continue
+
             mid = h[1:-1]
-            dx = (np.roll(mid, 1, 1)-np.roll(mid, -1, 1))*.58
-            dy = (h[2:]-h[:-2])*.58
-            z = 1/np.sqrt(1+dx*dx+dy*dy)
-            normal.paste(tile(.5+.5*np.stack((dx*z, dy*z, z), -1)), (0, start))
-            mask = np.stack((1-.12*np.maximum(mid, 0), rough[1:-1],
+            dx = (np.roll(mid, 1, 1) - np.roll(mid, -1, 1)) * grad_scale
+            dy = (h[2:] - h[:-2]) * grad_scale
+            z = 1.0 / np.sqrt(1.0 + dx * dx + dy * dy)
+            normal.paste(tile(.5 + .5 * np.stack((dx * z, dy * z, z), -1)), (0, start))
+            # Physical crevice AO: darken recessed valleys (mid < 0), keep raised peaks bright (1.0).
+            valley = np.maximum(-mid, 0.0)
+            ao = np.clip(1.0 - 0.38 * valley, 0.50, 1.0)
+            mask = np.stack((ao, np.clip(rough[1:-1], 0.0, 1.0),
                              np.full_like(mid, metal)), -1)
             orm.paste(tile(mask), (0, start))
+
         if color:
-            base.convert("RGB").save(folder/"color.jpg", quality=95, subsampling=0)
+            base.convert("RGB").save(folder / "color.jpg", quality=95, subsampling=0)
+            if alpha_img is not None:
+                alpha_img.save(folder / "alpha.png", compress_level=1)
         else:
-            normal.save(folder/"normal.png", compress_level=1)
-            orm.save(folder/"orm.png", compress_level=1)
+            normal.save(folder / "normal.png", compress_level=1)
+            orm.save(folder / "orm.png", compress_level=1)
 
 
 if __name__ == "__main__":

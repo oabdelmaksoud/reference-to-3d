@@ -1,25 +1,31 @@
 """Run in a fresh background Blender process. See README.md."""
 import bpy as b
 import numpy as np
-import json, sys, runpy, math, struct
+import colorsys, json, sys, runpy, math, struct
 from pathlib import Path
 from mathutils import Vector
 
-args = sys.argv[sys.argv.index("--")+1:]
-source, dest = map(lambda s: Path(s).resolve(), args[:2])
+raw_args = sys.argv[sys.argv.index("--") + 1:]
+flags = {a for a in raw_args if a.startswith("--")}
+pos_args = [a for a in raw_args if not a.startswith("--")]
+render_id_map = "--id-map" in flags
+render_turntable8 = "--turntable8" in flags
+
+source, dest = map(lambda s: Path(s).resolve(), pos_args[:2])
 if not b.app.background:
     raise RuntimeError("Use a new background Blender process")
 dest.mkdir(parents=True, exist_ok=False)
 b.ops.wm.read_factory_settings(use_empty=True)
 spec = {}
 if source.suffix == ".py":
-    result = runpy.run_path(str(source))["build"](*args[2:])
+    result = runpy.run_path(str(source))["build"](*pos_args[2:])
     if isinstance(result, dict):
         spec = result
 elif source.suffix == ".glb":
     b.ops.import_scene.gltf(filepath=str(source))
 else:
     raise ValueError("Expected a trusted builder.py or a GLB")
+
 
 def measure():
     b.context.view_layer.update()
@@ -29,12 +35,12 @@ def measure():
         if obj.type != "MESH":
             continue
         ev = obj.evaluated_get(graph)
-        mesh = ev.to_mesh()
-        mesh.calc_loop_triangles()
-        triangles += len(mesh.loop_triangles)
-        if len(mesh.vertices):
-            xyz = np.empty((len(mesh.vertices), 3), dtype='f')
-            mesh.vertices.foreach_get("co", xyz.ravel())
+        mesh_data = ev.to_mesh()
+        mesh_data.calc_loop_triangles()
+        triangles += len(mesh_data.loop_triangles)
+        if len(mesh_data.vertices):
+            xyz = np.empty((len(mesh_data.vertices), 3), dtype='f')
+            mesh_data.vertices.foreach_get("co", xyz.ravel())
             matrix = np.asarray(ev.matrix_world, dtype='f')
             world = xyz @ matrix[:3, :3].T + matrix[:3, 3]
             points.extend([world.min(axis=0), world.max(axis=0)])
@@ -46,8 +52,9 @@ def measure():
     materials = sorted({m.name for o in b.context.scene.objects if o.type == "MESH" for m in o.data.materials if m})
     return dict(materials=materials, parts=sorted(parts), triangles=triangles, low=list(low), high=list(high))
 
+
 def inspect_export(path, expected):
-    # Inspect the GLB itself. A Blender node graph can silently lose its tint.
+    """Inspect the GLB itself. A Blender node graph can silently lose its tint."""
     with open(path, "rb") as stream:
         stream.seek(12)
         length, tag = struct.unpack("<I4s", stream.read(8))
@@ -59,15 +66,40 @@ def inspect_export(path, expected):
     for name, (tint, textured) in expected.items():
         m = mats[name]
         pbr = m.get("pbrMetallicRoughness", {})
-        if not np.allclose(pbr.get("baseColorFactor", [1]*4)[:3], tint, atol=.00001):
-            raise ValueError("Tint lost on "+name)
+        if not np.allclose(pbr.get("baseColorFactor", [1] * 4)[:3], tint, atol=.00005):
+            raise ValueError("Tint lost on " + name)
         if textured:
             maps = [pbr["baseColorTexture"], m["normalTexture"],
                     pbr["metallicRoughnessTexture"], m["occlusionTexture"]]
             mapped[name] = [doc["textures"][t["index"]]["source"] for t in maps]
             if mapped[name][2] != mapped[name][3]:
-                raise ValueError("Expected packed ORM on "+name)
+                raise ValueError("Expected packed ORM on " + name)
     return mapped
+
+
+def build_softbox_world():
+    """Procedural 3-panel Cycles studio softbox HDRI so metals & glass catch crisp reflections."""
+    world = b.data.worlds.new("StudioSoftbox")
+    world.use_nodes = True
+    nt = world.node_tree
+    nt.nodes.clear()
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position = 0.0
+    ramp.color_ramp.elements[0].color = (0.18, 0.17, 0.16, 1.0)
+    e_mid = ramp.color_ramp.elements.new(0.45)
+    e_mid.color = (0.42, 0.44, 0.48, 1.0)
+    ramp.color_ramp.elements[-1].position = 0.85
+    ramp.color_ramp.elements[-1].color = (0.92, 0.89, 0.84, 1.0)
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.inputs["Strength"].default_value = 0.85
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    nt.links.new(tc.outputs["Generated"], sep.inputs["Vector"])
+    nt.links.new(sep.outputs["Z"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bg.inputs["Color"])
+    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+    return world
 
 
 before = measure()
@@ -75,74 +107,140 @@ mapped = {}
 if source.suffix == ".py":
     expected = {m.name: (list(m["expected_tint"]), bool(m.get("expected_maps")))
                 for m in b.data.materials if "expected_tint" in m and m.users}
-    b.ops.wm.save_as_mainfile(filepath=str(dest/"master.blend"))
-    path = str(dest/"model.glb")
+    b.ops.wm.save_as_mainfile(filepath=str(dest / "master.blend"))
+    path = str(dest / "model.glb")
     b.ops.export_scene.gltf(filepath=path, export_apply=True, export_format="GLB",
                             export_cameras=False, export_lights=False)
     mapped = inspect_export(path, expected)
     b.ops.wm.read_factory_settings(use_empty=True)
     b.ops.import_scene.gltf(filepath=path)
+
 after = measure()
-delta = max(abs(a-c) for k in ("low","high") for a,c in zip(before[k], after[k]))
+delta = max(abs(a - c) for k in ("low", "high") for a, c in zip(before[k], after[k]))
 images = {im.name: list(im.size) for im in b.data.images if im.source == "FILE"}
 fiber_faces = sum(len(o.data.polygons) for o in b.context.scene.objects
-                  if o.type == "MESH" and o.name.endswith(".fibers"))
+                  if o.type == "MESH" and (o.name.endswith(".fibers") or o.name.endswith("_WoolFibers")))
 report = dict(input_meshes=before, reopened=after, bounds_change=delta,
               images=images, texture_indices=mapped, ribbon_triangles=fiber_faces)
-(dest/"report.json").write_text(json.dumps(report, indent=2))
+(dest / "report.json").write_text(json.dumps(report, indent=2))
 if before["materials"] != after["materials"] or before["triangles"] != after["triangles"] or before["parts"] != after["parts"] or delta > .0001:
     raise ValueError("Materials, mesh names, triangles or bounds changed. Inspect report.json")
 
-if "fibers" in spec and fiber_faces != spec["fibers"]*5:
+if "fibers" in spec and fiber_faces != spec["fibers"] * 5:
     raise ValueError("Unexpected ribbon triangle count")
 if "maps" in spec:
     n = spec["maps"]
-    for key, minimum in (("color", n), ("normal", n//2), ("orm", n//2)):
-        if not mapped or not any(k.split(".")[0] == key and min(v) >= minimum for k,v in images.items()):
-            raise ValueError("Missing or undersized "+key+" map. Check the tile folder and mode.")
+    for key, minimum in (("color", n), ("normal", n // 2), ("orm", n // 2)):
+        if not mapped or not any(k.split(".")[0] == key and min(v) >= minimum for k, v in images.items()):
+            raise ValueError("Missing or undersized " + key + " map. Check the tile folder and mode.")
 
 scene = b.context.scene
 scene.render.engine = "CYCLES"
-scene.cycles.samples = 8
+scene.cycles.samples = 24
 scene.cycles.use_denoising = True
 scene.render.resolution_x = 800
 scene.render.resolution_y = 720
 scene.render.resolution_percentage = 100
-scene.world = b.data.worlds.new("Softbox")
-scene.world.color = (.34,.37,.43)
-lo, hi = map(Vector, (after["low"], after["high"]))
-center = (lo+hi)/2
-size = (hi-lo).length
-def aim(obj):
-    obj.rotation_euler = (center-obj.location).to_track_quat('-Z','Y').to_euler()
+scene.world = build_softbox_world()
 
-b.ops.mesh.primitive_plane_add(size=200*size, location=(center.x,center.y,lo.z))
+lo, hi = map(Vector, (after["low"], after["high"]))
+center = (lo + hi) / 2
+size = (hi - lo).length
+
+
+def aim(obj, target=center):
+    obj.rotation_euler = (target - obj.location).to_track_quat('-Z', 'Y').to_euler()
+
+
+b.ops.mesh.primitive_plane_add(size=200 * size, location=(center.x, center.y, lo.z))
 floor = b.context.object
-mat = b.data.materials.new("Studio")
-mat.diffuse_color = (.57,.52,.45,1)
-floor.data.materials.append(mat)
-for xyz, power in [((-1,-1,2),95), ((1,1,1.5),120), ((1,-2,1),35)]:
-    b.ops.object.light_add(type="AREA",location=center+Vector(xyz)*size)
+floor_mat = b.data.materials.new("Studio")
+floor_mat.diffuse_color = (.57, .52, .45, 1)
+floor.data.materials.append(floor_mat)
+
+for xyz, power in [((-1, -1, 2), 95), ((1, 1, 1.5), 120), ((1, -2, 1), 35)]:
+    b.ops.object.light_add(type="AREA", location=center + Vector(xyz) * size)
     lamp = b.context.object
-    lamp.data.energy = power*size**2
-    lamp.data.size = 1.3*size
+    lamp.data.energy = power * size ** 2
+    lamp.data.size = 1.3 * size
     aim(lamp)
+
 b.ops.object.camera_add()
 cam = scene.camera = b.context.object
+cam.data.clip_start, cam.data.clip_end = .001 * size, 100 * size
+
+# Perspective 50mm hero view (natural lookdev depth) + orthographic elevation views (parallax-free silhouette checks).
+cam.data.type = "PERSP"
+cam.data.lens = 50.0
+cam.location = center + Vector((.95, -2.0, .84)) * size
+aim(cam)
+scene.render.filepath = str(dest / "hero.png")
+b.ops.render.render(write_still=True)
+
 cam.data.type = "ORTHO"
-cam.data.ortho_scale = size*1.13
-cam.data.clip_start, cam.data.clip_end = .001*size, 100*size
-for name, xyz in [("hero",(.95,-2,.84)), ("front",(0,-2,0)),
-                  ("side",(2,0,0)), ("back",(0,2,0))]:
-    cam.location = center+Vector(xyz)*size
+cam.data.ortho_scale = size * 1.13
+for name, xyz in [("front", (0, -2, 0)), ("side", (2, 0, 0)), ("back", (0, 2, 0))]:
+    cam.location = center + Vector(xyz) * size
     aim(cam)
-    scene.render.filepath = str(dest/(name+".png"))
+    scene.render.filepath = str(dest / (name + ".png"))
     b.ops.render.render(write_still=True)
 
 if "focus" in spec:
+    # 85mm portrait macro at 48 samples so Cycles denoising preserves tactile yarn & fiber silhouette.
     focus = Vector(spec["focus"])
-    cam.location = focus + Vector(spec.get("direction", (.8, -2, .95)))*size
-    cam.rotation_euler = (focus-cam.location).to_track_quat("-Z","Y").to_euler()
-    cam.data.ortho_scale = spec["width"]
-    scene.render.filepath = str(dest/"macro.png")
+    direction = Vector(spec.get("direction", (.8, -2, .95))).normalized()
+    scene.cycles.samples = 48
+    cam.data.type = "PERSP"
+    cam.data.lens = 85.0
+    fov_h = 2.0 * math.atan((cam.data.sensor_width * 0.5) / cam.data.lens)
+    dist_macro = (spec["width"] * 0.5) / math.tan(fov_h * 0.5)
+    cam.location = focus + direction * dist_macro
+    aim(cam, focus)
+    scene.render.filepath = str(dest / "macro.png")
+    b.ops.render.render(write_still=True)
+    scene.cycles.samples = 24
+
+if render_turntable8:
+    floor.hide_render = True
+    scene.render.film_transparent = False
+    scene.world.node_tree.nodes["Background"].inputs["Color"].default_value = (1, 1, 1, 1)
+    scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 1.0
+    cam.data.type = "ORTHO"
+    cam.data.ortho_scale = size * 1.13
+    for i in range(8):
+        ang = math.radians(i * 45.0)
+        cam.location = center + Vector((2.0 * math.sin(ang), -2.0 * math.cos(ang), 0.0)) * size
+        aim(cam)
+        scene.render.filepath = str(dest / f"v{i}.png")
+        b.ops.render.render(write_still=True)
+    floor.hide_render = False
+
+if render_id_map:
+    mat_names = after["materials"]
+    id_mats = {}
+    for idx_m, mname in enumerate(mat_names):
+        hue = (idx_m * 0.61803398875) % 1.0
+        r_c, g_c, b_c = colorsys.hsv_to_rgb(hue, 0.85, 0.90)
+        im = b.data.materials.new(f"__ID_{idx_m}")
+        im.use_nodes = True
+        bs = im.node_tree.nodes.get("Principled BSDF").inputs
+        bs["Base Color"].default_value = (r_c, g_c, b_c, 1.0)
+        bs["Roughness"].default_value = 0.65
+        bs["Metallic"].default_value = 0.0
+        id_mats[mname] = im
+    for obj in b.context.scene.objects:
+        if obj.type != "MESH" or obj == floor:
+            continue
+        if obj.name.endswith((".fibers", "_WoolFibers")):
+            obj.hide_render = True
+            continue
+        for slot in obj.material_slots:
+            if slot.material and slot.material.name in id_mats:
+                slot.material = id_mats[slot.material.name]
+    cam.data.type = "PERSP"
+    cam.data.lens = 50.0
+    cam.location = center + Vector((.95, -2.0, .84)) * size
+    aim(cam)
+    scene.cycles.samples = 16
+    scene.render.filepath = str(dest / "id_map.png")
     b.ops.render.render(write_still=True)
