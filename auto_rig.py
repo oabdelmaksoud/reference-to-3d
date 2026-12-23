@@ -214,12 +214,19 @@ def fit_skeleton(
             b_hand = _match_bounds(("mitt", "glove", "hand"))
             b_boot = _match_bounds(("boot", "shoe", "foot", "feet"))
 
+            if b_torso is not None:
+                # Anchor torso depth centerline (cy) to the actual torso rather than overall bbox,
+                # so long back braids, ponytails, backpacks, or capes never pull bones behind the spine.
+                cy = 0.5 * (float(b_torso[0][1]) + float(b_torso[1][1]))
+
             if b_head is not None and b_torso is not None:
                 # Exact collar pivot right inside the head/torso overlap zone (eliminates chin split!)
-                z_neck = float(0.5 * (b_head[0][2] + b_torso[1][2]))
+                # Clamp torso top near head base so tall hoods/collars cannot drag neck into the face.
+                torso_top = min(float(b_torso[1][2]), float(b_head[0][2]) + 0.06 * hz)
+                z_neck = float(0.5 * (float(b_head[0][2]) + torso_top))
                 z_head = min(z_neck + hz * 0.04, float(b_head[0][2]) + 0.18 * float(b_head[1][2] - b_head[0][2]))
-                z_chest = max(z_spine + hz * 0.04, z_neck - hz * 0.065)
-                z_hips = float(b_torso[0][2]) + 0.44 * float(b_torso[1][2] - b_torso[0][2])
+                z_hips = float(b_torso[0][2]) + 0.44 * max(torso_top - float(b_torso[0][2]), 0.15 * hz)
+                z_chest = max(z_hips + hz * 0.10, z_neck - hz * 0.065)
                 z_spine = 0.5 * (z_hips + z_chest)
             elif b_head is not None:
                 z_neck = float(b_head[0][2])
@@ -245,6 +252,21 @@ def fit_skeleton(
                 else:
                     z_wr = z_el - hz * 0.08
                     z_ha = z_wr - hz * 0.04
+            elif b_hand is not None:
+                # Unified coat/torso mesh with separate hands: calibrate full arm chain from chest to hands
+                ha_lo, ha_hi = b_hand
+                z_sh = z_chest
+                z_wr = 0.5 * (float(ha_lo[2]) + float(ha_hi[2]))
+                z_ha = float(ha_lo[2]) + 0.15 * float(ha_hi[2] - ha_lo[2])
+                z_el = 0.5 * (z_sh + z_wr)
+                ha_hw = max(abs(float(ha_lo[0]) - cx), abs(float(ha_hi[0]) - cx))
+                sh_x = min(max(wx * 0.16, ha_hw * 0.42), ha_hw * 0.56)
+                el_x_l = cx - ha_hw * 0.68
+                el_x_r = cx + ha_hw * 0.68
+                wr_x_l = cx - ha_hw * 0.86
+                wr_x_r = cx + ha_hw * 0.86
+                hand_x_l = cx - ha_hw * 0.98
+                hand_x_r = cx + ha_hw * 0.98
 
             if b_boot is not None:
                 z_ankle = max(z0 + hz * 0.04, float(b_boot[1][2]) - hz * 0.025)
@@ -498,6 +520,36 @@ def compute_capsule_skin_weights(
             for bname in ("neck", "head"):
                 if bname in bmap:
                     raw[:, bmap[bname]] *= g_head_z.astype(np.float32)
+
+        # 5. Independent hanging accessories & trailing props (satchels, bags, straps, buttons,
+        #    hair braids, hair bows): isolate strictly to their anchor region (torso or head)
+        #    so swinging arms/legs NEVER grab or warp a nearby bag or braid! Structural body
+        #    and garment parts remain on the unified continuous field W(x, y, z) above.
+        if part_hint:
+            hl = part_hint.lower()
+            torso_acc_keys = (
+                "satchel", "bag", "pouch", "strap", "sling", "backpack", "quiver",
+                "holster", "cape", "cloak", "scarf", "snap", "buckle", "button", "badge",
+            )
+            head_acc_keys = (
+                "braid", "ponytail", "pigtail", "hair", "bow", "ribbon", "scrunchie",
+                "earring", "glasses", "goggles", "beret",
+            )
+            allowed_acc: Optional[Tuple[str, ...]] = None
+            if any(k in hl for k in torso_acc_keys) or ("apron" in hl and "bow" in hl):
+                allowed_acc = ("torso", "head") if any(k in hl for k in ("scarf", "cloak", "cape")) else ("torso",)
+            elif any(k in hl for k in head_acc_keys):
+                allowed_acc = ("head",)
+            if allowed_acc is not None:
+                mask = np.array([reg in allowed_acc for reg in skel.regions], dtype=bool)
+                if mask.any():
+                    # Recompute Gaussian directly on the allowed bone subset so long trailing
+                    # accessories (e.g. waist-length braid or side satchel) never underflow.
+                    sub_d2 = d2_norm[:, mask]
+                    sub_shift = sub_d2 - sub_d2.min(axis=1, keepdims=True)
+                    sub_raw = np.zeros_like(raw)
+                    sub_raw[:, mask] = np.exp(-0.5 * np.minimum(sub_shift, 80.0)).astype(np.float32)
+                    raw = sub_raw
 
     elif skel.category == "avian" and part_hint:
         # Avian separate floating oval wings/cheeks benefit from clean semantic isolation
@@ -1049,6 +1101,11 @@ def render_pose_preview_sheet(
     return out_p
 
 
+def _is_fiber_object(name: str) -> bool:
+    nl = name.lower()
+    return any(tok in nl for tok in (".fibers", "wool_fibers", "woolfibers", "_fibers"))
+
+
 def audit_rig_deformation(
     arm_obj: Any,
     mesh_objs: Sequence[Any],
@@ -1058,7 +1115,7 @@ def audit_rig_deformation(
     import bpy
 
     scene = bpy.context.scene
-    primary = [o for o in mesh_objs if o.type == "MESH" and ".fibers" not in o.name.lower()]
+    primary = [o for o in mesh_objs if o.type == "MESH" and not _is_fiber_object(o.name)]
     if not primary:
         primary = [o for o in mesh_objs if o.type == "MESH"]
 
@@ -1260,7 +1317,7 @@ def export_standard_deliverables(
     bpy.context.view_layer.update()
 
     for o in list(scene.objects):
-        if o.type == "MESH" and (".fibers" in o.name.lower() or "wool_fibers" in o.name.lower()):
+        if o.type == "MESH" and _is_fiber_object(o.name):
             bpy.data.objects.remove(o, do_unlink=True)
 
     rt_meshes = [o for o in scene.objects if o.type == "MESH"]

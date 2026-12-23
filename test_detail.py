@@ -699,6 +699,28 @@ link x.Color -> out.Surface
         self.assertLess(float(np.abs(wa - wb).max()), 0.05,
                         f"1mm displacement caused skin-weight cliff: max diff={float(np.abs(wa - wb).max()):.4f}")
 
+        # 5. Automatic hanging-accessory weight isolation (satchel/bag -> torso only; braid/bow -> head only)
+        arm_cols = [i for i, r in enumerate(skel_pb.regions) if r.startswith("arm_")]
+        leg_cols = [i for i, r in enumerate(skel_pb.regions) if r.startswith("leg_")]
+        torso_cols = [i for i, r in enumerate(skel_pb.regions) if r == "torso"]
+        head_cols = [i for i, r in enumerate(skel_pb.regions) if r == "head"]
+        under_arm_pt = np.array([[-0.18, -0.06, 0.36], [-0.15, 0.14, 0.34]])
+        w_satchel = auto_rig.compute_capsule_skin_weights(
+            under_arm_pt, skel_pb, part_hint="10_Leather_Satchel_And_Strap"
+        )
+        self.assertAlmostEqual(float(w_satchel[:, arm_cols + leg_cols].max()), 0.0, places=6)
+        self.assertTrue(np.allclose(w_satchel[:, torso_cols].sum(axis=1), 1.0, atol=1e-5))
+        w_braid = auto_rig.compute_capsule_skin_weights(
+            under_arm_pt, skel_pb, part_hint="06_Hair_Back_Braid"
+        )
+        self.assertAlmostEqual(float(w_braid[:, arm_cols + leg_cols].max()), 0.0, places=6)
+        self.assertTrue(np.allclose(w_braid[:, head_cols].sum(axis=1), 1.0, atol=1e-5))
+        # Waist-tied apron bow must remain torso-anchored (not misclassified as a hair bow)
+        w_apron_bow = auto_rig.compute_capsule_skin_weights(
+            under_arm_pt, skel_pb, part_hint="Basil_ApronTieBow"
+        )
+        self.assertTrue(np.allclose(w_apron_bow[:, torso_cols].sum(axis=1), 1.0, atol=1e-5))
+
 
 if __name__ == "__main__":
     unittest.main()
