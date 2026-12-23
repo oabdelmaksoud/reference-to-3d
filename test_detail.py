@@ -889,6 +889,47 @@ link x.Color -> out.Surface
         grounded = auto_rig.apply_foot_grounding_ik(skel, raw_kf, frame_end=24, floor_z=0.0)
         self.assertGreater(grounded["hips"][0][1][2], -0.08)
 
+    def test_character_axes_map_to_bone_axes(self):
+        import auto_rig
+
+        def rot(axis, deg):
+            c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+            i, j = [(1, 2), (2, 0), (0, 1)][axis]
+            m = np.eye(3)
+            m[i, i] = m[j, j] = c
+            m[i, j], m[j, i] = -s, s
+            return m
+
+        angles = (20.0, -35.0, 300.0)
+        want = rot(2, angles[2]) @ rot(1, angles[1]) @ rot(0, angles[0])
+        for tail in ((0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0)):
+            frame = auto_rig.bone_rest_frame((0, 0, 0), tail)
+            self.assertAlmostEqual(float(np.linalg.det(frame)), 1.0, places=9)
+            order, axes, signs = auto_rig.character_axis_map(frame)
+            local = auto_rig.to_bone_euler(angles, axes, signs)
+            basis = np.eye(3)
+            for name in order:
+                k = "XYZ".index(name)
+                basis = rot(k, local[k]) @ basis
+            np.testing.assert_allclose(frame @ basis @ frame.T, want, atol=1e-9)
+        # Yaw keeps its full turn instead of wrapping at 180 degrees.
+        order, axes, signs = auto_rig.character_axis_map(auto_rig.bone_rest_frame((0, 0, 0), (0, 0, 1)))
+        self.assertEqual(auto_rig.to_bone_euler((0.0, 0.0, 360.0), axes, signs), (0.0, 360.0, 0.0))
+
+    def test_nearest_within_matches_brute_force(self):
+        import auto_rig
+
+        rng = np.random.default_rng(5)
+        a, b = rng.uniform(-0.05, 0.05, (700, 3)), rng.uniform(-0.05, 0.05, (900, 3))
+        radius = 0.006
+        dist, idx = auto_rig.nearest_within(a, b, radius)
+        full = np.linalg.norm(a[:, None] - b[None], axis=2)
+        hit = full.min(axis=1) <= radius
+        self.assertTrue(0 < hit.sum() < len(a))
+        np.testing.assert_array_equal(np.isfinite(dist), hit)
+        np.testing.assert_allclose(dist[hit], full.min(axis=1)[hit], atol=1e-12)
+        np.testing.assert_array_equal(idx[hit], full.argmin(axis=1)[hit])
+
     def test_phase1_secondary_spring_and_physics_qa(self):
         import auto_rig
 

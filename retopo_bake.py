@@ -28,7 +28,10 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:  # Official Blender builds do not include Pillow; only the GLB optimizer needs it.
+    Image = None
 
 GLB_MAGIC = b"glTF"
 CHUNK_JSON = 0x4E4F534A
@@ -164,6 +167,11 @@ def optimize_glb_realtime(
     fmt = image_format.lower()
     if fmt not in ("webp", "jpeg", "png"):
         raise ValueError(f"image_format must be 'webp', 'jpeg', or 'png', got {image_format}")
+    if Image is None:
+        raise RuntimeError(
+            "Pillow is not available in this Python. Run the optimizer with your system Python instead: "
+            "python3 retopo_bake.py optimize input.glb output.glb"
+        )
 
     src = Path(in_glb)
     dst = Path(out_glb)

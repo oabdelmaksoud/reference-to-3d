@@ -780,10 +780,71 @@ def solve_two_bone_ik(
     return math.degrees(thigh_pitch), math.degrees(shin_pitch)
 
 
-def _rot_x(deg: float) -> np.ndarray:
-    r = math.radians(deg)
-    c, s = math.cos(r), math.sin(r)
-    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+def _rot_xyz(deg: Sequence[float]) -> np.ndarray:
+    """Return the matrix for Blender XYZ Euler angles in degrees (X is applied first)."""
+    (cx, cy, cz), (sx, sy, sz) = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
+    ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
+    rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
+    return rz @ ry @ rx
+
+
+# Bones whose clip rotations are written in character axes: X = pitch forward,
+# Y = roll about the front/back axis, Z = yaw about vertical. All other bones
+# use bone-local angles (local +X swings the bone tip forward).
+_UPRIGHT_CHARACTER_BONES = frozenset({
+    "root", "body", "hips", "spine", "chest", "neck", "head", "ear_L", "ear_R", "tail",
+    "wing_upper_L", "wing_upper_R", "wing_tip_L", "wing_tip_R",
+})
+
+
+def uses_character_axes(category: str, bone_name: str) -> bool:
+    """Return True if this bone's clip rotations are written in character axes."""
+    # Quadruped spines lie along Y, so their clips were written for bone-local axes.
+    return category != "quadruped" and bone_name in _UPRIGHT_CHARACTER_BONES
+
+
+def bone_rest_frame(head: Sequence[float], tail: Sequence[float]) -> np.ndarray:
+    """Return the 3x3 rest matrix (columns = local X, Y, Z) that the rig builder gives a bone."""
+    y = np.asarray(tail, dtype=np.float64) - np.asarray(head, dtype=np.float64)
+    length = float(np.linalg.norm(y))
+    y = y / length if length >= 1e-4 else np.array([0.0, 0.0, 1.0])
+    front = np.array([0.0, -1.0, 0.0])
+    toward = front if abs(float(y @ front)) < 0.95 else np.array([0.0, 0.0, 1.0])
+    z = toward - y * float(toward @ y)
+    z /= np.linalg.norm(z)
+    return np.column_stack([np.cross(y, z), y, z])
+
+
+def character_axis_map(frame: np.ndarray) -> Tuple[str, Tuple[int, ...], Tuple[float, ...]]:
+    """Match character X/Y/Z to the nearest bone axes.
+
+    Returns the Blender rotation order plus, for each character axis, the bone
+    axis index and sign. Remapping angles (rather than converting matrices)
+    keeps full turns such as 0 to 360 degrees intact.
+    """
+    m = np.asarray(frame, dtype=np.float64)
+    y_world = int(np.argmax(np.abs(m[:, 1])))
+    z_score = np.abs(m[:, 2])
+    z_score[y_world] = -1.0
+    z_world = int(np.argmax(z_score))
+    snapped = np.zeros((3, 3))
+    snapped[y_world, 1] = math.copysign(1.0, m[y_world, 1])
+    snapped[z_world, 2] = math.copysign(1.0, m[z_world, 2])
+    snapped[:, 0] = np.cross(snapped[:, 1], snapped[:, 2])
+    axes = tuple(int(np.argmax(np.abs(snapped[i]))) for i in range(3))
+    signs = tuple(float(snapped[i, axes[i]]) for i in range(3))
+    return "".join("XYZ"[a] for a in axes), axes, signs
+
+
+def to_bone_euler(
+    rot: Sequence[float], axes: Sequence[int], signs: Sequence[float]
+) -> Tuple[float, float, float]:
+    """Move character-axis angles onto the bone axes found by :func:`character_axis_map`."""
+    out = [0.0, 0.0, 0.0]
+    for angle, axis, sign in zip(rot, axes, signs):
+        out[axis] = float(angle) * sign
+    return out[0], out[1], out[2]
 
 
 def apply_foot_grounding_ik(
@@ -837,20 +898,24 @@ def apply_foot_grounding_ik(
         lst.append((fr, loc, rot))
         lst.sort(key=lambda item: item[0])
 
-    def _eval_foot_z(side: str, hip_dz: float, hip_rx: float, th_rx: float, sh_rx: float) -> Tuple[np.ndarray, np.ndarray]:
-        ih = bmap["hips"]
-        it = bmap[f"thigh_{side}"]
-        is_ = bmap[f"shin_{side}"]
-        if_ = bmap[f"foot_{side}"]
-        hip_pos = skel.heads[ih] + np.array([0.0, 0.0, hip_dz])
-        r_hip = _rot_x(hip_rx)
-        th_head = hip_pos + r_hip @ (skel.heads[it] - skel.heads[ih])
-        r_th = r_hip @ _rot_x(th_rx)
-        sh_head = th_head + r_th @ (skel.heads[is_] - skel.heads[it])
-        r_sh = r_th @ _rot_x(sh_rx)
-        ft_head = sh_head + r_sh @ (skel.heads[if_] - skel.heads[is_])
-        ft_tail = sh_head + r_sh @ (skel.tails[if_] - skel.heads[is_])
-        return ft_head, ft_tail
+    rest_frames = {b: bone_rest_frame(skel.heads[bmap[b]], skel.tails[bmap[b]]) for b in req}
+
+    def _eval_foot_z(
+        side: str, hip_dz: float, h_rot: Sequence[float], th_rot: Sequence[float], sh_rot: Sequence[float],
+        ft_rot: Sequence[float],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Forward kinematics matching the baked rig: hips in character axes, legs bone-local."""
+        chain = [f"thigh_{side}", f"shin_{side}", f"foot_{side}"]
+        parent_head = skel.heads[bmap["hips"]]
+        pos = parent_head + np.array([0.0, 0.0, hip_dz])
+        turn = _rot_xyz(h_rot)
+        for bname, rot in zip(chain, (th_rot, sh_rot, ft_rot)):
+            head = skel.heads[bmap[bname]]
+            pos = pos + turn @ (head - parent_head)
+            frame = rest_frames[bname]
+            turn = turn @ frame @ _rot_xyz(rot) @ frame.T
+            parent_head = head
+        return pos, pos + turn @ (skel.tails[bmap[chain[-1]]] - parent_head)
 
     for fr in frames:
         h_loc, h_rot = _get("hips", fr)
@@ -858,9 +923,11 @@ def apply_foot_grounding_ik(
         shL_loc, shL_rot = _get("shin_L", fr)
         thR_loc, thR_rot = _get("thigh_R", fr)
         shR_loc, shR_rot = _get("shin_R", fr)
+        ftL_rot = _get("foot_L", fr)[1]
+        ftR_rot = _get("foot_R", fr)[1]
 
-        fLh, fLt = _eval_foot_z("L", h_loc[2], h_rot[0], thL_rot[0], shL_rot[0])
-        fRh, fRt = _eval_foot_z("R", h_loc[2], h_rot[0], thR_rot[0], shR_rot[0])
+        fLh, fLt = _eval_foot_z("L", h_loc[2], h_rot, thL_rot, shL_rot, ftL_rot)
+        fRh, fRt = _eval_foot_z("R", h_loc[2], h_rot, thR_rot, shR_rot, ftR_rot)
         min_z = min(float(fLh[2]), float(fLt[2]), float(fRh[2]), float(fRt[2]))
 
         if min_z < fz - 1e-4:
@@ -868,11 +935,11 @@ def apply_foot_grounding_ik(
             new_h_loc = (h_loc[0], h_loc[1], h_loc[2] + lift)
             _set("hips", fr, new_h_loc, h_rot)
             # If one leg was raised and the other still dips slightly after torso pitch, refine via 2-bone IK
-            for side, (th_loc, th_rot), (sh_loc, sh_rot) in (
-                ("L", (thL_loc, thL_rot), (shL_loc, shL_rot)),
-                ("R", (thR_loc, thR_rot), (shR_loc, shR_rot)),
+            for side, (th_loc, th_rot), (sh_loc, sh_rot), ft_rot in (
+                ("L", (thL_loc, thL_rot), (shL_loc, shL_rot), ftL_rot),
+                ("R", (thR_loc, thR_rot), (shR_loc, shR_rot), ftR_rot),
             ):
-                fh, ft = _eval_foot_z(side, new_h_loc[2], h_rot[0], th_rot[0], sh_rot[0])
+                fh, ft = _eval_foot_z(side, new_h_loc[2], h_rot, th_rot, sh_rot, ft_rot)
                 low_pt = fh if fh[2] <= ft[2] else ft
                 if low_pt[2] < fz - 1e-4:
                     tgt = fh.copy()
@@ -981,11 +1048,11 @@ def add_secondary_spring_motion(
         updated = []
         for fr, loc, rot in out[bname]:
             idx = int(fr) % frame_end
-            updated.append((
-                fr,
-                loc,
-                (rot[0] + g_pitch * float(spring_pitch[idx]), rot[1], rot[2] + g_sway * float(spring_sway[idx])),
-            ))
+            pitch = rot[0] + g_pitch * float(spring_pitch[idx])
+            sway = g_sway * float(spring_sway[idx])
+            # Upright ears sway by leaning sideways (roll); tails sway by turning (yaw).
+            swayed = (pitch, rot[1] - sway, rot[2]) if bname.startswith("ear_") else (pitch, rot[1], rot[2] + sway)
+            updated.append((fr, loc, swayed))
         out[bname] = updated
     return out
 
@@ -1000,6 +1067,9 @@ def generate_clip_keyframes(
     secondary_physics: bool = False,
 ) -> Tuple[int, Dict[str, List[Tuple[int, Tuple[float, float, float], Tuple[float, float, float]]]]]:
     """Generate procedural looping/action keyframes ``{bone_name: [(frame, loc_delta, rot_euler_deg), ...]}``.
+
+    ``loc_delta`` is in armature space (Z up, metres). ``rot_euler_deg`` is in
+    character axes where :func:`uses_character_axes` is true, else bone-local.
 
     Returns:
         (frame_end, keyframes_by_bone)
@@ -1238,10 +1308,12 @@ def _generate_raw_clip_keyframes(
             for f in (0, 6, 12, 18, 24):
                 s = math.sin(2.0 * math.pi * f / end)
                 add("hips", f, loc=(0.0, 0.0, max(0.0, s) * 0.055), rot=(-4.0 * s, 0.0, 0.0))
-                add("wing_upper_L", f, rot=(0.0, -48.0 * s - 12.0, 0.0))
-                add("wing_tip_L",   f, rot=(0.0, -24.0 * s, 0.0))
-                add("wing_upper_R", f, rot=(0.0, 48.0 * s + 12.0, 0.0))
-                add("wing_tip_R",   f, rot=(0.0, 24.0 * s, 0.0))
+                # 0 at the bottom of the stroke, so wings never swing inward through the body.
+                lift = 0.5 + 0.5 * s
+                add("wing_upper_L", f, rot=(0.0, -60.0 * lift, 0.0))
+                add("wing_tip_L",   f, rot=(0.0, -24.0 * lift, 0.0))
+                add("wing_upper_R", f, rot=(0.0, 60.0 * lift, 0.0))
+                add("wing_tip_R",   f, rot=(0.0, 24.0 * lift, 0.0))
             return end, kf
 
     else:  # prop
@@ -1264,6 +1336,49 @@ def _generate_raw_clip_keyframes(
             return end, kf
 
     return 24, kf
+
+
+def _action_fcurves(action: Any) -> List[Any]:
+    """List an action's F-curves on Blender 4.x and on 5.x, where ``Action.fcurves`` was removed."""
+    if hasattr(action, "fcurves"):
+        return list(action.fcurves)
+    return [
+        fcu for layer in action.layers for strip in layer.strips
+        for bag in strip.channelbags for fcu in bag.fcurves
+    ]
+
+
+def _reset_pose(arm_obj: Any) -> None:
+    """Return every pose bone to rest; clearing the action alone keeps the last pose."""
+    for pb in arm_obj.pose.bones:
+        pb.location = (0.0, 0.0, 0.0)
+        pb.rotation_euler = (0.0, 0.0, 0.0)
+
+
+def _set_rotation_orders(arm_obj: Any, category: str) -> None:
+    """Fix each bone's rotation order once: it belongs to the bone, so all clips share it."""
+    for pb in arm_obj.pose.bones:
+        pb.rotation_mode = (
+            character_axis_map(np.array(pb.bone.matrix_local.to_3x3()))[0]
+            if uses_character_axes(category, pb.name) else "XYZ"
+        )
+
+
+def _key_bone(pb: Any, keys: Sequence[Tuple[int, Any, Any]], category: str) -> None:
+    """Convert authored keys to the bone's local axes and insert them."""
+    from mathutils import Vector
+
+    rest = pb.bone.matrix_local.to_3x3()
+    to_local = rest.inverted()
+    axis_map = None
+    if uses_character_axes(category, pb.name):
+        axis_map = character_axis_map(np.array(rest))[1:]
+    for fr, loc, rot_deg in keys:
+        angles = to_bone_euler(rot_deg, *axis_map) if axis_map else rot_deg
+        pb.location = to_local @ Vector(loc)
+        pb.rotation_euler = tuple(math.radians(a) for a in angles)
+        pb.keyframe_insert(data_path="location", frame=fr)
+        pb.keyframe_insert(data_path="rotation_euler", frame=fr)
 
 
 def build_rig_and_animations_in_blender(
@@ -1327,7 +1442,7 @@ def build_rig_and_animations_in_blender(
         eb.tail = Vector(skel.tails[i].tolist())
         if (eb.tail - eb.head).length < 1e-4:
             eb.tail = eb.head + Vector((0.0, 0.0, 0.02))
-        # Canonical world-aligned roll: local +Z faces world FRONT (-Y) so local +X is always pure forward pitch!
+        # Canonical world-aligned roll: local +Z faces world FRONT (-Y) so local +X swings the bone tip forward.
         bvec = (eb.tail - eb.head).normalized()
         if abs(bvec.dot(Vector((0.0, -1.0, 0.0)))) < 0.95:
             eb.align_roll(Vector((0.0, -1.0, 0.0)))
@@ -1375,6 +1490,7 @@ def build_rig_and_animations_in_blender(
     scene.render.fps = int(fps)
     arm_obj.animation_data_create()
     created_clips: List[str] = []
+    _set_rotation_orders(arm_obj, skel.category)
 
     for clip_name in clip_list:
         frame_end, keyframes = generate_clip_keyframes(
@@ -1388,25 +1504,15 @@ def build_rig_and_animations_in_blender(
         action = bpy.data.actions.new(name=clip_name)
         arm_obj.animation_data.action = action
 
-        # Reset all pose bones before keyframing
-        for pb in arm_obj.pose.bones:
-            pb.rotation_mode = "XYZ"
-            pb.location = (0.0, 0.0, 0.0)
-            pb.rotation_euler = (0.0, 0.0, 0.0)
+        _reset_pose(arm_obj)
 
         for bname, keys in keyframes.items():
             pb = arm_obj.pose.bones.get(bname)
-            if pb is None:
-                continue
-            pb.rotation_mode = "XYZ"
-            for fr, loc, rot_deg in keys:
-                pb.location = loc
-                pb.rotation_euler = tuple(math.radians(a) for a in rot_deg)
-                pb.keyframe_insert(data_path="location", frame=fr)
-                pb.keyframe_insert(data_path="rotation_euler", frame=fr)
+            if pb is not None:
+                _key_bone(pb, keys, skel.category)
 
         # Smooth sinusoidal/cubic easing for organic motion
-        for fcu in action.fcurves:
+        for fcu in _action_fcurves(action):
             for kp in fcu.keyframe_points:
                 kp.interpolation = "BEZIER"
 
@@ -1437,7 +1543,7 @@ def render_pose_preview_sheet(
     """Render a balanced-exposure Filmic multi-panel HD pose sheet covering ALL clips."""
     import bpy
     from mathutils import Vector
-    from PIL import Image, ImageDraw
+    from blender_images import set_render_label, stitch_horizontal
 
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
@@ -1478,6 +1584,7 @@ def render_pose_preview_sheet(
             tr.mute = True
         ad.action = None
     scene.frame_set(0)
+    _reset_pose(arm_obj)
     bpy.context.view_layer.update()
 
     corners = []
@@ -1525,13 +1632,15 @@ def render_pose_preview_sheet(
             sample_fr = max(1, int(round(fr_end * 0.39)))
         else:
             sample_fr = max(1, fr_end // 4)
+        _reset_pose(arm_obj)
         scene.frame_set(sample_fr)
         bpy.context.view_layer.update()
         tmp_img = out_p.parent / f"_pose_{cname}.png"
         scene.render.filepath = str(tmp_img)
+        set_render_label(scene, f"{cname.upper()}  (f{sample_fr})")
         bpy.ops.render.render(write_still=True)
-        panels.append((f"{cname.upper()}  (f{sample_fr})", Image.open(tmp_img).convert("RGB")))
-        tmp_img.unlink(missing_ok=True)
+        panels.append(tmp_img)
+    set_render_label(scene, None)
 
     if ad is not None:
         ad.action = None
@@ -1540,23 +1649,54 @@ def render_pose_preview_sheet(
 
     if not panels:
         return out_p
-    pw, ph = panels[0][1].size
-    header = 38
-    strip = Image.new("RGB", (pw * len(panels), ph + header), (28, 30, 34))
-    draw = ImageDraw.Draw(strip)
-    for i, (lbl, im) in enumerate(panels):
-        x0 = i * pw
-        draw.text((x0 + 16, 12), lbl, fill=(244, 240, 234))
-        strip.paste(im, (x0, header))
-        if i > 0:
-            draw.line([(x0, 0), (x0, ph + header)], fill=(55, 58, 64), width=2)
-    strip.save(out_p)
+    stitch_horizontal(panels, out_p)
+    for panel in panels:
+        panel.unlink(missing_ok=True)
     return out_p
+
+
+# Vertices of different parts closer than this at rest count as one seam.
+SEAM_PAIR_RADIUS_M = 0.0035
 
 
 def _is_fiber_object(name: str) -> bool:
     nl = name.lower()
     return any(tok in nl for tok in (".fibers", "wool_fibers", "woolfibers", "_fibers"))
+
+
+def nearest_within(points: np.ndarray, targets: np.ndarray, radius: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Find each point's nearest target no farther than ``radius``.
+
+    Returns ``(distances, indices)``. Points without a match get ``inf`` and
+    ``-1``. Targets are binned into radius-sized cells, so only the 27 cells
+    around each point are searched.
+    """
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    t = np.asarray(targets, dtype=np.float64).reshape(-1, 3)
+    best = np.full(len(p), np.inf)
+    best_idx = np.full(len(p), -1, dtype=np.int64)
+    if not len(p) or not len(t):
+        return best, best_idx
+    origin = np.minimum(p.min(axis=0), t.min(axis=0)) - 2.0 * radius
+    p_cell = np.floor((p - origin) / radius).astype(np.int64)
+    t_cell = np.floor((t - origin) / radius).astype(np.int64)
+    dims = np.maximum(p_cell.max(axis=0), t_cell.max(axis=0)) + 2
+    stride = np.array([dims[1] * dims[2], dims[2], 1], dtype=np.int64)
+    t_key = t_cell @ stride
+    by_cell = np.argsort(t_key, kind="stable")
+    t_key = t_key[by_cell]
+    for shift in np.ndindex(3, 3, 3):
+        key = (p_cell + np.array(shift) - 1) @ stride
+        first = np.searchsorted(t_key, key, side="left")
+        last = np.searchsorted(t_key, key, side="right")
+        for offset in range(int((last - first).max())):
+            rows = np.flatnonzero(first + offset < last)
+            cand = by_cell[first[rows] + offset]
+            dist = np.linalg.norm(p[rows] - t[cand], axis=1)
+            closer = (dist <= radius) & (dist < best[rows])
+            best[rows[closer]] = dist[closer]
+            best_idx[rows[closer]] = cand[closer]
+    return best, best_idx
 
 
 def audit_pose_physics(
@@ -1679,39 +1819,34 @@ def audit_rig_deformation(
         return verts_map, elens
 
     scene.frame_set(0)
+    _reset_pose(arm_obj)
     bpy.context.view_layer.update()
     rest_verts, rest_elens = _eval_verts_and_edges()
 
     # Discover actual touching inter-part seam vertex pairs at rest (< 3 mm)
     seam_pairs: List[Tuple[str, np.ndarray, str, np.ndarray, np.ndarray]] = []
     names_p = list(rest_verts.keys())
-    try:
-        from scipy.spatial import cKDTree
-        for i in range(len(names_p)):
-            na = names_p[i]
-            va = rest_verts[na]
-            step_a = max(1, len(va) // 6000)
-            idx_a_sub = np.arange(0, len(va), step_a, dtype=np.int32)
-            lo_a, hi_a = va.min(axis=0), va.max(axis=0)
-            for j in range(i + 1, len(names_p)):
-                nb = names_p[j]
-                vb = rest_verts[nb]
-                lo_b, hi_b = vb.min(axis=0), vb.max(axis=0)
-                if np.any(lo_a > hi_b + 0.005) or np.any(lo_b > hi_a + 0.005):
-                    continue
-                tree = cKDTree(vb)
-                dists, idx_b = tree.query(va[idx_a_sub], distance_upper_bound=0.0035)
-                hit = np.isfinite(dists)
-                if hit.sum() >= 8:
-                    seam_pairs.append((na, idx_a_sub[hit], nb, idx_b[hit].astype(np.int32), dists[hit]))
-    except Exception:
-        pass
+    for i, na in enumerate(names_p):
+        va = rest_verts[na]
+        step_a = max(1, len(va) // 6000)
+        idx_a_sub = np.arange(0, len(va), step_a, dtype=np.int32)
+        lo_a, hi_a = va.min(axis=0), va.max(axis=0)
+        for nb in names_p[i + 1:]:
+            vb = rest_verts[nb]
+            lo_b, hi_b = vb.min(axis=0), vb.max(axis=0)
+            if np.any(lo_a > hi_b + 0.005) or np.any(lo_b > hi_a + 0.005):
+                continue
+            dists, idx_b = nearest_within(va[idx_a_sub], vb, SEAM_PAIR_RADIUS_M)
+            hit = np.isfinite(dists)
+            if hit.sum() >= 8:
+                seam_pairs.append((na, idx_a_sub[hit], nb, idx_b[hit].astype(np.int32), dists[hit]))
 
-    max_p95_crack_mm = 0.0
+    # None means that no touching parts were found, so there was no seam to measure.
+    max_p95_crack_mm: Optional[float] = None
     p99_stretch = 1.0
     max_floor_pen_mm = 0.0
     total_col_verts = 0
-    clip_metrics: Dict[str, Dict[str, float]] = {}
+    clip_metrics: Dict[str, Dict[str, Any]] = {}
     rest_floor_z = min((float(v[:, 2].min()) for v in rest_verts.values() if len(v) > 0), default=0.0)
 
     for cname in clips:
@@ -1721,6 +1856,7 @@ def audit_rig_deformation(
         ad.action = act
         fr_end = int(act.frame_range[1])
         peak_f = max(1, fr_end // 2) if cname == "jump" else (max(1, int(round(fr_end * 0.39))) if cname == "wave" else max(1, fr_end // 4))
+        _reset_pose(arm_obj)
         scene.frame_set(peak_f)
         bpy.context.view_layer.update()
         pose_verts, pose_elens = _eval_verts_and_edges()
@@ -1744,16 +1880,17 @@ def audit_rig_deformation(
             p95_cr = float(np.percentile(all_cr, 95.0))
             max_cr = float(all_cr.max())
         else:
-            p95_cr, max_cr = 0.0, 0.0
-        max_p95_crack_mm = max(max_p95_crack_mm, p95_cr)
+            p95_cr, max_cr = None, None
+        if p95_cr is not None:
+            max_p95_crack_mm = max(max_p95_crack_mm or 0.0, p95_cr)
         phys = audit_pose_physics(rest_verts, pose_verts, floor_z=rest_floor_z)
         max_floor_pen_mm = max(max_floor_pen_mm, float(phys["max_floor_penetration_mm"]))
         total_col_verts += int(phys["collision_vertex_count"])
         clip_metrics[cname] = {
             "peak_frame": int(peak_f),
             "p99_edge_stretch": round(c_stretch, 4),
-            "p95_seam_crack_mm": round(p95_cr, 2),
-            "max_seam_crack_mm": round(max_cr, 2),
+            "p95_seam_crack_mm": None if p95_cr is None else round(p95_cr, 2),
+            "max_seam_crack_mm": None if max_cr is None else round(max_cr, 2),
             "floor_penetration_mm": phys["max_floor_penetration_mm"],
             "collision_vertex_count": phys["collision_vertex_count"],
         }
@@ -1762,6 +1899,7 @@ def audit_rig_deformation(
         ad.action = None
         for tr in ad.nla_tracks:
             tr.mute = False
+    _reset_pose(arm_obj)
     scene.frame_set(0)
     bpy.context.view_layer.update()
 
@@ -1773,7 +1911,7 @@ def audit_rig_deformation(
         "dual_quaternion_enabled": dq_ok,
         "paired_seam_groups": len(seam_pairs),
         "max_p99_edge_stretch": round(p99_stretch, 4),
-        "max_p95_seam_crack_mm": round(max_p95_crack_mm, 2),
+        "max_p95_seam_crack_mm": None if max_p95_crack_mm is None else round(max_p95_crack_mm, 2),
         "max_floor_penetration_mm": round(max_floor_pen_mm, 2),
         "total_collision_vertices": int(total_col_verts),
         "clips": clip_metrics,
@@ -1807,7 +1945,7 @@ def export_standard_deliverables(
       7. ``README.txt`` + ``<stem>_deliverables.zip`` — Complete downloadable bundle
     """
     import bpy
-    from PIL import Image, ImageDraw
+    from blender_images import set_render_label
 
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
@@ -1907,6 +2045,7 @@ def export_standard_deliverables(
         export_cameras=False,
         export_lights=False,
     )
+    realtime_optimization = "not requested"
     if optimize_realtime and rt_glb.exists():
         try:
             import retopo_bake
@@ -1914,10 +2053,13 @@ def export_standard_deliverables(
             retopo_bake.optimize_glb_realtime(rt_glb, opt_tmp, max_dim=2048, image_format="webp", quality=86)
             if opt_tmp.exists() and opt_tmp.stat().st_size < rt_glb.stat().st_size:
                 opt_tmp.replace(rt_glb)
+                realtime_optimization = "applied"
             else:
                 opt_tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
+                realtime_optimization = "kept original (WebP was not smaller)"
+        except Exception as exc:
+            realtime_optimization = f"failed: {exc}"
+            print(f"WARNING: realtime GLB was not optimized: {exc}", file=sys.stderr)
 
     # 5. Render smooth H.264 Animated Motion Reel looping ALL clips (using realtime scene + balanced lighting)
     reel_created = False
@@ -1943,17 +2085,15 @@ def export_standard_deliverables(
             loops = 2 if cname in ("walk", "run", "waddle", "trot", "gallop", "flap") else 1
             for lp in range(loops):
                 for raw_f in range(0, cend, step):
+                    _reset_pose(arm_obj)
                     scene.frame_set(raw_f)
                     bpy.context.view_layer.update()
                     fp = reel_dir / f"frame_{f_idx:04d}.png"
                     scene.render.filepath = str(fp)
+                    set_render_label(scene, f"{stem}  |  {cname.upper()}")
                     bpy.ops.render.render(write_still=True)
-                    im = Image.open(fp).convert("RGB")
-                    dr = ImageDraw.Draw(im)
-                    dr.rectangle([(12, 12), (240, 40)], fill=(26, 28, 32))
-                    dr.text((22, 20), f"{stem}  |  {cname.upper()}", fill=(244, 240, 234))
-                    im.save(fp)
                     f_idx += 1
+        set_render_label(scene, None)
         if f_idx > 0:
             subprocess.run(
                 [
@@ -1988,16 +2128,22 @@ def export_standard_deliverables(
         "clips": list(clips),
         "fps": int(fps),
         "deformation_qa": qa,
+        "realtime_optimization": realtime_optimization,
         "deliverables": files_meta,
     }
     report_p.write_text(json.dumps(summary, indent=2))
 
+    crack = qa["max_p95_seam_crack_mm"]
+    seam_text = (
+        "inter-part seams not measured (no touching parts found)" if crack is None
+        else f"p95 inter-part seam crack = {crack} mm ({qa['paired_seam_groups']} seam pairs)"
+    )
     readme_lines = [
         f"{stem} — Standard Auto-Rig & Animate Deliverable Bundle",
         "=" * 60,
         f"Category : {skel.category} ({len(skel.bone_names)} bones, Dual-Quaternion skinning)",
         f"Clips    : {', '.join(clips)} @ {fps} fps",
-        f"Deformation QA: p99 edge stretch = {qa['max_p99_edge_stretch']}x, p95 inter-part seam crack = {qa['max_p95_seam_crack_mm']} mm ({qa['paired_seam_groups']} seam pairs)",
+        f"Deformation QA: p99 edge stretch = {qa['max_p99_edge_stretch']}x, {seam_text}",
         "",
         "Included files:",
         f"  1. {hero_glb.name} — Hero full-detail rigged & animated GLB",

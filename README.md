@@ -70,7 +70,7 @@
 
 ## Quick Start
 
-**Requirements**: Blender 4.0–5.3, Python 3.11+, `numpy`, and `pillow`. Optional: `ffmpeg` (for H.264 MP4 animation reels) and `scipy` (accelerates `cKDTree` queries; pure-NumPy fallback is built in).
+**Requirements**: Blender 4.0–5.3, Python 3.11+, `numpy`, and `pillow`. Optional: `ffmpeg` (for H.264 MP4 animation reels) and `scipy` (accelerates `cKDTree` queries; pure-NumPy fallback is built in). `requirements.txt` installs into your system Python; scripts run inside Blender do not need Pillow, except `--optimize-realtime`. Without Pillow in Blender's own Python, that flag leaves the realtime GLB unchanged and says so in the report; run step 7 on the file instead.
 
 ```sh
 # 1. Install as a coding-agent skill (or clone standalone)
@@ -163,7 +163,7 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 3. `<stem>_rigged.blend` — Editable Blender master scene (Dual-Quaternion armature + named NLA tracks)
 4. `<stem>_all_poses_hd.png` — Balanced AgX (with Filmic fallback) Cycles HD pose contact sheet covering all generated clips
 5. `<stem>_animation_reel.mp4` — H.264 looping showcase video across all clips (requires `ffmpeg`; pass `--no-reel` to skip)
-6. `<stem>_rig_report.json` — Rig metadata, paired-seam deformation QA (`p95_seam_crack_mm`, `p99_edge_stretch`), and pose physics QA (`max_floor_penetration_mm`, `total_collision_vertices`)
+6. `<stem>_rig_report.json` — Rig metadata, paired-seam deformation QA (`p95_seam_crack_mm`, `p99_edge_stretch`), and pose physics QA (`max_floor_penetration_mm`, `total_collision_vertices`). Seam values are `null` when no touching parts were found to measure
 7. `README.txt` — Bundle manifest and engine import notes
 8. `<stem>_deliverables.zip` — Portable archive of the bundle
 
@@ -171,12 +171,18 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 
 ## Testing & CI
 
-Run the 29 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
+Run the 31 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
 
 ```sh
 python3 -m pip install -r requirements.txt
 python3 -m py_compile *.py
 python3 -m unittest -v test_detail
+```
+
+Run the rig, pose-sheet and shader-swatch integration tests in real Blender (not part of GitHub Actions yet):
+
+```sh
+blender -b --factory-startup --python-exit-code 1 -P test_blender.py
 ```
 
 ---

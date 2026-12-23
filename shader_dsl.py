@@ -785,7 +785,7 @@ def render_swatch(
     """
     import bpy
     from mathutils import Vector
-    from PIL import Image
+    from blender_images import stitch_horizontal
 
     graph = (
         dsl_or_graph
@@ -856,7 +856,6 @@ def render_swatch(
         ("bright_ball", False, True, (0.86, 0.85, 0.82, 1.0), 0.75),
         ("dark_ball", False, True, (0.04, 0.04, 0.05, 1.0), 0.25),
     ]
-    imgs = []
     for vname, show_plane, show_ball, wcol, wstr in views:
         plane.hide_render = not show_plane
         ball.hide_render = not show_ball
@@ -866,12 +865,8 @@ def render_swatch(
         scene.render.filepath = str(fp)
         bpy.ops.render.render(write_still=True)
         outputs[vname] = fp
-        imgs.append(Image.open(fp).convert("RGB"))
 
-    strip = Image.new("RGB", (size * 3, size))
-    for i, im in enumerate(imgs):
-        strip.paste(im, (i * size, 0))
     strip_path = out_path / f"{name}_strip.png"
-    strip.save(strip_path)
+    stitch_horizontal(list(outputs.values()), strip_path)
     outputs["strip"] = strip_path
     return outputs
