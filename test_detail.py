@@ -10,6 +10,7 @@ import detail
 import sections
 import surfaces
 import multiview_qa
+import pack_swatch
 
 
 class DetailTests(unittest.TestCase):
@@ -256,6 +257,142 @@ class DetailTests(unittest.TestCase):
             )
             self.assertIn('"mode": "single_view"', proc.stdout)
             self.assertTrue(out_p.exists())
+
+    def test_bow_gather_pleat_and_curl_lock(self):
+        """Verify bow, gather_profile, 3-layer pleated_surface, and helical curl_lock."""
+        # Classic and fan ribbon bows (2 loops + wrapped knot + 2 hanging tails)
+        for fan in (False, True):
+            patches = detail._bow_patches((0, -0.05, 0.1), (0, -1, 0), scale=1.0, fan=fan)
+            self.assertEqual(len(patches), 5)
+            bp, bf, buv = detail.merge_patches(patches)
+            self.assertGreater(len(bf), 1500)
+            self.assertTrue(np.isfinite(bp).all() and len(buv) == len(bp))
+
+        # Gather & pleat constant-arc-length profile solver
+        for pleat_mode in (False, True):
+            width, cut = 0.04, 0.072
+            fn = detail.gather_profile(width, cut, pleat=pleat_mode)
+            u = np.linspace(0.0, 1.0, 401)
+            dx, dy = fn(u)
+            xs = width * u + dx
+            arc_len = float(np.sum(np.hypot(np.diff(xs), np.diff(dy))))
+            self.assertAlmostEqual(arc_len, cut, delta=0.0015,
+                                   msg=f"Arc length mismatch for pleat={pleat_mode}")
+
+        # 3-layer folded knife-pleated skirt surface
+        pp, pf, puv = detail._pleated_surface_patch(0.05, 0.09, 0.12, pleats=10, depth=0.014, rows=16)
+        self.assertGreater(len(pf), 1500)
+        self.assertTrue(np.isfinite(pp).all() and len(puv) == len(pp))
+        self.assertAlmostEqual(float(pp[:, 2].max()), 0.0, places=5)
+        self.assertAlmostEqual(float(pp[:, 2].min()), -0.12, places=5)
+
+        # Clean-room helical curl_lock sweep along a 3D guide curve
+        guide = np.array([[0.0, 0.0, 0.15], [0.02, -0.01, 0.10], [0.04, 0.0, 0.05], [0.03, 0.01, 0.0]])
+        cp, cf, cuv = detail._curl_lock_patch(guide, radius=0.005, turns=4.0, amplitude=0.008, taper=0.25)
+        self.assertGreater(len(cf), 1000)
+        self.assertTrue(np.isfinite(cp).all() and len(cuv) == len(cp))
+
+    def test_pack_uv_atlas_non_overlapping(self):
+        """pack_uv_atlas splits a 3D folded pleated mesh into non-overlapping [0,1]^2 UV charts."""
+        pp, pf, _ = detail._pleated_surface_patch(0.04, 0.07, 0.10, pleats=6, depth=0.012, rows=8)
+        sp, sf, uv, n_charts, scale = detail.pack_uv_atlas(pp, pf, size=1024, pad=4)
+        self.assertEqual(len(sf), len(pf))
+        self.assertGreaterEqual(n_charts, 2)
+        self.assertGreater(scale, 0.0)
+        self.assertGreaterEqual(float(uv.min()), 0.0)
+        self.assertLessEqual(float(uv.max()), 1.0)
+        self.assertTrue(np.isfinite(sp).all() and np.isfinite(uv).all())
+
+    def test_multiview_qa_shadow_trim_diagnostics_and_registration(self):
+        """Verify contact-shadow trimming, largest-component cleanup, signed diagnostics, and registration."""
+        w, h = 220, 260
+        # Soft studio horizontal + radial gradient backdrop
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        bg = np.stack([210 - 18 * (xx / w) - 10 * (yy / h),
+                       195 - 14 * (xx / w) - 8 * (yy / h),
+                       180 - 12 * (xx / w) - 6 * (yy / h)], axis=-1).astype(np.uint8)
+        ref = Image.fromarray(bg.copy(), mode="RGB")
+        d = ImageDraw.Draw(ref)
+        # Standing figure: head + torso + narrow boots
+        d.ellipse((85, 25, 135, 75), fill=(125, 40, 35))
+        d.rectangle((80, 75, 140, 175), fill=(125, 40, 35))
+        d.rectangle((92, 175, 128, 224), fill=(55, 35, 28))
+        # Abrupt wide dark floor contact shadow directly below shoes (bottom ~5%)
+        d.rectangle((35, 225, 185, 234), fill=(95, 88, 82))
+        # Stray floating noise speck in corner
+        d.rectangle((10, 15, 14, 19), fill=(20, 20, 20))
+
+        mask_ref = multiview_qa.extract_foreground_mask(ref)
+        # Stray speck dropped
+        self.assertFalse(mask_ref[16, 12], "Stray speck should be dropped by largest-component filter")
+        # Contact shadow trimmed below shoes while keeping boots intact
+        self.assertTrue(mask_ref[218, 110], "Boots above contact shadow must remain intact")
+        self.assertFalse(mask_ref[230, 50], "Wide floor contact shadow should be trimmed")
+
+        # Render with intentionally wider lower hem (+15% width) and shifted mid torso
+        ren = Image.new("RGB", (w, h), (255, 255, 255))
+        dr = ImageDraw.Draw(ren)
+        dr.ellipse((85, 25, 135, 75), fill=(125, 40, 35))
+        dr.rectangle((80, 75, 140, 175), fill=(125, 40, 35))
+        dr.rectangle((65, 175, 155, 224), fill=(55, 35, 28))
+        mask_ren = multiview_qa.extract_foreground_mask(ren)
+        hints = multiview_qa.diagnose_differences(mask_ref, mask_ren)
+        self.assertTrue(any("lower width" in s and "wide" in s for s in hints),
+                        f"Expected signed lower-width diagnostic, got {hints}")
+
+        # Registered frames preserve positive dimensions inside panel
+        m1, _ = multiview_qa.silhouette_marks(mask_ref)
+        m2, _ = multiview_qa.silhouette_marks(mask_ren)
+        rects = multiview_qa.registered_frames([ref, ren], [m1, m2], 180, 240)
+        self.assertEqual(len(rects), 2)
+        for _, _, rw, rh in rects:
+            self.assertGreater(rw, 50)
+            self.assertGreater(rh, 50)
+
+    def test_pack_swatch_seam_and_inverted_normal_fix(self):
+        """pack_swatch seals periodic seams and automatically flips/anchors inverted-Y normals."""
+        q = 512
+        yy, xx = np.mgrid[0:q, 0:q].astype(np.float32)
+        # Known periodic weave with period = 440 px inside the 496 px inner quadrant
+        period = 440.0
+        tx = 2.0 * np.pi * xx / period * 8.0
+        ty = 2.0 * np.pi * yy / period * 8.0
+        h = 0.5 + 0.35 * np.sin(tx) * np.cos(ty)
+        # True slopes (dx, dy in OpenGL +Y)
+        dx = np.roll(h, 1, axis=1) - np.roll(h, -1, axis=1)
+        dy = np.roll(h, -1, axis=0) - np.roll(h, 1, axis=0)
+        # Deliberately flip Y normal sign (DirectX-style error) to test auto-correction!
+        nx = np.clip(0.5 + 2.5 * dx, 0.0, 1.0)
+        ny_bad = np.clip(0.5 - 2.5 * dy, 0.0, 1.0)
+        nz = np.full_like(h, 0.95)
+        rough = np.clip(0.7 - 0.15 * h, 0.0, 1.0)
+        ao = np.clip(0.6 + 0.35 * h, 0.0, 1.0)
+
+        atlas = np.zeros((1024, 1024, 3), dtype=np.uint8)
+        atlas[:q, :q] = np.clip(h[:, :, None] * 255, 0, 255).astype(np.uint8)
+        atlas[:q, q:] = np.clip(np.stack([nx, ny_bad, nz], axis=-1) * 255, 0, 255).astype(np.uint8)
+        atlas[q:, :q] = np.clip(rough[:, :, None] * 255, 0, 255).astype(np.uint8)
+        atlas[q:, q:] = np.clip(ao[:, :, None] * 255, 0, 255).astype(np.uint8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "swatch_2x2.png"
+            dst = Path(tmp) / "packed"
+            Image.fromarray(atlas, mode="RGB").save(src)
+            info = pack_swatch.pack_swatch(src, dst, output_size=512)
+            self.assertLess(info["corr_y"], -0.5, f"Expected negative Y correlation detection, got {info}")
+            self.assertGreater(info["corr_x"], 0.5, f"Expected positive X correlation detection, got {info}")
+            with Image.open(dst / "color.jpg") as cim:
+                self.assertEqual(cim.size, (512, 512))
+                carr = np.asarray(cim, dtype=np.float32)
+                # Left/right wrap seam should be smooth after cosine feathering
+                seam_err = float(np.abs(carr[:, 0] - carr[:, -1]).mean())
+                self.assertLess(seam_err, 14.0, f"Visible horizontal tile seam: {seam_err:.2f}")
+            with Image.open(dst / "normal.png") as nim:
+                self.assertEqual(nim.size, (256, 256))
+                n = np.asarray(nim, dtype=np.float32) / 127.5 - 1.0
+                self.assertLess(float(np.abs(np.linalg.norm(n, axis=2) - 1.0).max()), 0.025)
+            with Image.open(dst / "orm.png") as oim:
+                self.assertEqual(oim.size, (256, 256))
 
 
 if __name__ == "__main__":

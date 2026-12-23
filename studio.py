@@ -8,6 +8,7 @@ from mathutils import Vector
 raw_args = sys.argv[sys.argv.index("--") + 1:]
 render_id_map = False
 render_turntable8 = False
+render_light_sweep = False
 match_view_arg = None
 pos_args = []
 i = 0
@@ -17,6 +18,8 @@ while i < len(raw_args):
         render_id_map = True
     elif tok == "--turntable8":
         render_turntable8 = True
+    elif tok == "--light-sweep":
+        render_light_sweep = True
     elif tok.startswith("--match-view="):
         match_view_arg = tok.split("=", 1)[1]
     elif tok == "--match-view" and i + 1 < len(raw_args):
@@ -223,12 +226,14 @@ floor_bs["Base Color"].default_value = (.57, .52, .45, 1.0)
 floor_bs["Roughness"].default_value = 0.88
 floor.data.materials.append(floor_mat)
 
+lamps = []
 for xyz, power in [((-1, -1, 2), 95), ((1, 1, 1.5), 120), ((1, -2, 1), 35)]:
     b.ops.object.light_add(type="AREA", location=center + Vector(xyz) * size)
     lamp = b.context.object
     lamp.data.energy = power * size ** 2
     lamp.data.size = 1.3 * size
     aim(lamp)
+    lamps.append(lamp)
 
 b.ops.object.camera_add()
 cam = scene.camera = b.context.object
@@ -263,6 +268,40 @@ if "focus" in spec:
     aim(cam, focus)
     scene.render.filepath = str(dest / "macro.png")
     b.ops.render.render(write_still=True)
+    scene.cycles.samples = 24
+
+if render_light_sweep:
+    # Grazing-light macro sweep (left / center / right) to distinguish real relief from baked highlights.
+    target_pt = Vector(spec["focus"]) if "focus" in spec else center
+    if "focus" in spec:
+        direction = Vector(spec.get("direction", (.8, -2, .95))).normalized()
+        cam.data.type = "PERSP"
+        cam.data.lens = 85.0
+        fov_h = 2.0 * math.atan((cam.data.sensor_width * 0.5) / cam.data.lens)
+        dist_m = (spec["width"] * 0.5) / math.tan(fov_h * 0.5)
+        cam.location = target_pt + direction * dist_m
+    else:
+        cam.data.type = "PERSP"
+        cam.data.lens = 50.0
+        cam.location = center + Vector((.95, -2.0, .84)) * size
+    aim(cam, target_pt)
+    for lmp in lamps:
+        lmp.hide_render = True
+    b.ops.object.light_add(type="AREA", location=center)
+    sweep_lamp = b.context.object
+    sweep_lamp.data.size = 0.85 * size
+    sweep_lamp.data.energy = 155 * size ** 2
+    scene.cycles.samples = 32
+    for sname, sxyz in [("sweep_left", (-2.2, -0.5, 0.8)),
+                        ("sweep_center", (0.0, -2.2, 1.4)),
+                        ("sweep_right", (2.2, -0.5, 0.8))]:
+        sweep_lamp.location = target_pt + Vector(sxyz) * size
+        aim(sweep_lamp, target_pt)
+        scene.render.filepath = str(dest / f"{sname}.png")
+        b.ops.render.render(write_still=True)
+    b.data.objects.remove(sweep_lamp, do_unlink=True)
+    for lmp in lamps:
+        lmp.hide_render = False
     scene.cycles.samples = 24
 
 mv = parse_match_view(match_view_arg, spec.get("match_view"))

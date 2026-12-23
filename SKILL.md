@@ -48,12 +48,25 @@ For complex characters, props and multi-material assemblies where >95% reference
 
 1. **Pillar 1 — Multi-View Anchor Before Detail.** List every visible part, count recurring features and verify front, side and back landmarks across all available turnaround views (4 or 8 angles) before sculpting micro-detail. Fit measured sections with `sections.py` where appropriate and lock attachment coordinates for protruding hardware (keys, straps, handles, hinges, pendants).
 2. **Pillar 2 — Hybrid Organic Base + Watertight Procedural CAD Props.** Never rely on an AI-reconstructed or coarsely sculpted mesh for precision mechanical or thin-silhouette parts (clockwork keys, toothed gears, interlinked metal chains, needles/pinheads, cord laces, buckles, eyewear). Surgically remove hallucinated or fused base lumps and replace them with watertight procedural primitives from `detail.py` (`lathe`, `torus`, `gear`, `chain`, `pin`, `sweep`).
+   - For textile bows, knife-pleated skirts/collars, gathered ruffles and helical hair/yarn curls, use `detail.py`'s parametric builders (`bow`, `pleated_surface`, `gather_profile`, `curl_lock`) and `pack_uv_atlas()` whenever a folded mesh needs guaranteed non-overlapping uniform-texel UVs.
 3. **Pillar 3 — True Material Physics.** Match the real optical construction of every surface using `surfaces.py` and `detail.py`:
    - **Sheer translucent textiles** (organza, tulle, chiffon, lace): generate an `organza` tile (`alpha.png` woven gauze RGBA) and assign `alpha_mode="BLEND"`, `double_sided=True` over a modeled opaque inner lining (arms, petticoat, under-layer).
    - **Clean woven fabrics** (burlap, linen, canvas): synthesize spotless uniform plain-weave `burlap` maps instead of inheriting blotchy AI craters.
    - **Wool & fur**: verify recessed ply valleys darken AO (`ao = 1 - 0.38*valley`), use exact IEC sRGB-to-linear tints, set warm `Sheen Tint` without pre-multiplying by `Sheen Weight`, and generate outward-biased `fibers()` with neutral root-to-tip vertex shading (`COLOR_0`) at visible tactile scale (`4–9 mm` length, `0.3–0.5 mm` width at character scale).
+   - **Custom photographed or generated swatches**: run `pack_swatch.py` on any 2×2 aligned height/normal/roughness/AO swatch atlas to auto-detect the yarn repeat period, cosine-feather tile seams and re-anchor normal maps directly to height gradients.
 4. **Pillar 4 — Modular Multi-Layer Hierarchy & Full-Spectrum Tintability.** Keep every customizable component on its own named mesh and material (never key materials by hex string). Parent wool fiber meshes under their parent part (`<Part>.fibers` or `<Part>_WoolFibers`) so hiding or recoloring a part stays synchronized. Use neutral/luminance-normalized albedo maps multiplied by `baseColorFactor` so a single-click tint change preserves full 8K micro-detail across any hue.
-5. **Pillar 5 — Automated Multi-View Quantitative QA Gate.** Reopen the exported GLB through `studio.py` with `--id-map` (and `--turntable8` for turnaround sheets). Inspect `report.json`, 50 mm perspective `hero.png`, 85 mm 48-sample `macro.png`, `id_map.png` (confirm zero unintended material sharing or bleed), and run `multiview_qa.py` (or `compare_masks.py`) against matched reference views. Fix any proportion, color-delta, floating or clipping defect before delivery. Report structural and visual acceptance independently.
+5. **Pillar 5 — Automated Multi-View Quantitative QA Gate & Grazing-Light Audit.** Reopen the exported GLB through `studio.py` with `--id-map` and `--light-sweep` (plus `--turntable8` for turnaround sheets or `--match-view` for single-view references). Inspect `report.json`, `hero.png`, `macro.png`, `sweep_left/center/right.png`, `id_map.png` and `multiview_qa.py`'s registered contact sheet and signed `diagnostics` (e.g. `lower width +4.2% (wide)`). Change one variable at a time between checkpoints until every silhouette, proportion and material defect clears. Report structural and visual acceptance independently.
+
+### Photographic Material Rejection Checklist
+
+Before accepting a finished asset, inspect `macro.png` alongside `sweep_left.png`, `sweep_center.png` and `sweep_right.png` (`studio.py --light-sweep`) and reject any material that shows:
+
+- **White hotspots on dark matte cloth** — roughness is too low (`< 0.65`) or specular/coat is overpowering diffuse weave.
+- **Baked highlights that ignore the moving light** — shadows or bright glints painted into `color.jpg` stay frozen between `sweep_left` and `sweep_right` instead of shifting with real normal relief.
+- **Inverted or flat normals** — creases brighten on the shadow side or read as painted stripes under grazing light; re-run `pack_swatch.py` or verify OpenGL `+Y` normal polarity.
+- **Visible tile seams, repeating creases or mirrored wear** — period mismatch, non-periodic noise or symmetric UV mirroring; seal seams with `pack_swatch.py` or break repetition across independent UV charts (`pack_uv_atlas()`).
+- **Sliding grain across hems or seams** — UV orientation jumps abruptly across adjacent panels instead of following warp/weft grain.
+- **Moiré shimmer at mid-shot distance** — weave frequency is too fine for the pixel pitch; reduce UV repeat or blend micro-roughness.
 
 ### Single-View Reference Protocol (1 Photo or 1 Sketch)
 
@@ -70,8 +83,9 @@ When the user supplies **only a single reference image** (front photo, 3/4 conce
 Use Blender directly or write a trusted Python builder alongside the project. Read examples.py for three unrelated construction techniques. Implement build() to create the requested mesh objects in an empty scene. Use the bundled studio.py from this skill directory with absolute paths when working elsewhere.
 
 ~~~sh
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- my_builder.py out/v01 --id-map --match-view 0,0,50
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- existing.glb out/review --id-map --turntable8
+blender -b --factory-startup --python-exit-code 1 -P studio.py -- my_builder.py out/v01 --id-map --light-sweep --match-view 0,0,50
+blender -b --factory-startup --python-exit-code 1 -P studio.py -- existing.glb out/review --id-map --light-sweep --turntable8
+python pack_swatch.py swatch_2x2.png tiles/custom_fabric --size 2048
 python multiview_qa.py reference.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82 --report out/v01/qa.json
 python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
 ~~~

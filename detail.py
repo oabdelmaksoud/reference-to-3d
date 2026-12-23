@@ -388,6 +388,351 @@ def pin(name, base, direction, shaft_mat, head_mat, length=0.045, shaft_r=0.0011
     return shaft, head
 
 
+def gather_profile(width, cut, pleat=False):
+    """Solve a constant-arc-length gather or knife-pleat cross-section (from Humanoit).
+
+    Given finished target span `width` and actual surplus cloth length `cut >= width`,
+    returns a callable `fn(phase_0_to_1) -> (tangent_run, normal_lift)` in metres.
+    """
+    width = float(width)
+    cut = max(float(cut), width)
+    if pleat:
+        overlap = min(0.18 * width, 0.25 * (cut - width))
+        shape = np.array([[0.0, 0.0], [0.65 * width, 1.0],
+                          [0.65 * width - overlap, 0.0], [width, 0.0]], dtype=float)
+    else:
+        k = np.arange(33, dtype=float)
+        shape = np.stack([k * width / 32.0, 0.5 - 0.5 * np.cos(np.pi * k / 16.0)], axis=1)
+
+    def _arc_lengths(height):
+        dx = np.diff(shape[:, 0])
+        dy = height * np.diff(shape[:, 1])
+        return np.r_[0.0, np.cumsum(np.hypot(dx, dy))]
+
+    lo, hi = 0.0, 0.5 * cut
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        if _arc_lengths(mid)[-1] < cut:
+            lo = mid
+        else:
+            hi = mid
+    arc = _arc_lengths(hi)
+    total = float(arc[-1])
+
+    def eval_profile(phase):
+        f = np.asarray(phase, dtype=float) % 1.0
+        d = total * f
+        idx = np.clip(np.searchsorted(arc, d, side="right"), 1, len(arc) - 1)
+        seg = np.maximum(arc[idx] - arc[idx - 1], 1e-12)
+        t = (d - arc[idx - 1]) / seg
+        x = shape[idx - 1, 0] + (shape[idx, 0] - shape[idx - 1, 0]) * t - width * f
+        y = hi * (shape[idx - 1, 1] + (shape[idx, 1] - shape[idx - 1, 1]) * t)
+        return x, y
+
+    return eval_profile
+
+
+def _bow_patches(origin, normal_axis, up_axis=(0, 0, 1), scale=1.0, fan=False):
+    """Build parametric 3D ribbon bow patches (loops, center knot, hanging tails; from Humanoit)."""
+    o = np.asarray(origin, float)
+    out = unit(np.asarray(normal_axis, float))
+    up_raw = np.asarray(up_axis, float)
+    up = unit(up_raw - out * (up_raw @ out))
+    tan = np.cross(up, out)
+    s_mm = 0.001 * float(scale)
+
+    def _strip(lu, lv, length_mm, width_mm, fn):
+        uu, vv = np.meshgrid(np.linspace(0.0, 1.0, lu + 1), np.linspace(-1.0, 1.0, lv + 1))
+        lx, ly, lz = fn(uu, vv)
+        pts = (o
+               + (lx * s_mm)[..., None] * tan
+               + (ly * s_mm)[..., None] * up
+               + (lz * s_mm)[..., None] * out)
+        p, f, uv = grid(pts, (length_mm * 0.001, width_mm * 0.001))
+        return p, f, uv
+
+    patches = []
+    for s in (-1.0, 1.0):
+        if fan:
+            def _fl(u, v, s=s):
+                t = np.sin(np.pi * u)
+                curl = np.sin(TAU * u)
+                spread = v * (4.0 + 14.0 * t)
+                pleat = np.sin(5.0 * v + 0.43 * s + 2.0 * t) * (1.0 - t) * 1.3
+                corner = (t ** 4) * (np.abs(v) ** 5)
+                return (s * (2.0 + (33.0 + s + 10.0 * v) * t - 2.0 * corner),
+                        spread - (9.0 + 3.0 * s) * t + 1.4 * curl - 1.4 * v * corner + 2.4 * t * (1.0 - t) * v,
+                        9.0 + 5.0 * curl + pleat + 2.0 * t + (2.0 * s * t - 2.0 * curl) * v - 2.8 * t * v * v - 1.7 * t * (v ** 8))
+            patches.append(_strip(40, 16, 86.0, 34.0, _fl))
+        else:
+            def _cl(u, v, s=s):
+                arch = np.sin(np.pi * u)
+                curl = np.sin(TAU * u)
+                half = v * (3.6 + 4.5 * arch)
+                return (s * (2.0 + (27.0 + s) * arch - 0.24 * half),
+                        0.4 + (7.0 + s) * arch + 3.9 * curl + half,
+                        11.0 + 3.4 * arch + 4.4 * curl + (0.2 * curl - 0.45) * half - 0.85 * v * v)
+            patches.append(_strip(32, 10, 62.0, 14.0, _cl))
+
+    # Center wrapped knot
+    def _knot(u, v):
+        a = TAU * u
+        r = 6.5 + 0.45 * np.cos(v * np.pi) + 0.32 * np.sin(2.0 * a)
+        return (v * 5.5 + 0.74 * np.sin(a),
+                r * np.cos(a) - 0.55 * v,
+                10.5 + 0.89 * r * np.sin(a) - (6.0 * np.maximum(0.0, -np.sin(a)) ** 3 if fan else 0.0))
+    patches.append(_strip(24, 10, 28.0, 13.0, _knot))
+
+    # Hanging twisted ribbon tails
+    for s in (-1.0, 1.0):
+        if fan:
+            long_t = s > 0
+            def _ft(u, v, s=s, long_t=long_t):
+                half = v * (4.0 + (6.0 if long_t else 9.0) * (1.0 - np.exp(-9.0 * u)))
+                twist = 0.33 * np.sin(7.0 * u) - 0.06 if long_t else 0.36 * np.cos(5.0 * u)
+                x = (21.0 * (1.0 - np.exp(-3.0 * u)) + 5.0 * np.sin(np.pi * u)) if long_t else (-18.0 * u - 1.8 * np.sin(np.pi * u))
+                swale = 2.7 * np.sin(3.0 * np.pi * u - 0.2) if long_t else 2.3 * np.sin(TAU * u)
+                pinch = 1.2 * np.sin(np.pi * (v + 0.24)) * np.exp(-4.0 * u)
+                return (s * 3.0 + x + half * np.cos(twist),
+                        -3.0 - (145.0 if long_t else 65.0) * u + half * ((0.32 * np.exp(-3.0 * u) + 0.06 * np.cos(np.pi * u)) if long_t else -0.12),
+                        5.0 + (11.0 if long_t else 8.0) * u + 5.0 * np.sin(np.pi * u) + half * np.sin(twist) - 1.3 * v * v + swale + pinch - 0.54 * (v ** 10))
+            patches.append(_strip(48 if long_t else 32, 14, 164.0 if long_t else 80.0, 22.0 if long_t else 28.0, _ft))
+        else:
+            def _ct(u, v, s=s):
+                half = v * (3.3 + 4.6 * np.sin(1.85 * u))
+                twist = 0.47 * np.sin(4.75 * u + 0.58 * s)
+                return (s * (1.8 + 16.0 * u + 5.1 * np.sin(u * np.pi)) + half * np.cos(twist),
+                        -2.0 - (65.0 + 7.0 * s) * u + 8.0 * (1.0 - np.abs(v)) * (u ** 9) + s * half * (0.23 - 0.4 * u),
+                        6.1 + 9.8 * u + 2.8 * np.sin(7.1 * u) + np.sin(twist) * half - 0.81 * v * v)
+            patches.append(_strip(28, 10, 72.0, 16.0, _ct))
+    return patches
+
+
+def bow(name, origin, normal_axis, mat, up_axis=(0, 0, 1), scale=1.0, fan=False):
+    """Build a parametric 3D ribbon bow (loops, wrapped knot, hanging tails)."""
+    return combine(name, _bow_patches(origin, normal_axis, up_axis, scale, fan), mat)
+
+
+def _pleated_surface_patch(waist_r, hem_r, height, pleats=12, depth=0.018, origin=(0, 0, 0), rows=24):
+    """True 3-layer folded knife-pleat skirt/collar patch (from Humanoit pattern-pleats.js)."""
+    flat = np.array([0.0, 0.215, 0.404, 0.613, 0.804, 1.0])
+    knife = np.array([0.0, 0.305, 0.580, 0.375, 0.640, 1.0])
+    h_col = np.array([0.70, 0.88, 1.00, 0.00, 0.34, 0.70])
+    pleats = max(4, int(pleats))
+    cols = 5 * pleats
+    j_arr = np.linspace(0.0, 1.0, rows + 1)
+    open_f = np.clip((j_arr - 0.065) / 0.86, 0.0, 1.0)
+    open_s = open_f * open_f * (3.0 - 2.0 * open_f)
+    i_idx = np.arange(cols + 1)
+    col_m = i_idx % 5
+    fold_i = i_idx // 5
+    # Ensure last vertex closes seam cleanly at u=1.0.
+    col_m[-1] = 5
+    fold_i[-1] = pleats - 1
+
+    proj = (fold_i[None, :] + flat[col_m][None, :] * (1.0 - open_s[:, None]) + knife[col_m][None, :] * open_s[:, None]) / pleats
+    ang = TAU * proj
+    base_r = waist_r + (hem_r - waist_r) * (j_arr ** 1.25)
+    r = base_r[:, None] + (depth * open_s)[:, None] * h_col[col_m][None, :]
+    o = np.asarray(origin, float)
+    z = o[2] - j_arr[:, None] * height
+    pts = np.stack([o[0] + r * np.cos(ang), o[1] + r * np.sin(ang), np.broadcast_to(z, r.shape)], axis=-1)
+    return grid(pts, (float(pleats) * 0.5, 1.0))
+
+
+def pleated_surface(name, waist_r, hem_r, height, mat, pleats=12, depth=0.018, origin=(0, 0, 0), rows=24):
+    """Build a 3-layer folded knife-pleat skirt, petticoat or ruffled collar."""
+    p, f, uv = _pleated_surface_patch(waist_r, hem_r, height, pleats, depth, origin, rows)
+    return mesh(name, p, f, mat, uv)
+
+
+def _curl_lock_patch(guide_path, radius, turns=4.5, amplitude=0.008, taper=0.25, samples=64, sides=10):
+    """Clean-room helical hair-lock / crochet-curl sweep wrapped along a 3D guide curve."""
+    g = np.asarray(guide_path, float)
+    s_raw = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(g, axis=0), axis=1))]
+    u_raw = s_raw / max(s_raw[-1], 1e-12)
+    u = np.linspace(0.0, 1.0, max(16, int(samples)))
+    pts = np.column_stack([np.interp(u, u_raw, g[:, k]) for k in range(3)])
+    t = unit(np.gradient(pts, axis=0))
+    x = np.zeros_like(pts)
+    x[0] = unit(np.cross(t[0], np.eye(3)[np.argmin(np.abs(t[0]))]))
+    for i in range(len(pts) - 1):
+        a = np.cross(t[i], t[i + 1])
+        d = float(np.clip(t[i] @ t[i + 1], -0.9999, 1.0))
+        w = x[i]
+        x[i + 1] = unit(d * w + np.cross(a, w) + a * (a @ w) / (1.0 + d))
+    y = np.cross(t, x)
+    env = np.sin(np.pi * np.clip(u, 0.0, 1.0)) ** 0.65
+    theta = TAU * float(turns) * u
+    helix = pts + (float(amplitude) * env)[:, None] * (np.cos(theta)[:, None] * x + np.sin(theta)[:, None] * y)
+    r_arr = float(radius) * (1.0 - (1.0 - float(taper)) * (u ** 1.3))
+    return sweep(helix, r_arr, sides=sides, closed=False, cap=True)
+
+
+def curl_lock(name, guide_path, radius, mat, turns=4.5, amplitude=0.008, taper=0.25, samples=64, sides=10):
+    """Build a watertight helical hair lock or crochet yarn curl along a 3D guide curve."""
+    p, f, uv = _curl_lock_patch(guide_path, radius, turns, amplitude, taper, samples, sides)
+    return mesh(name, p, f, mat, uv)
+
+
+def _tri_separated_2d(px, py, qx, qy):
+    """Separating-axis test for two projected 2D triangles (shared edge allowed, overlap forbidden)."""
+    for i in range(3):
+        j = (i + 1) % 3
+        x, y = px[i], py[i]
+        dx, dy = px[j] - x, py[j] - y
+        if all(dx * (qy[k] - y) - dy * (qx[k] - x) <= 1e-12 for k in range(3)):
+            return True
+    return False
+
+
+def pack_uv_atlas(points, faces, size=2048, pad=4):
+    """Grow non-overlapping planar UV charts and shelf-pack at uniform texel density (from Humanoit knit-atlas.js).
+
+    Returns `(split_points, split_faces, atlas_uv, chart_count, texel_scale)` where
+    `atlas_uv` lies strictly in `[0, 1]^2` with zero inter- or intra-chart triangle overlap.
+    """
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    f = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
+    v0, v1, v2 = p[f[:, 0]], p[f[:, 1]], p[f[:, 2]]
+    cr = np.cross(v1 - v0, v2 - v0)
+    areas = np.linalg.norm(cr, axis=1)
+    valid = areas > 1e-14
+    normals = np.zeros_like(cr)
+    normals[valid] = cr[valid] / areas[valid, None]
+
+    # Build face adjacency across shared undirected edges.
+    edge_map = {}
+    nbrs = [[] for _ in range(len(f))]
+    for fi in range(len(f)):
+        tri = f[fi]
+        for k in range(3):
+            a, b = int(tri[k]), int(tri[(k + 1) % 3])
+            key = (a, b) if a < b else (b, a)
+            other = edge_map.get(key)
+            if other is None:
+                edge_map[key] = fi
+            else:
+                nbrs[fi].append(other)
+                nbrs[other].append(fi)
+
+    order = np.argsort(-areas)
+    assigned = np.full(len(f), -1, dtype=np.int32)
+    charts = []
+    for seed in order.tolist():
+        if assigned[seed] >= 0 or not valid[seed]:
+            continue
+        cid = len(charts)
+        n_abs = np.abs(normals[seed])
+        axis = int(np.argmax(n_abs))
+        sign = 1.0 if normals[seed, axis] >= 0 else -1.0
+        u_ax, v_ax = (axis + 1) % 3, (axis + 2) % 3
+        chart_faces = []
+        chart_xy = []
+        grid_buckets = {}
+        tried = set()
+        queue = [seed]
+        l_min = b_min = float("inf")
+        r_max = t_max = -float("inf")
+        qi = 0
+        while qi < len(queue):
+            fi = queue[qi]; qi += 1
+            if assigned[fi] >= 0 or fi in tried or not valid[fi]:
+                continue
+            if sign * normals[fi, axis] < 0.45:
+                continue
+            tried.add(fi)
+            tri = f[fi]
+            fx = [sign * p[int(vi), u_ax] for vi in tri]
+            fy = [p[int(vi), v_ax] for vi in tri]
+            fl, fr, fb, ft = min(fx), max(fx), min(fy), max(fy)
+            cells = []
+            overlaps = False
+            ix0, ix1 = int(np.floor(fl * 32)), int(np.floor(fr * 32))
+            iy0, iy1 = int(np.floor(fb * 32)), int(np.floor(ft * 32))
+            for gx in range(ix0, ix1 + 1):
+                for gy in range(iy0, iy1 + 1):
+                    bucket = grid_buckets.setdefault((gx, gy), [])
+                    if any(not _tri_separated_2d(ox, oy, fx, fy) and not _tri_separated_2d(fx, fy, ox, oy)
+                           for ox, oy in bucket):
+                        overlaps = True
+                        break
+                    cells.append(bucket)
+                if overlaps:
+                    break
+            if overlaps:
+                continue
+            for bucket in cells:
+                bucket.append((fx, fy))
+            assigned[fi] = cid
+            chart_faces.append(fi)
+            chart_xy.append((fx, fy))
+            l_min, r_max = min(l_min, fl), max(r_max, fr)
+            b_min, t_max = min(b_min, fb), max(t_max, ft)
+            queue.extend(nbrs[fi])
+        charts.append(dict(
+            faces=chart_faces, xy=chart_xy,
+            left=l_min, bottom=b_min,
+            width=max(1e-9, r_max - l_min), height=max(1e-9, t_max - b_min),
+            x=0, y=0,
+        ))
+
+    charts.sort(key=lambda c: -c["height"])
+    if not charts:
+        return p.astype(np.float32), f, np.zeros((len(p), 2), dtype=np.float32), 0, 0.0
+
+    def _place(scale):
+        x = y = row_h = 0
+        for c in charts:
+            cw = max(1, int(np.ceil(c["width"] * scale))) + 2 * pad
+            ch = max(1, int(np.ceil(c["height"] * scale))) + 2 * pad
+            if x + cw > size:
+                y += row_h
+                row_h = x = 0
+            if cw > size or y + ch > size:
+                return False
+            c["x"] = x + pad
+            c["y"] = y + pad
+            row_h = max(row_h, ch)
+            x += cw
+        return True
+
+    lo, hi = 0.0, size / max(c["height"] for c in charts)
+    if not _place(0.0):
+        raise ValueError("Charts cannot fit in atlas; increase size or decrease pad")
+    for _ in range(22):
+        mid = 0.5 * (lo + hi)
+        if _place(mid):
+            lo = mid
+        else:
+            hi = mid
+    _place(lo)
+
+    out_pts, out_uv, out_faces = [], [], []
+    for c in charts:
+        vmap = {}
+        for fi, (fx, fy) in zip(c["faces"], c["xy"]):
+            tri = f[fi]
+            new_tri = []
+            for k in range(3):
+                vi = int(tri[k])
+                nvi = vmap.get(vi)
+                if nvi is None:
+                    nvi = len(out_pts)
+                    vmap[vi] = nvi
+                    out_pts.append(p[vi])
+                    u_px = (c["x"] + (fx[k] - c["left"]) * lo) / size
+                    v_px = (c["y"] + (fy[k] - c["bottom"]) * lo) / size
+                    out_uv.append((u_px, v_px))
+                new_tri.append(nvi)
+            out_faces.append(new_tri)
+    return (np.asarray(out_pts, dtype=np.float32),
+            np.asarray(out_faces, dtype=np.int32),
+            np.asarray(out_uv, dtype=np.float32),
+            len(charts),
+            float(lo))
+
+
 def knit(name, fn, mat, rows, pitch, radius, steps=20, sides=12):
     """Wrap interlocking raised loops around a periodic surface, e.g. a sleeve."""
     def courses():

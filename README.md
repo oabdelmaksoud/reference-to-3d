@@ -116,6 +116,7 @@ Open `out/radio/master.blend` to edit the radio. To see a change propagate throu
 | model.glb | Portable geometry and materials |
 | hero.png, front.png, side.png, back.png | 50 mm perspective hero + orthographic elevations under procedural 3-panel softbox lighting |
 | macro.png | 48-sample 85 mm macro close-up when builder returns `focus` and `width` |
+| sweep_left.png, sweep_center.png, sweep_right.png | Optional `--light-sweep` grazing macro passes to catch baked highlights or flat normals |
 | matched.png | Optional `--match-view AZ,EL,LENS` white-background render for 1-view QA |
 | id_map.png, v0.png..v7.png | Optional `--id-map` segmentation check and `--turntable8` pure-white views for `multiview_qa.py` |
 | report.json | Mesh and material names, triangle totals and world bounds in Blender coordinates |
@@ -156,3 +157,6 @@ python -m unittest -v test_detail
 ~~~
 
 The helper is designed for static meshes. Realize instances and convert curves on an export copy. Use separate checks for skinning, animation, print tolerances, engine performance and specialized shaders. Released under the [MIT License](LICENSE).
+- **1-view Silhouette IoU, shadow-trimming & signed proportion QA**: run [multiview_qa.py](multiview_qa.py) directly on your single image—supporting transparent RGBA cutouts, white or uneven studio-gradient backdrops with automatic floor contact-shadow trimming, or cluttered real-world photos via `--ref-mask mask.png` (`python multiview_qa.py photo.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82`). Output sheets align reference and render crown-to-baseline and report signed height-slice fix hints (e.g. `lower width +4.8% (wide)`).
+For your own subject, combine [measured sections](sections.py), resolution-invariant procedural PBR tiles (`surfaces.py`: `wool`, `burlap`, `organza`, `brushed`, `wood`, `stone`, `leather`, `ceramic`), custom 2×2 swatch seam-sealing & normal alignment ([pack_swatch.py](pack_swatch.py)), watertight mechanical & textile helpers in [detail.py](detail.py) (`lathe`, `torus`, `gear`, `chain`, `pin`, capped `sweep`, `bow`, `pleated_surface`, `gather_profile`, `curl_lock`, non-overlapping `pack_uv_atlas`), grazing-light macro checks (`studio.py --light-sweep`), and automated single-view or `--sheet` multi-view QA via [multiview_qa.py](multiview_qa.py).
+The helper is designed for static meshes. Realize instances and convert curves on an export copy. Use separate checks for skinning, animation, print tolerances, engine performance and specialized shaders. Released under the [MIT License](LICENSE); selected silhouette QA, garment geometry, UV packing and swatch-sealing algorithms are adapted from MIT-licensed [Humanoit](https://github.com/azakhary/humanoit) (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

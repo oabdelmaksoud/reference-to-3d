@@ -1,7 +1,10 @@
-"""Automated single-view & multi-view Silhouette IoU + color-delta QA gate (pure NumPy + Pillow).
+"""Automated single-view & multi-view Silhouette IoU + signed proportion QA gate (pure NumPy + Pillow).
+
+Includes MIT-licensed silhouette segmentation, contact-shadow trimming, registered framing
+and signed proportion diagnostics adapted from Humanoit (Avetis Zakharyan).
 
 Supports transparent RGBA cutouts, explicit --ref-mask binary masks (for cluttered
-real-world photos), pure-white renders, and vignetted studio/parchment sheets across
+real-world photos), pure-white renders, and uneven/vignetted studio sheets across
 three workflows:
 
   1. Single reference photo/sketch (1 view, optional --ref-mask or transparent PNG):
@@ -15,6 +18,7 @@ three workflows:
        python multiview_qa.py refs/ out/ out/audit_8view.png --minimum 0.80
 """
 import argparse
+from collections import deque
 import json
 from pathlib import Path
 import numpy as np
@@ -23,35 +27,188 @@ from PIL import Image, ImageDraw
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 
-def extract_foreground_mask(img, thresh_white=12.0, thresh_vignette=26.0, alpha_thresh=128):
-    """Extract binary foreground mask from RGBA alpha, white background, or vignetted studio sheet."""
+def _largest_component(mask):
+    """Keep only the largest 4-connected foreground region to drop stray specks."""
+    h, w = mask.shape
+    visited = np.zeros((h, w), dtype=bool)
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        return mask, 0, 0
+    best_pixels = []
+    second_count = 0
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if visited[sy, sx]:
+            continue
+        q = deque([(sy, sx)])
+        visited[sy, sx] = True
+        comp = []
+        while q:
+            y, x = q.popleft()
+            comp.append((y, x))
+            if x > 0 and mask[y, x - 1] and not visited[y, x - 1]:
+                visited[y, x - 1] = True; q.append((y, x - 1))
+            if x + 1 < w and mask[y, x + 1] and not visited[y, x + 1]:
+                visited[y, x + 1] = True; q.append((y, x + 1))
+            if y > 0 and mask[y - 1, x] and not visited[y - 1, x]:
+                visited[y - 1, x] = True; q.append((y - 1, x))
+            if y + 1 < h and mask[y + 1, x] and not visited[y + 1, x]:
+                visited[y + 1, x] = True; q.append((y + 1, x))
+        if len(comp) > len(best_pixels):
+            second_count = len(best_pixels)
+            best_pixels = comp
+        else:
+            second_count = max(second_count, len(comp))
+    out = np.zeros((h, w), dtype=bool)
+    if best_pixels:
+        by, bx = zip(*best_pixels)
+        out[np.array(by), np.array(bx)] = True
+    return out, len(best_pixels), second_count
+
+
+def _adaptive_row_backdrop_mask(arr_rgb):
+    """Dual-margin adaptive row follower (from Humanoit silhouette.js).
+
+    Follows smooth studio radial gradients independently from left and right
+    margins, freezing the estimate if an arm enters a margin, and bridges only
+    the occluded backdrop between first contrast boundaries.
+    """
+    h, w = arr_rgb.shape[:2]
+    if w < 20 or h < 20:
+        return np.zeros((h, w), dtype=bool)
+    top_rows = max(2, int(np.ceil(h * 0.12)))
+    m_span = min(7, max(2, w // 12))
+    left_edge = np.median(arr_rgb[:top_rows, 1:1 + m_span], axis=(0, 1)).astype(np.float32)
+    right_edge = np.median(arr_rgb[:top_rows, w - 1 - m_span:w - 1], axis=(0, 1)).astype(np.float32)
+    mask = np.zeros((h, w), dtype=bool)
+
+    for y in range(h):
+        row = arr_rgb[y]
+        ls = np.median(row[1:1 + m_span], axis=0)
+        rs = np.median(row[w - 1 - m_span:w - 1], axis=0)
+        if np.all(np.abs(ls - left_edge) <= 16.0):
+            left_edge = ls
+        if np.all(np.abs(rs - right_edge) <= 16.0):
+            right_edge = rs
+
+        # Follow smooth backdrop from left edge inward.
+        c_l = left_edge.copy()
+        start = w
+        for x in range(w):
+            px = row[x]
+            if np.max(np.abs(px - c_l)) > 14.0:
+                start = x
+                break
+            c_l += 0.25 * (px - c_l)
+        if start == w:
+            continue
+
+        # Follow smooth backdrop from right edge inward.
+        c_r = right_edge.copy()
+        end = -1
+        for x in range(w - 1, start - 1, -1):
+            px = row[x]
+            if np.max(np.abs(px - c_r)) > 14.0:
+                end = x
+                break
+            c_r += 0.25 * (px - c_r)
+        if end < start:
+            continue
+
+        span = max(1, end - start)
+        t = (np.arange(start, end + 1, dtype=np.float32) - start) / span
+        interp_bg = c_l[None, :] + t[:, None] * (c_r - c_l)[None, :]
+        delta = row[start:end + 1] - interp_bg
+        hi = np.max(delta, axis=1)
+        lo = np.min(delta, axis=1)
+        mask[y, start:end + 1] = (hi > 20.0) | ((hi - lo) > 18.0) | (lo < -20.0)
+    return mask
+
+
+def trim_contact_shadow(mask, arr_rgb):
+    """Trim abrupt wide floor contact shadows beneath shoes/feet (from Humanoit silhouette.js)."""
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        return mask
+    top, end = int(ys.min()), int(ys.max()) + 1
+    height = end - top
+    if height < 40:
+        return mask
+    depth = max(2, int(np.ceil(height * 0.065)))
+    ref_y = end - depth - 1
+    if ref_y <= top:
+        return mask
+    row_xs = np.where(mask[ref_y])[0]
+    if len(row_xs) == 0:
+        return mask
+    legs_w = int(row_xs[-1] - row_xs[0] + 1)
+    cut_y = end
+    for y in range(end - depth, end):
+        rxs = np.where(mask[y])[0]
+        if len(rxs) == 0:
+            continue
+        rw = int(rxs[-1] - rxs[0] + 1)
+        if rw > max(legs_w * 1.8, height * 0.28):
+            before = y - 1
+            bxs = np.where(mask[before])[0]
+            if len(bxs) == 0:
+                cut_y = y
+                break
+            b_left, b_right = int(bxs[0]), int(bxs[-1]) + 1
+            b_w = max(1, b_right - b_left)
+            yy = y
+            while yy < end:
+                diff = np.max(np.abs(arr_rgb[before, b_left:b_right] - arr_rgb[yy, b_left:b_right]), axis=1)
+                matches = int(np.sum((diff < 12.0) & mask[yy, b_left:b_right]))
+                if matches < b_w * 0.15:
+                    break
+                yy += 1
+            cut_y = yy
+            break
+    if cut_y < end:
+        trimmed = mask.copy()
+        trimmed[cut_y:, :] = False
+        return trimmed
+    return mask
+
+
+def extract_foreground_mask(img, thresh_white=12.0, thresh_vignette=26.0, alpha_thresh=128,
+                            trim_shadow=True, keep_largest=True):
+    """Extract binary foreground mask from RGBA alpha, white background, or studio vignette."""
     if "A" in img.getbands():
         alpha = np.asarray(img.getchannel("A"), dtype=np.uint8)
         if int(alpha.min()) < alpha_thresh and int(alpha.max()) >= alpha_thresh:
-            return alpha >= alpha_thresh
+            mask = alpha >= alpha_thresh
+            return _largest_component(mask)[0] if keep_largest else mask
 
     arr = np.asarray(img.convert("RGB"), dtype=np.float32)
     h, w = arr.shape[:2]
     border = np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]], axis=0)
     if float(np.median(border)) > 246.0:
-        return np.linalg.norm(arr - 255.0, axis=2) > thresh_white
+        mask = np.linalg.norm(arr - 255.0, axis=2) > thresh_white
+    else:
+        # Primary: Humanoit dual-margin adaptive row tracker for uneven studio/radial backdrops.
+        mask = _adaptive_row_backdrop_mask(arr)
+        area_frac = float(mask.mean())
+        if area_frac < 0.015 or area_frac > 0.90:
+            # Fallback: global 2D quadratic backdrop surface fit.
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            xn = (xx / max(w, 1)) * 2.0 - 1.0
+            yn = (yy / max(h, 1)) * 2.0 - 1.0
+            bmask = (xx < w * 0.14) | (xx > w * 0.86) | (yy < h * 0.03) | (yy > h * 0.97)
+            design = np.stack([np.ones_like(xn), xn, yn, xn * xn, yn * yn, xn * yn], axis=-1)
+            ab = design[bmask]
+            bg_fit = np.empty_like(arr)
+            for c in range(3):
+                coef, _, _, _ = np.linalg.lstsq(ab, arr[bmask, c], rcond=None)
+                bg_fit[:, :, c] = np.tensordot(design, coef, axes=([-1], [0]))
+            mask = np.linalg.norm(arr - bg_fit, axis=2) > thresh_vignette
+            mask[:2, :] = False; mask[-2:, :] = False
+            mask[:, :2] = False; mask[:, -2:] = False
 
-    # Fit a smooth 2D quadratic background surface to outer border strips to handle studio vignettes.
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    xn = (xx / max(w, 1)) * 2.0 - 1.0
-    yn = (yy / max(h, 1)) * 2.0 - 1.0
-    bmask = (xx < w * 0.14) | (xx > w * 0.86) | (yy < h * 0.03) | (yy > h * 0.97)
-    design = np.stack([np.ones_like(xn), xn, yn, xn * xn, yn * yn, xn * yn], axis=-1)
-    ab = design[bmask]
-    bg_fit = np.empty_like(arr)
-    for c in range(3):
-        coef, _, _, _ = np.linalg.lstsq(ab, arr[bmask, c], rcond=None)
-        bg_fit[:, :, c] = np.tensordot(design, coef, axes=([-1], [0]))
-    mask = np.linalg.norm(arr - bg_fit, axis=2) > thresh_vignette
-    mask[:2, :] = False
-    mask[-2:, :] = False
-    mask[:, :2] = False
-    mask[:, -2:] = False
+    if keep_largest and mask.any():
+        mask, _, _ = _largest_component(mask)
+    if trim_shadow and mask.any():
+        mask = trim_contact_shadow(mask, arr)
     return mask
 
 
@@ -68,6 +225,107 @@ def load_binary_mask(mask_src, target_size=None):
     if target_size is not None and im.size != target_size:
         im = im.resize(target_size, Image.NEAREST)
     return np.asarray(im) >= 128
+
+
+def silhouette_marks(mask):
+    """Return normalized [center_x, top_y, bottom_y] anchors and edge-touch warnings."""
+    h, w = mask.shape
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        return [0.5, 0.0, 1.0], ["empty_silhouette"]
+    top, end = int(ys.min()), int(ys.max()) + 1
+    height = max(1, end - top)
+    mid_centers = []
+    for y in range(top + int(0.25 * height), top + int(0.65 * height)):
+        rxs = np.where(mask[y])[0]
+        if len(rxs):
+            mid_centers.append(0.5 * (float(rxs[0]) + float(rxs[-1] + 1)))
+    cx = float(np.median(mid_centers)) if mid_centers else 0.5 * (float(xs.min()) + float(xs.max() + 1))
+    warnings = []
+    if top == 0:
+        warnings.append("touches_top_edge")
+    if end == h:
+        warnings.append("touches_bottom_edge")
+    if int(xs.min()) == 0 or int(xs.max()) == w - 1:
+        warnings.append("touches_side_edge")
+    return [cx / w, top / h, end / h], warnings
+
+
+def registered_frames(images, marks, panel_w, panel_h):
+    """Crown-to-baseline registered placement preserving uncropped aspect ratios (from comparison.js)."""
+    bounds = []
+    for im, (cx, top, bot) in zip(images, marks):
+        w, h = im.size
+        span = max(0.05, bot - top)
+        bounds.append(dict(
+            left=cx * (w / h) / span,
+            right=(1.0 - cx) * (w / h) / span,
+            top=top / span,
+            bottom=(1.0 - top) / span,
+        ))
+    ml = max(b["left"] for b in bounds)
+    mr = max(b["right"] for b in bounds)
+    mt = max(b["top"] for b in bounds)
+    mb = max(b["bottom"] for b in bounds)
+    scale = min(panel_w / max(ml + mr, 1e-6), panel_h / max(mt + mb, 1e-6))
+    ox = 0.5 * (panel_w + scale * (ml - mr))
+    oy = 0.5 * (panel_h + scale * (mt - mb))
+    return [
+        (int(round(ox - b["left"] * scale)), int(round(oy - b["top"] * scale)),
+         max(1, int(round((b["left"] + b["right"]) * scale))),
+         max(1, int(round((b["top"] + b["bottom"]) * scale))))
+        for b in bounds
+    ]
+
+
+def silhouette_profile(mask):
+    """Measure normalized widths and centerlines across upper/mid/lower height zones."""
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        return {}
+    top, end = int(ys.min()), int(ys.max()) + 1
+    height = max(1, end - top)
+    all_mid = []
+    for y in range(top + int(0.25 * height), top + int(0.65 * height)):
+        rxs = np.where(mask[y])[0]
+        if len(rxs):
+            all_mid.append(0.5 * (float(rxs[0]) + float(rxs[-1] + 1)))
+    center = float(np.median(all_mid)) if all_mid else 0.5 * (float(xs.min()) + float(xs.max() + 1))
+
+    zones = {"upper": (0.08, 0.28), "mid": (0.28, 0.58), "lower": (0.58, 0.90)}
+    profile = {}
+    for zname, (t0, t1) in zones.items():
+        widths, offsets = [], []
+        for t in np.linspace(t0, t1, 9):
+            y = min(end - 1, top + int(round(t * (height - 1))))
+            rxs = np.where(mask[y])[0]
+            if len(rxs):
+                l_x, r_x = float(rxs[0]), float(rxs[-1] + 1)
+                widths.append((r_x - l_x) / height)
+                offsets.append((0.5 * (l_x + r_x) - center) / height)
+        if widths:
+            profile[zname] = dict(width=float(np.mean(widths)),
+                                  center_offset=float(np.mean(offsets)))
+    return profile
+
+
+def diagnose_differences(ref_mask, ren_mask, threshold=0.025):
+    """Produce signed directional fix hints (in % of height) comparing render vs reference."""
+    p_ref = silhouette_profile(ref_mask)
+    p_ren = silhouette_profile(ren_mask)
+    hints = []
+    for zone in ("upper", "mid", "lower"):
+        if zone not in p_ref or zone not in p_ren:
+            continue
+        dw = p_ren[zone]["width"] - p_ref[zone]["width"]
+        dc = p_ren[zone]["center_offset"] - p_ref[zone]["center_offset"]
+        if abs(dw) >= threshold:
+            direction = "wide" if dw > 0 else "narrow"
+            hints.append(f"{zone} width {dw * 100:+.1f}% ({direction})")
+        if abs(dc) >= threshold:
+            side = "right" if dc > 0 else "left"
+            hints.append(f"{zone} center {dc * 100:+.1f}% ({side})")
+    return hints
 
 
 def bbox_align_mask(mask, size=256, pad=12):
@@ -121,7 +379,6 @@ def compare_pair(ref_img, ren_img, size=256, ref_mask=None):
     union = int((m_ref | m_ren).sum())
     iou = float(inter / max(union, 1))
 
-    # Mean foreground RGB delta (0..255) to detect washed-out palettes or lost tints.
     ref_arr = np.asarray(ref_img.convert("RGB"), dtype=np.float32)
     ren_arr = np.asarray(ren_img.convert("RGB"), dtype=np.float32)
     mean_ref = ref_arr[m_ref_raw].mean(axis=0) if m_ref_raw.any() else np.zeros(3)
@@ -150,10 +407,10 @@ def _to_preview_rgb(im):
 
 
 def audit_views(pairs, output_png, report_json=None):
-    """Run single- or multi-view audit on (label, ref, ren[, ref_mask]) tuples."""
+    """Run single- or multi-view audit with anchor registration and signed proportion hints."""
     cols = min(4, max(1, len(pairs)))
     rows = (len(pairs) + cols - 1) // cols
-    cell_w, cell_h = 460, 290
+    cell_w, cell_h = 470, 310
     sheet = Image.new("RGB", (cell_w * cols, cell_h * rows), (248, 245, 240))
     draw = ImageDraw.Draw(sheet)
     results = []
@@ -166,18 +423,36 @@ def audit_views(pairs, output_png, report_json=None):
             mask_src = None
         ref_im = _open_preserve_alpha(ref_src)
         ren_im = _open_preserve_alpha(ren_src)
-        iou, cdelta, diff_im = compare_pair(ref_im, ren_im, ref_mask=mask_src)
-        results.append(dict(view=label, iou=round(iou, 5), color_delta_rgb=round(cdelta, 2)))
+        m_ref_raw = (load_binary_mask(mask_src, target_size=ref_im.size)
+                     if mask_src is not None else extract_foreground_mask(ref_im))
+        m_ren_raw = extract_foreground_mask(ren_im)
+        iou, cdelta, diff_im = compare_pair(ref_im, ren_im, ref_mask=m_ref_raw)
+        hints = diagnose_differences(m_ref_raw, m_ren_raw)
+        mark_ref, warn_ref = silhouette_marks(m_ref_raw)
+        mark_ren, warn_ren = silhouette_marks(m_ren_raw)
+        results.append(dict(
+            view=label,
+            iou=round(iou, 5),
+            color_delta_rgb=round(cdelta, 2),
+            diagnostics=hints,
+            warnings=sorted(set(warn_ref + warn_ren)),
+        ))
+
         col, row = idx % cols, idx // cols
         ox, oy = col * cell_w, row * cell_h
-        t_ref = _to_preview_rgb(ref_im)
-        t_ref.thumbnail((165, 235))
-        t_ren = _to_preview_rgb(ren_im)
-        t_ren.thumbnail((165, 235))
-        sheet.paste(t_ref, (ox + 6, oy + 32))
-        sheet.paste(t_ren, (ox + 178, oy + 32))
-        sheet.paste(diff_im.resize((100, 100), Image.NEAREST), (ox + 350, oy + 90))
+        p_ref = _to_preview_rgb(ref_im)
+        p_ren = _to_preview_rgb(ren_im)
+        rects = registered_frames([p_ref, p_ren], [mark_ref, mark_ren], 165, 232)
+        for slot, (im_rgb, (dx, dy, rw, rh)) in enumerate(zip((p_ref, p_ren), rects)):
+            box_x = ox + 6 + slot * 172
+            box_y = oy + 30
+            panel = Image.new("RGB", (165, 232), (240, 236, 230))
+            panel.paste(im_rgb.resize((rw, rh), Image.BICUBIC), (dx, dy))
+            sheet.paste(panel, (box_x, box_y))
+        sheet.paste(diff_im.resize((104, 104), Image.NEAREST), (ox + 356, oy + 92))
         draw.text((ox + 8, oy + 8), f"{label} | IoU: {iou:.3f} | dRGB: {cdelta:.1f}", fill=(30, 30, 30))
+        if hints:
+            draw.text((ox + 8, oy + 272), " | ".join(hints[:2])[:68], fill=(165, 62, 28))
 
     Path(output_png).parent.mkdir(parents=True, exist_ok=True)
     sheet.save(output_png)
@@ -220,7 +495,7 @@ def _collect_turnaround_renders(ren_dir, expected_count):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(
-        description="Single-view & multi-view Silhouette IoU + color-delta QA gate."
+        description="Single-view & multi-view Silhouette IoU + signed proportion QA gate."
     )
     cli.add_argument("ref_source", type=Path, nargs="?",
                      help="Single reference image OR folder of reference views (omit when using --sheet)")
