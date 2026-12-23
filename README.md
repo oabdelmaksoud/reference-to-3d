@@ -120,7 +120,7 @@ Open `out/radio/master.blend` to edit the radio. To see a change propagate throu
 | matched.png | Optional `--match-view AZ,EL,LENS` white-background render for 1-view QA |
 | id_map.png, v0.png..v7.png | Optional `--id-map` segmentation check and `--turntable8` pure-white views for `multiview_qa.py` |
 | report.json | Mesh and material names, triangle totals and world bounds in Blender coordinates |
-| model_rigged.glb, rigged.blend, rig_poses.png | Optional `--auto-rig [CATEGORY] --clips ...` rigged & animated GLB with multi-clip NLA actions and pose verification strip |
+| model_rigged.glb, deliverables/* | Optional `--auto-rig [CATEGORY] --clips ...` full standard deliverable bundle: Hero GLB, Realtime 60-FPS GLB, editable `.blend`, Filmic HD all-clip pose sheet, H.264 MP4 animation reel, Deformation QA `rig_report.json`, and `deliverables.zip` |
 
 To render an existing static GLB without rebuilding it, run the following. This mode produces the report and images only.
 
@@ -130,7 +130,14 @@ blender -b --factory-startup --python-exit-code 1 -P studio.py -- out/radio/mode
 
 ## Auto-Rig & Animate
 
-Any generated or imported `.glb` / `.blend` can be automatically rigged and animated locally in Blender with [auto_rig.py](auto_rig.py) (or directly via `studio.py --auto-rig`). Skeletons and clip sets adapt automatically to the 3D model category:
+Any generated or imported `.glb` / `.blend` can be automatically rigged and animated locally in Blender with [auto_rig.py](auto_rig.py) (or directly via `studio.py --auto-rig`). It performs part-aware exact seam joint fitting (neck collar, shoulder socket, elbow/wrist cuff, boot ankle), canonical world-aligned bone rolls, Dual-Quaternion volume-preserving skinning with smooth collar/socket pinning, automated deformation QA (`max_p99_edge_stretch`, `max_neck_seam_delta_mm`), and exports the **complete standard deliverable bundle** on every run:
+
+- `<stem>_rigged.glb` — Hero full-detail multi-clip rigged GLB (all modular meshes + fiber layers)
+- `<stem>_rigged_realtime.glb` — Lightweight 60-FPS web/game-engine rigged GLB (PBR textures, skeleton, and all NLA clips)
+- `<stem>_rigged.blend` — Editable Blender master scene (Dual-Quaternion Armature + NLA tracks)
+- `<stem>_all_poses_hd.png` — Balanced Filmic 3-point HD contact sheet covering **all** generated clips
+- `<stem>_animation_reel.mp4` — Rendered H.264 showcase video looping through every clip (when `ffmpeg` is available)
+- `<stem>_rig_report.json`, `README.txt`, and `<stem>_deliverables.zip` — Full rig/QA manifest and one-click bundle
 
 | Category | Skeleton | Available Clips |
 | --- | --- | --- |
@@ -141,10 +148,10 @@ Any generated or imported `.glb` / `.blend` can be automatically rigged and anim
 | `prop` | 2-bone collectible/product rig | `idle_hover`, `turntable_360`, `inspect_bounce` |
 
 ~~~sh
-# Standalone Auto-Rig & Animate on any GLB (exports multi-clip NLA actions in one GLB + pose sheet)
-blender -b --factory-startup --python-exit-code 1 -P auto_rig.py -- model.glb out/model_rigged.glb --category auto --clips idle,walk,run,jump --preview out/rig_poses.png
+# Standalone Auto-Rig & Animate with full standard deliverable bundle (Hero GLB + Realtime GLB + HD Pose Sheet + MP4 Reel + QA JSON + ZIP)
+blender -b --factory-startup --python-exit-code 1 -P auto_rig.py -- model.glb out/model_rigged.glb --category auto --clips idle,walk,run,jump,wave --deliverables-dir out/deliverables
 
-# Or build + QA + auto-rig in one studio.py pass
+# Or build + QA + full standard rigged deliverable bundle in one studio.py pass
 blender -b --factory-startup --python-exit-code 1 -P studio.py -- examples.py out/penguin_rigged bird --auto-rig avian --clips idle,waddle,flap
 ~~~
 

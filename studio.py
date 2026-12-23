@@ -415,20 +415,14 @@ if auto_rig_category is not None:
     arm_obj, skel, created_clips = auto_rig.build_rig_and_animations_in_blender(
         rig_meshes, category=auto_rig_category, clips=auto_rig_clips
     )
-    b.ops.wm.save_as_mainfile(filepath=str(dest / "rigged.blend"))
-    b.ops.export_scene.gltf(
-        filepath=str(dest / "model_rigged.glb"),
-        export_format="GLB",
-        export_skins=True,
-        export_animations=True,
-        export_nla_strips=True,
-        export_cameras=False,
-        export_lights=False,
+    auto_rig.export_standard_deliverables(
+        arm_obj,
+        rig_meshes,
+        skel,
+        created_clips,
+        dest / "deliverables",
+        stem="model",
+        hero_glb_path=dest / "model_rigged.glb",
+        pose_samples=32,
+        reel_samples=12,
     )
-    auto_rig.render_pose_preview_sheet(arm_obj, rig_meshes, created_clips, dest / "rig_poses.png")
-    (dest / "rig_report.json").write_text(json.dumps({
-        "category": skel.category,
-        "bone_count": len(skel.bone_names),
-        "bones": skel.bone_names,
-        "clips": created_clips,
-    }, indent=2))

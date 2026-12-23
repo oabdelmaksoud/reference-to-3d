@@ -657,6 +657,27 @@ link x.Color -> out.Surface
         right_leg_cols = [i for i, r in enumerate(skel_h.regions) if r == "leg_R"]
         self.assertAlmostEqual(float(w[:200, right_leg_cols].max()), 0.0, places=6)
 
+        # 4. Part-bounds exact seam calibration & smooth collar/shoulder pinning
+        pbounds = {
+            "Mascot_HeadAndEars": ([-0.19, -0.15, 0.593], [0.19, 0.15, 0.980]),
+            "Mascot_Overalls":    ([-0.22, -0.15, 0.143], [0.22, 0.15, 0.595]),
+            "Mascot_SweaterSleeves": ([-0.20, -0.12, 0.424], [0.20, 0.12, 0.597]),
+            "Mascot_OvenMitts":   ([-0.24, -0.10, 0.263], [0.24, 0.10, 0.426]),
+            "Mascot_Boots":       ([-0.17, -0.12, 0.000], [0.17, 0.12, 0.147]),
+        }
+        skel_pb = auto_rig.fit_skeleton(hum_pts, category="biped_ears", part_bounds=pbounds)
+        bmap = {b: i for i, b in enumerate(skel_pb.bone_names)}
+        self.assertAlmostEqual(float(skel_pb.heads[bmap["neck"], 2]), 0.594, places=3)
+        self.assertAlmostEqual(float(skel_pb.tails[bmap["upper_arm_L"], 2]), 0.424, places=3)
+        # Chin vertex at z=0.595 on HeadAndEars must receive smooth chest anchor (> 0.25) to prevent throat split
+        chin_pt = np.array([[0.0, -0.05, 0.595], [0.08, 0.0, 0.920]])
+        w_head = auto_rig.compute_capsule_skin_weights(chin_pt, skel_pb, part_hint="Mascot_HeadAndEars")
+        self.assertGreater(float(w_head[0, bmap["chest"]]), 0.25)
+        # Inner sleeve socket vertex must receive smooth chest+shoulder anchor to prevent arm pop-out
+        sh_pt = skel_pb.heads[bmap["shoulder_R"]][None, :]
+        w_sl = auto_rig.compute_capsule_skin_weights(sh_pt, skel_pb, part_hint="Mascot_SweaterSleeves")
+        self.assertGreater(float(w_sl[0, bmap["chest"]] + w_sl[0, bmap["shoulder_R"]]), 0.50)
+
 
 if __name__ == "__main__":
     unittest.main()

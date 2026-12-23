@@ -21,7 +21,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shutil
+import subprocess
 import sys
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -133,8 +136,14 @@ def fit_skeleton(
     vertices: np.ndarray,
     category: str = "auto",
     part_names: Optional[Sequence[str]] = None,
+    part_bounds: Optional[Dict[str, Tuple[Sequence[float], Sequence[float]]]] = None,
 ) -> SkeletonSpec:
-    """Fit a category-appropriate 3D skeleton dynamically to the mesh geometry (Z up, front -Y)."""
+    """Fit a category-appropriate 3D skeleton dynamically to the mesh geometry (Z up, front -Y).
+
+    When *part_bounds* ``{mesh_name: (bmin_xyz, bmax_xyz)}`` is supplied for modular
+    characters, key anatomical joints (neck collar, shoulder socket, elbow/wrist cuff,
+    boot ankle) are locked directly to exact inter-part boundaries instead of global ratios.
+    """
     v = np.asarray(vertices, dtype=np.float64)
     cat = detect_category(v, part_names) if category == "auto" else str(category).lower()
     if cat not in CATEGORIES:
@@ -183,6 +192,65 @@ def fit_skeleton(
         leg_lo, leg_hi = _slice_x_extent(v, 0.02, 0.22, wx * 0.24)
         hip_x = max(wx * 0.11, 0.36 * (leg_hi - leg_lo) * 0.5)
         foot_fwd = -max(wy * 0.22, hz * 0.06)
+
+        # Part-aware exact anatomical seam calibration for modular characters
+        if part_bounds:
+            def _match_bounds(keys: Tuple[str, ...], exclude: Tuple[str, ...] = ()) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+                lo_l, hi_l = [], []
+                for pname, (pmin, pmax) in part_bounds.items():
+                    pl = pname.lower()
+                    if ".fibers" in pl or "fibers" in pl:
+                        continue
+                    if any(k in pl for k in keys) and not any(ek in pl for ek in exclude):
+                        lo_l.append(np.asarray(pmin, dtype=np.float64))
+                        hi_l.append(np.asarray(pmax, dtype=np.float64))
+                if not lo_l:
+                    return None
+                return np.min(lo_l, axis=0), np.max(hi_l, axis=0)
+
+            b_head = _match_bounds(("head",), exclude=("hat",))
+            b_torso = _match_bounds(("overall", "torso", "body", "coat", "bodice", "dungaree"))
+            b_sleeve = _match_bounds(("sleeve", "arm"))
+            b_hand = _match_bounds(("mitt", "glove", "hand"))
+            b_boot = _match_bounds(("boot", "shoe", "foot", "feet"))
+
+            if b_head is not None and b_torso is not None:
+                # Exact collar pivot right inside the head/torso overlap zone (eliminates chin split!)
+                z_neck = float(0.5 * (b_head[0][2] + b_torso[1][2]))
+                z_head = min(z_neck + hz * 0.04, float(b_head[0][2]) + 0.18 * float(b_head[1][2] - b_head[0][2]))
+                z_chest = max(z_spine + hz * 0.04, z_neck - hz * 0.065)
+                z_hips = float(b_torso[0][2]) + 0.44 * float(b_torso[1][2] - b_torso[0][2])
+                z_spine = 0.5 * (z_hips + z_chest)
+            elif b_head is not None:
+                z_neck = float(b_head[0][2])
+                z_head = z_neck + hz * 0.04
+
+            if b_sleeve is not None:
+                sl_lo, sl_hi = b_sleeve
+                z_sh = float(sl_hi[2]) - 0.24 * float(sl_hi[2] - sl_lo[2])
+                z_el = float(sl_lo[2])
+                sl_hw = max(abs(float(sl_lo[0]) - cx), abs(float(sl_hi[0]) - cx))
+                sh_x = min(max(wx * 0.18, sl_hw * 0.58), sl_hw * 0.72)
+                el_x_l = cx - sl_hw * 0.88
+                el_x_r = cx + sl_hw * 0.88
+                if b_hand is not None:
+                    ha_lo, ha_hi = b_hand
+                    z_wr = 0.5 * (float(ha_lo[2]) + float(ha_hi[2]))
+                    z_ha = float(ha_lo[2]) + 0.15 * float(ha_hi[2] - ha_lo[2])
+                    ha_hw = max(abs(float(ha_lo[0]) - cx), abs(float(ha_hi[0]) - cx))
+                    wr_x_l = cx - ha_hw * 0.90
+                    wr_x_r = cx + ha_hw * 0.90
+                    hand_x_l = cx - ha_hw * 0.98
+                    hand_x_r = cx + ha_hw * 0.98
+                else:
+                    z_wr = z_el - hz * 0.08
+                    z_ha = z_wr - hz * 0.04
+
+            if b_boot is not None:
+                z_ankle = max(z0 + hz * 0.04, float(b_boot[1][2]) - hz * 0.025)
+                z_knee = 0.5 * (z_hips + z_ankle)
+                bt_hw = max(abs(float(b_boot[0][0]) - cx), abs(float(b_boot[1][0]) - cx))
+                hip_x = max(wx * 0.11, bt_hw * 0.50)
 
         bones = [
             # 0..4: Torso & Head
@@ -354,17 +422,17 @@ def compute_capsule_skin_weights(
         hl = part_hint.lower()
         allowed: Optional[Tuple[str, ...]] = None
         if any(k in hl for k in ("ear",)):
-            allowed = ("ear_L", "ear_R", "head")
+            allowed = ("ear_L", "ear_R", "head", "torso")
         elif any(k in hl for k in ("hat", "eye", "glint", "cheek", "beak", "bill", "glasses", "nose")):
             allowed = ("head",)
         elif any(k in hl for k in ("head", "hair")):
-            allowed = ("head", "ear_L", "ear_R")
+            allowed = ("head", "ear_L", "ear_R", "torso")
         elif any(k in hl for k in ("overall", "dungaree", "jumpsuit")):
             allowed = ("torso", "leg_L", "leg_R", "tail")
         elif "sweater" in hl and "sleeve" in hl:
             allowed = ("arm_L", "arm_R", "torso")
         elif any(k in hl for k in ("wing", "arm", "sleeve", "mitt", "glove", "hand", "flipper")):
-            allowed = ("arm_L", "arm_R")
+            allowed = ("arm_L", "arm_R", "torso") if "sleeve" in hl else ("arm_L", "arm_R")
         elif any(k in hl for k in ("boot", "shoe", "foot", "feet", "leg", "paw", "pant", "trouser")):
             allowed = ("leg_L", "leg_R", "leg_FL", "leg_FR", "leg_BL", "leg_BR", "torso")
         elif any(k in hl for k in ("tail",)):
@@ -380,6 +448,46 @@ def compute_capsule_skin_weights(
                 masked[:, ~mask] = 0.0
                 ok = masked.sum(axis=1) > 0.0
                 raw[ok] = masked[ok]
+
+    # Smooth seam-pinning across neck collar and shoulder sockets (eliminates gaps & detachment!)
+    bmap = {b: i for i, b in enumerate(skel.bone_names)}
+    hz_s = max(float(skel.tails[:, 2].max() - skel.heads[:, 2].min()), 0.1)
+    hl_low = (part_hint or "").lower()
+
+    # 1. Neck collar blend: pin lower chin/head rim smoothly to chest so throat never splits
+    if "neck" in bmap and "chest" in bmap and any(k in hl_low for k in ("head", "ear")) and "hat" not in hl_low:
+        z_neck_j = float(skel.heads[bmap["neck"], 2])
+        band = 0.055 * hz_s
+        t = np.clip((z_neck_j + band - pts[:, 2]) / max(band * 1.4, 1e-5), 0.0, 1.0)
+        alpha = (t * t * (3.0 - 2.0 * t)) * 0.65  # smoothstep up to 65% chest at collar bottom
+        if (alpha > 1e-4).any():
+            row_sum = np.maximum(raw.sum(axis=1), 1e-12)
+            raw = raw * (1.0 - alpha[:, None])
+            raw[:, bmap["chest"]] += row_sum * alpha
+            # Prevent ear bones from tugging anything below crown
+            z_ear_cut = z_neck_j + 0.18 * hz_s
+            for eb in ("ear_L", "ear_R"):
+                if eb in bmap:
+                    raw[pts[:, 2] < z_ear_cut, bmap[eb]] = 0.0
+
+    # 2. Shoulder socket blend: pin inner sleeve cap smoothly to chest+shoulder so arms never pop out
+    if "chest" in bmap and any(k in hl_low for k in ("sleeve", "arm", "sweater")):
+        for side in ("L", "R"):
+            sh_name = f"shoulder_{side}"
+            ua_name = f"upper_arm_{side}"
+            if sh_name in bmap and ua_name in bmap:
+                sh_pt = skel.heads[bmap[sh_name]]
+                dist = np.linalg.norm(pts - sh_pt[None, :], axis=1)
+                rad = 0.11 * hz_s
+                t = np.clip(1.0 - dist / max(rad, 1e-5), 0.0, 1.0)
+                alpha = (t * t * (3.0 - 2.0 * t)) * 0.72
+                side_ok = (pts[:, 0] >= cx - margin) if side == "L" else (pts[:, 0] <= cx + margin)
+                alpha = np.where(side_ok, alpha, 0.0)
+                if (alpha > 1e-4).any():
+                    row_sum = np.maximum(raw.sum(axis=1), 1e-12)
+                    raw = raw * (1.0 - alpha[:, None])
+                    raw[:, bmap["chest"]] += row_sum * alpha * 0.65
+                    raw[:, bmap[sh_name]] += row_sum * alpha * 0.35
 
     return rig_utils.normalize_skin_weights(raw, max_influences=max_influences, min_weight=1e-3)
 
@@ -433,7 +541,8 @@ def generate_clip_keyframes(
                 add("hips", f, loc=(0.0, 0.0, bob), rot=(3.0, 3.0 * s, 6.0 * s))
                 add("spine", f, rot=(2.0, -2.0 * s, -5.0 * s))
                 add("chest", f, rot=(1.5, -2.0 * s, -6.0 * s))
-                add("head", f, rot=(-2.0, 0.0, 3.0 * s))
+                add("neck", f, rot=(-1.5, 0.0, 1.5 * s))
+                add("head", f, rot=(-1.5, 0.0, 2.0 * s))
                 # Legs
                 add("thigh_L", f, rot=(28.0 * s, 0.0, 0.0))
                 add("shin_L", f, rot=(-max(0.0, -math.cos(ph)) * 34.0 - 6.0, 0.0, 0.0))
@@ -441,10 +550,12 @@ def generate_clip_keyframes(
                 add("thigh_R", f, rot=(-28.0 * s, 0.0, 0.0))
                 add("shin_R", f, rot=(-max(0.0, math.cos(ph)) * 34.0 - 6.0, 0.0, 0.0))
                 add("foot_R", f, rot=(10.0 * s, 0.0, 0.0))
-                # Contra-lateral arms
-                add("upper_arm_L", f, rot=(-24.0 * s, 0.0, 0.0))
+                # Contra-lateral arms with clavicle-humerus sharing (world-aligned local +X = forward!)
+                add("shoulder_L", f, rot=(-6.0 * s, 0.0, 0.0))
+                add("upper_arm_L", f, rot=(-18.0 * s, 0.0, 3.0))
                 add("forearm_L", f, rot=(12.0 + 10.0 * max(0.0, -s), 0.0, 0.0))
-                add("upper_arm_R", f, rot=(24.0 * s, 0.0, 0.0))
+                add("shoulder_R", f, rot=(6.0 * s, 0.0, 0.0))
+                add("upper_arm_R", f, rot=(18.0 * s, 0.0, -3.0))
                 add("forearm_R", f, rot=(12.0 + 10.0 * max(0.0, s), 0.0, 0.0))
                 if has_ears:
                     add("ear_L", f, rot=(-12.0 * abs(s), 4.0 * s, 0.0))
@@ -458,21 +569,24 @@ def generate_clip_keyframes(
                 ph = 2.0 * math.pi * f / end
                 s = math.sin(ph)
                 bob = abs(math.sin(ph)) * 0.055
-                add("hips", f, loc=(0.0, 0.0, bob), rot=(12.0, 4.0 * s, 10.0 * s))
-                add("spine", f, rot=(8.0, -3.0 * s, -8.0 * s))
-                add("chest", f, rot=(6.0, -3.0 * s, -9.0 * s))
-                add("head", f, rot=(-14.0, 0.0, 5.0 * s))
-                add("thigh_L", f, rot=(48.0 * s + 6.0, 0.0, 0.0))
-                add("shin_L", f, rot=(-max(0.0, -math.cos(ph)) * 58.0 - 12.0, 0.0, 0.0))
-                add("thigh_R", f, rot=(-48.0 * s + 6.0, 0.0, 0.0))
-                add("shin_R", f, rot=(-max(0.0, math.cos(ph)) * 58.0 - 12.0, 0.0, 0.0))
-                add("upper_arm_L", f, rot=(-46.0 * s, 0.0, 0.0))
-                add("forearm_L", f, rot=(42.0, 0.0, 0.0))
-                add("upper_arm_R", f, rot=(46.0 * s, 0.0, 0.0))
-                add("forearm_R", f, rot=(42.0, 0.0, 0.0))
+                add("hips", f, loc=(0.0, 0.0, bob), rot=(8.0, 3.5 * s, 8.0 * s))
+                add("spine", f, rot=(5.0, -2.5 * s, -6.0 * s))
+                add("chest", f, rot=(4.0, -2.5 * s, -7.0 * s))
+                add("neck", f, rot=(-5.0, 0.0, 2.0 * s))
+                add("head", f, rot=(-6.0, 0.0, 3.0 * s))
+                add("thigh_L", f, rot=(42.0 * s + 6.0, 0.0, 0.0))
+                add("shin_L", f, rot=(-max(0.0, -math.cos(ph)) * 52.0 - 10.0, 0.0, 0.0))
+                add("thigh_R", f, rot=(-42.0 * s + 6.0, 0.0, 0.0))
+                add("shin_R", f, rot=(-max(0.0, math.cos(ph)) * 52.0 - 10.0, 0.0, 0.0))
+                add("shoulder_L", f, rot=(-10.0 * s, 0.0, 4.0))
+                add("upper_arm_L", f, rot=(-28.0 * s, 0.0, 5.0))
+                add("forearm_L", f, rot=(34.0, 0.0, 0.0))
+                add("shoulder_R", f, rot=(10.0 * s, 0.0, -4.0))
+                add("upper_arm_R", f, rot=(28.0 * s, 0.0, -5.0))
+                add("forearm_R", f, rot=(34.0, 0.0, 0.0))
                 if has_ears:
-                    add("ear_L", f, rot=(-26.0 - 10.0 * abs(s), 6.0 * s, 0.0))
-                    add("ear_R", f, rot=(-26.0 - 10.0 * abs(s), -6.0 * s, 0.0))
+                    add("ear_L", f, rot=(-22.0 - 8.0 * abs(s), 5.0 * s, 0.0))
+                    add("ear_R", f, rot=(-22.0 - 8.0 * abs(s), -5.0 * s, 0.0))
                     add("tail", f, rot=(14.0, 0.0, 18.0 * s))
             return end, kf
 
@@ -480,40 +594,50 @@ def generate_clip_keyframes(
             end = 30
             # 0: rest, 6: anticipation crouch, 15: apex tuck, 23: landing absorb, 30: rest
             stages = [
-                (0,  0.00,  0.0,  0.0,  0.0,   0.0,  0.0),
-                (6, -0.07, 16.0, 32.0, -52.0, -24.0, 22.0),
-                (15, 0.22, -6.0, 28.0, -48.0,  58.0, 18.0),
-                (23,-0.06, 14.0, 28.0, -46.0, -16.0, 20.0),
-                (30, 0.00,  0.0,  0.0,  0.0,   0.0,  0.0),
+                (0,  0.00,  0.0,  0.0,   0.0,   0.0,  0.0,  0.0),
+                (6, -0.06, 12.0, 28.0, -46.0, -18.0, 18.0,  0.0),
+                (15, 0.20, -4.0, 24.0, -42.0,  34.0, 22.0, 16.0),
+                (23,-0.05, 10.0, 24.0, -40.0, -14.0, 16.0,  0.0),
+                (30, 0.00,  0.0,  0.0,   0.0,   0.0,  0.0,  0.0),
             ]
-            for f, dz, torso_x, thigh_x, shin_x, arm_x, fore_x in stages:
-                add("hips", f, loc=(0.0, 0.0, dz), rot=(torso_x * 0.5, 0.0, 0.0))
-                add("spine", f, rot=(torso_x * 0.5, 0.0, 0.0))
+            for f, dz, torso_x, thigh_x, shin_x, arm_x, fore_x, arm_out in stages:
+                add("hips", f, loc=(0.0, 0.0, dz), rot=(torso_x * 0.45, 0.0, 0.0))
+                add("spine", f, rot=(torso_x * 0.35, 0.0, 0.0))
+                add("chest", f, rot=(torso_x * 0.20, 0.0, 0.0))
+                add("neck", f, rot=(-torso_x * 0.35, 0.0, 0.0))
+                add("head", f, rot=(-torso_x * 0.35, 0.0, 0.0))
                 add("thigh_L", f, rot=(thigh_x, 0.0, 0.0))
                 add("shin_L", f, rot=(shin_x, 0.0, 0.0))
                 add("thigh_R", f, rot=(thigh_x, 0.0, 0.0))
                 add("shin_R", f, rot=(shin_x, 0.0, 0.0))
-                add("upper_arm_L", f, rot=(arm_x, 0.0, -12.0 if dz > 0 else 0.0))
+                # Shared clavicle+humerus lift: +Z raises Left (+X) arm outward, -Z raises Right (-X) arm outward
+                add("shoulder_L", f, rot=(arm_x * 0.30, 0.0, arm_out * 0.35))
+                add("upper_arm_L", f, rot=(arm_x * 0.70, 0.0, arm_out * 0.65))
                 add("forearm_L", f, rot=(fore_x, 0.0, 0.0))
-                add("upper_arm_R", f, rot=(arm_x, 0.0, 12.0 if dz > 0 else 0.0))
+                add("shoulder_R", f, rot=(arm_x * 0.30, 0.0, -arm_out * 0.35))
+                add("upper_arm_R", f, rot=(arm_x * 0.70, 0.0, -arm_out * 0.65))
                 add("forearm_R", f, rot=(fore_x, 0.0, 0.0))
                 if has_ears:
-                    ear_rx = -28.0 if dz > 0.05 else (12.0 if dz < -0.02 else 0.0)
-                    add("ear_L", f, rot=(ear_rx, 8.0 if dz > 0.05 else 0.0, 0.0))
-                    add("ear_R", f, rot=(ear_rx, -8.0 if dz > 0.05 else 0.0, 0.0))
-                    add("tail", f, rot=(18.0 if dz > 0.05 else -6.0, 0.0, 0.0))
+                    ear_rx = -22.0 if dz > 0.05 else (10.0 if dz < -0.02 else 0.0)
+                    add("ear_L", f, rot=(ear_rx, 6.0 if dz > 0.05 else 0.0, 0.0))
+                    add("ear_R", f, rot=(ear_rx, -6.0 if dz > 0.05 else 0.0, 0.0))
+                    add("tail", f, rot=(16.0 if dz > 0.05 else -6.0, 0.0, 0.0))
             return end, kf
 
         if clip == "wave":
             end = 36
             for f in (0, 8, 14, 20, 26, 36):
                 raised = 1.0 if 8 <= f <= 26 else 0.0
-                wag = 18.0 if f in (14, 26) else (-18.0 if f == 20 else 0.0)
-                add("chest", f, rot=(0.0, -4.0 * raised, 4.0 * raised))
-                add("head", f, rot=(3.0 * raised, 7.0 * raised, -4.0 * raised))
-                add("upper_arm_R", f, rot=(72.0 * raised, 0.0, 32.0 * raised))
-                add("forearm_R", f, rot=(58.0 * raised, wag, 0.0))
-                add("hand_R", f, rot=(0.0, wag * 0.8, 0.0))
+                wag = 16.0 if f in (14, 26) else (-16.0 if f == 20 else 0.0)
+                add("chest", f, rot=(0.0, 0.0, 4.0 * raised))
+                add("neck", f, rot=(1.5 * raised, 0.0, -2.0 * raised))
+                add("head", f, rot=(2.0 * raised, 0.0, -4.0 * raised))
+                # Natural anatomical Right-arm (-X) wave: clavicle shares 30%, humerus raises forward (+X) & outward (-Z)
+                add("shoulder_R", f, rot=(14.0 * raised, 0.0, -10.0 * raised))
+                add("upper_arm_R", f, rot=(42.0 * raised, 0.0, -24.0 * raised))
+                add("forearm_R", f, rot=(46.0 * raised, 0.0, wag))
+                add("hand_R", f, rot=(0.0, 0.0, wag * 0.7))
+                add("upper_arm_L", f, rot=(6.0 * raised, 0.0, 4.0 * raised))
                 if has_ears:
                     add("ear_L", f, rot=(6.0 * raised, 5.0 * raised, 0.0))
                     add("ear_R", f, rot=(6.0 * raised, -5.0 * raised, 0.0))
@@ -650,6 +774,7 @@ def build_rig_and_animations_in_blender(
 
     # Collect world-space vertices across all primary meshes for accurate skeleton fitting
     all_pts = []
+    part_bounds: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
     for o in primary:
         nv = len(o.data.vertices)
         if nv == 0:
@@ -657,10 +782,17 @@ def build_rig_and_animations_in_blender(
         co = np.empty((nv, 3), dtype=np.float64)
         o.data.vertices.foreach_get("co", co.ravel())
         mw = np.asarray(o.matrix_world, dtype=np.float64)
-        all_pts.append((co @ mw[:3, :3].T) + mw[:3, 3])
+        wpts = (co @ mw[:3, :3].T) + mw[:3, 3]
+        all_pts.append(wpts)
+        part_bounds[o.name] = (wpts.min(axis=0), wpts.max(axis=0))
     merged_pts = np.concatenate(all_pts, axis=0)
 
-    skel = fit_skeleton(merged_pts, category=category, part_names=[o.name for o in primary])
+    skel = fit_skeleton(
+        merged_pts,
+        category=category,
+        part_names=[o.name for o in primary],
+        part_bounds=part_bounds,
+    )
     clip_list = list(clips) if clips else list(DEFAULT_CLIPS[skel.category])
 
     # Build exact Blender ARMATURE using fitted heads & tails
@@ -677,6 +809,12 @@ def build_rig_and_animations_in_blender(
         eb.tail = Vector(skel.tails[i].tolist())
         if (eb.tail - eb.head).length < 1e-4:
             eb.tail = eb.head + Vector((0.0, 0.0, 0.02))
+        # Canonical world-aligned roll: local +Z faces world FRONT (-Y) so local +X is always pure forward pitch!
+        bvec = (eb.tail - eb.head).normalized()
+        if abs(bvec.dot(Vector((0.0, -1.0, 0.0)))) < 0.95:
+            eb.align_roll(Vector((0.0, -1.0, 0.0)))
+        else:
+            eb.align_roll(Vector((0.0, 0.0, 1.0)))
         ebones.append(eb)
     for i, p in enumerate(skel.parents):
         if p >= 0:
@@ -703,7 +841,9 @@ def build_rig_and_animations_in_blender(
         co = np.empty((nv, 3), dtype=np.float64)
         o.data.vertices.foreach_get("co", co.ravel())
         w = compute_capsule_skin_weights(co, skel, part_hint=o.name)
-        rig_utils.bind_skin_weights(o, arm_obj, w, skel.bone_names, max_influences=4)
+        mod = rig_utils.bind_skin_weights(o, arm_obj, w, skel.bone_names, max_influences=4)
+        # Dual-Quaternion skinning eliminates candy-wrapper joint collapse & preserves plush volume!
+        mod.use_deform_preserve_volume = True
 
     # Bake each requested clip into an Action and push onto its own NLA Track for multi-clip glTF export!
     scene = bpy.context.scene
@@ -759,10 +899,10 @@ def render_pose_preview_sheet(
     clips: Sequence[str],
     out_path: Any,
     *,
-    size: int = 320,
-    samples: int = 20,
+    size: int = 440,
+    samples: int = 36,
 ) -> Path:
-    """Render a multi-panel pose verification strip across the generated animation clips."""
+    """Render a balanced-exposure Filmic multi-panel HD pose sheet covering ALL clips."""
     import bpy
     from mathutils import Vector
     from PIL import Image, ImageDraw
@@ -771,18 +911,38 @@ def render_pose_preview_sheet(
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
     scene.cycles.samples = int(samples)
-    scene.cycles.use_denoising = False
+    if hasattr(scene.cycles, "use_denoising"):
+        scene.cycles.use_denoising = False
     scene.render.resolution_x = int(size)
-    scene.render.resolution_y = int(size)
+    scene.render.resolution_y = int(round(size * 1.15))
+    scene.render.film_transparent = False
+    try:
+        scene.view_settings.view_transform = "Filmic"
+        scene.view_settings.look = "Medium Contrast"
+        scene.view_settings.exposure = -0.35
+    except Exception:
+        scene.view_settings.view_transform = "Standard"
 
-    world = bpy.data.worlds.new("RigPreviewWorld")
+    for o in list(scene.objects):
+        if o.type in ("CAMERA", "LIGHT"):
+            bpy.data.objects.remove(o, do_unlink=True)
+
+    world = scene.world or bpy.data.worlds.new("RigPreviewWorld")
     world.use_nodes = True
     bg = world.node_tree.nodes["Background"]
-    bg.inputs["Color"].default_value = (0.94, 0.93, 0.91, 1.0)
-    bg.inputs["Strength"].default_value = 0.75
+    bg.inputs["Color"].default_value = (0.76, 0.75, 0.73, 1.0)
+    bg.inputs["Strength"].default_value = 0.42
     scene.world = world
 
-    # Compute overall bounds
+    # Compute rest-pose bounds across all meshes
+    ad = arm_obj.animation_data
+    if ad is not None:
+        for tr in ad.nla_tracks:
+            tr.mute = True
+        ad.action = None
+    scene.frame_set(0)
+    bpy.context.view_layer.update()
+
     corners = []
     for o in mesh_objs:
         if o.type == "MESH":
@@ -795,51 +955,383 @@ def render_pose_preview_sheet(
     def _aim(obj: Any, tgt: Vector) -> None:
         obj.rotation_euler = (tgt - obj.location).to_track_quat("-Z", "Y").to_euler()
 
-    for offset, energy in (
-        (Vector((-1.5, -1.8, 1.8)), 160.0),
-        (Vector((1.6, -1.4, 0.9)), 45.0),
-        (Vector((0.8, 1.8, 1.5)), 110.0),
+    # Soft balanced 3-point lookdev rig (no blown-out white felt highlights!)
+    for offset, energy, lcol in (
+        (Vector((-1.4, -1.7, 1.65)), 88.0, (1.00, 0.96, 0.91)),
+        (Vector((1.6, -1.3, 0.85)),  36.0, (0.90, 0.94, 1.00)),
+        (Vector((0.6,  1.8, 1.50)),  72.0, (1.00, 0.97, 0.92)),
     ):
         bpy.ops.object.light_add(type="AREA", location=center + offset * span)
         l = bpy.context.object
         l.data.energy = energy * (span ** 2)
-        l.data.size = 1.2 * span
+        l.data.size = 1.35 * span
+        l.data.color = lcol
         _aim(l, center)
 
-    bpy.ops.object.camera_add(location=center + Vector((-0.75 * span, -1.95 * span, 0.25 * span)))
+    bpy.ops.object.camera_add(location=center + Vector((0.62 * span, -1.95 * span, 0.22 * span)))
     cam = scene.camera = bpy.context.object
-    cam.data.lens = 55.0
+    cam.data.lens = 58.0
     _aim(cam, center)
 
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     panels = []
-    chosen = list(clips)[:4]
-    for cname in chosen:
+    for cname in list(clips):
         act = bpy.data.actions.get(cname)
         if act is None:
             continue
         arm_obj.animation_data.action = act
-        # Pick an expressive mid-action frame (apex for jump, mid-stride for walk/run)
         fr_end = int(act.frame_range[1])
-        sample_fr = max(1, fr_end // 2) if cname == "jump" else max(1, fr_end // 4)
+        if cname == "jump":
+            sample_fr = max(1, fr_end // 2)
+        elif cname == "wave":
+            sample_fr = max(1, int(round(fr_end * 0.39)))
+        else:
+            sample_fr = max(1, fr_end // 4)
         scene.frame_set(sample_fr)
+        bpy.context.view_layer.update()
         tmp_img = out_p.parent / f"_pose_{cname}.png"
         scene.render.filepath = str(tmp_img)
         bpy.ops.render.render(write_still=True)
-        panels.append((f"{cname} (f{sample_fr})", Image.open(tmp_img).convert("RGB")))
+        panels.append((f"{cname.upper()}  (f{sample_fr})", Image.open(tmp_img).convert("RGB")))
         tmp_img.unlink(missing_ok=True)
+
+    if ad is not None:
+        ad.action = None
+        for tr in ad.nla_tracks:
+            tr.mute = False
 
     if not panels:
         return out_p
-    header = 30
-    strip = Image.new("RGB", (size * len(panels), size + header), (32, 30, 28))
+    pw, ph = panels[0][1].size
+    header = 38
+    strip = Image.new("RGB", (pw * len(panels), ph + header), (28, 30, 34))
     draw = ImageDraw.Draw(strip)
     for i, (lbl, im) in enumerate(panels):
-        draw.text((i * size + 12, 8), lbl, fill=(246, 234, 206))
-        strip.paste(im, (i * size, header))
+        x0 = i * pw
+        draw.text((x0 + 16, 12), lbl, fill=(244, 240, 234))
+        strip.paste(im, (x0, header))
+        if i > 0:
+            draw.line([(x0, 0), (x0, ph + header)], fill=(55, 58, 64), width=2)
     strip.save(out_p)
     return out_p
+
+
+def audit_rig_deformation(
+    arm_obj: Any,
+    mesh_objs: Sequence[Any],
+    clips: Sequence[str],
+) -> Dict[str, Any]:
+    """Measure objective seam integrity & edge-stretch distortion across all clips."""
+    import bpy
+
+    scene = bpy.context.scene
+    primary = [o for o in mesh_objs if o.type == "MESH" and ".fibers" not in o.name.lower()]
+    if not primary:
+        primary = [o for o in mesh_objs if o.type == "MESH"]
+
+    ad = arm_obj.animation_data
+    if ad is not None:
+        for tr in ad.nla_tracks:
+            tr.mute = True
+        ad.action = None
+
+    def _eval_bounds_and_edges() -> Tuple[Dict[str, Tuple[np.ndarray, np.ndarray]], Dict[str, np.ndarray]]:
+        dg = bpy.context.evaluated_depsgraph_get()
+        bnds: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        elens: Dict[str, np.ndarray] = {}
+        for o in primary:
+            ev = o.evaluated_get(dg)
+            me = ev.to_mesh()
+            nv = len(me.vertices)
+            if nv > 0:
+                co = np.empty((nv, 3), dtype=np.float64)
+                me.vertices.foreach_get("co", co.ravel())
+                mw = np.asarray(ev.matrix_world, dtype=np.float64)
+                w = (co @ mw[:3, :3].T) + mw[:3, 3]
+                bnds[o.name] = (w.min(axis=0), w.max(axis=0))
+                ne = len(me.edges)
+                if ne > 0:
+                    step = max(1, ne // 4000)
+                    ev_idx = np.empty((ne, 2), dtype=np.int32)
+                    me.edges.foreach_get("vertices", ev_idx.ravel())
+                    sub = ev_idx[::step]
+                    elens[o.name] = np.linalg.norm(w[sub[:, 1]] - w[sub[:, 0]], axis=1)
+            ev.to_mesh_clear()
+        return bnds, elens
+
+    scene.frame_set(0)
+    bpy.context.view_layer.update()
+    rest_bnds, rest_elens = _eval_bounds_and_edges()
+
+    def _seam_gap(bnds: Dict[str, Tuple[np.ndarray, np.ndarray]], keys_a: Tuple[str, ...], keys_b: Tuple[str, ...], excl_a: Tuple[str, ...] = ()) -> Optional[float]:
+        a_z = [lo[2] for n, (lo, _) in bnds.items() if any(k in n.lower() for k in keys_a) and not any(e in n.lower() for e in excl_a)]
+        b_z = [hi[2] for n, (_, hi) in bnds.items() if any(k in n.lower() for k in keys_b)]
+        if not a_z or not b_z:
+            return None
+        return float(min(a_z) - max(b_z))
+
+    rest_neck = _seam_gap(rest_bnds, ("head",), ("overall", "torso", "body", "coat", "bodice"), excl_a=("hat",))
+    max_neck_delta_mm = 0.0
+    p99_stretch = 1.0
+    clip_metrics: Dict[str, Dict[str, float]] = {}
+
+    for cname in clips:
+        act = bpy.data.actions.get(cname)
+        if act is None:
+            continue
+        ad.action = act
+        fr_end = int(act.frame_range[1])
+        peak_f = max(1, fr_end // 2) if cname == "jump" else (max(1, int(round(fr_end * 0.39))) if cname == "wave" else max(1, fr_end // 4))
+        scene.frame_set(peak_f)
+        bpy.context.view_layer.update()
+        pose_bnds, pose_elens = _eval_bounds_and_edges()
+        c_stretch = 1.0
+        for n, r_e in rest_elens.items():
+            p_e = pose_elens.get(n)
+            if p_e is not None and len(p_e) == len(r_e):
+                valid = r_e > 1e-6
+                if valid.any():
+                    ratios = p_e[valid] / r_e[valid]
+                    c_stretch = max(c_stretch, float(np.percentile(ratios, 99.0)))
+        p99_stretch = max(p99_stretch, c_stretch)
+        neck_now = _seam_gap(pose_bnds, ("head",), ("overall", "torso", "body", "coat", "bodice"), excl_a=("hat",))
+        nd_mm = abs((neck_now - rest_neck) * 1000.0) if (neck_now is not None and rest_neck is not None) else 0.0
+        max_neck_delta_mm = max(max_neck_delta_mm, nd_mm)
+        clip_metrics[cname] = {
+            "peak_frame": int(peak_f),
+            "p99_edge_stretch": round(c_stretch, 4),
+            "neck_seam_delta_mm": round(nd_mm, 2),
+        }
+
+    if ad is not None:
+        ad.action = None
+        for tr in ad.nla_tracks:
+            tr.mute = False
+    scene.frame_set(0)
+    bpy.context.view_layer.update()
+
+    dq_ok = all(
+        bool(o.modifiers.get("Armature") and o.modifiers["Armature"].use_deform_preserve_volume)
+        for o in primary
+    )
+    return {
+        "dual_quaternion_enabled": dq_ok,
+        "max_p99_edge_stretch": round(p99_stretch, 4),
+        "max_neck_seam_delta_mm": round(max_neck_delta_mm, 2),
+        "clips": clip_metrics,
+    }
+
+
+def export_standard_deliverables(
+    arm_obj: Any,
+    mesh_objs: Sequence[Any],
+    skel: SkeletonSpec,
+    clips: Sequence[str],
+    out_dir: Any,
+    *,
+    stem: str = "model",
+    fps: int = 24,
+    hero_glb_path: Optional[Any] = None,
+    pose_samples: int = 36,
+    reel_samples: int = 16,
+    render_reel: bool = True,
+) -> Dict[str, Any]:
+    """Build the complete standard Auto-Rig & Animate deliverable bundle for any run.
+
+    Always outputs:
+      1. ``<stem>_rigged.glb``           — Full-detail Hero rigged & animated GLB
+      2. ``<stem>_rigged_realtime.glb``  — Lightweight 60-FPS web/game-engine rigged GLB
+      3. ``<stem>_rigged.blend``         — Editable Blender master (Dual-Quaternion rig + NLA)
+      4. ``<stem>_all_poses_hd.png``     — Balanced Filmic HD pose contact sheet (ALL clips)
+      5. ``<stem>_animation_reel.mp4``   — Rendered H.264 showcase reel (when ffmpeg available)
+      6. ``<stem>_rig_report.json``      — Skeleton, clip list, file sizes, and Deformation QA
+      7. ``README.txt`` + ``<stem>_deliverables.zip`` — Complete downloadable bundle
+    """
+    import bpy
+    from PIL import Image, ImageDraw
+
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+
+    hero_glb = Path(hero_glb_path) if hero_glb_path else (dest / f"{stem}_rigged.glb")
+    rt_glb = dest / f"{stem}_rigged_realtime.glb"
+    blend_p = dest / f"{stem}_rigged.blend"
+    poses_p = dest / f"{stem}_all_poses_hd.png"
+    reel_p = dest / f"{stem}_animation_reel.mp4"
+    report_p = dest / f"{stem}_rig_report.json"
+    readme_p = dest / "README.txt"
+    zip_p = dest / f"{stem}_deliverables.zip"
+
+    scene = bpy.context.scene
+    ad = arm_obj.animation_data
+    if ad is not None:
+        ad.action = None
+        for tr in ad.nla_tracks:
+            tr.mute = False
+    scene.frame_set(0)
+    bpy.context.view_layer.update()
+
+    # 1. Save master .blend and export Hero GLB
+    bpy.ops.wm.save_as_mainfile(filepath=str(blend_p))
+    bpy.ops.export_scene.gltf(
+        filepath=str(hero_glb),
+        export_format="GLB",
+        export_skins=True,
+        export_animations=True,
+        export_nla_strips=True,
+        export_cameras=False,
+        export_lights=False,
+    )
+
+    # 2. Automated Deformation QA Audit
+    qa = audit_rig_deformation(arm_obj, mesh_objs, clips)
+
+    # 3. Render balanced Filmic HD Pose Sheet covering ALL clips
+    render_pose_preview_sheet(arm_obj, mesh_objs, clips, poses_p, size=440, samples=pose_samples)
+
+    # 4. Build Realtime / Web-Ready GLB (strip heavy .fibers + clean decimate >25K meshes)
+    if ad is not None:
+        ad.action = None
+        for tr in ad.nla_tracks:
+            tr.mute = False
+    scene.frame_set(0)
+    bpy.context.view_layer.update()
+
+    for o in list(scene.objects):
+        if o.type == "MESH" and (".fibers" in o.name.lower() or "wool_fibers" in o.name.lower()):
+            bpy.data.objects.remove(o, do_unlink=True)
+
+    rt_meshes = [o for o in scene.objects if o.type == "MESH"]
+    for o in rt_meshes:
+        nv = len(o.data.vertices)
+        if nv > 25000:
+            ratio = max(0.08, min(0.35, 16000.0 / nv))
+            bpy.ops.object.select_all(action="DESELECT")
+            o.select_set(True)
+            bpy.context.view_layer.objects.active = o
+            amod = o.modifiers.get("Armature")
+            if amod:
+                amod.show_viewport = False
+            dec = o.modifiers.new("RealtimeDecimate", "DECIMATE")
+            dec.ratio = ratio
+            bpy.ops.object.modifier_apply(modifier=dec.name)
+            if amod:
+                amod.show_viewport = True
+
+    bpy.ops.object.select_all(action="DESELECT")
+    arm_obj.select_set(True)
+    for o in rt_meshes:
+        o.select_set(True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(rt_glb),
+        export_format="GLB",
+        use_selection=True,
+        export_skins=True,
+        export_animations=True,
+        export_nla_strips=True,
+        export_cameras=False,
+        export_lights=False,
+    )
+
+    # 5. Render smooth H.264 Animated Motion Reel looping ALL clips (using realtime scene + balanced lighting)
+    reel_created = False
+    if render_reel and shutil.which("ffmpeg"):
+        reel_dir = dest / "_reel_frames"
+        if reel_dir.exists():
+            shutil.rmtree(reel_dir)
+        reel_dir.mkdir(parents=True, exist_ok=True)
+        scene.render.resolution_x = 512
+        scene.render.resolution_y = 512
+        scene.cycles.samples = int(reel_samples)
+        if ad is not None:
+            for tr in ad.nla_tracks:
+                tr.mute = True
+        f_idx = 0
+        for cname in clips:
+            act = bpy.data.actions.get(cname)
+            if act is None:
+                continue
+            ad.action = act
+            cend = max(2, int(act.frame_range[1]))
+            step = 3 if cend >= 40 else 2
+            loops = 2 if cname in ("walk", "run", "waddle", "trot", "gallop", "flap") else 1
+            for lp in range(loops):
+                for raw_f in range(0, cend, step):
+                    scene.frame_set(raw_f)
+                    bpy.context.view_layer.update()
+                    fp = reel_dir / f"frame_{f_idx:04d}.png"
+                    scene.render.filepath = str(fp)
+                    bpy.ops.render.render(write_still=True)
+                    im = Image.open(fp).convert("RGB")
+                    dr = ImageDraw.Draw(im)
+                    dr.rectangle([(12, 12), (240, 40)], fill=(26, 28, 32))
+                    dr.text((22, 20), f"{stem}  |  {cname.upper()}", fill=(244, 240, 234))
+                    im.save(fp)
+                    f_idx += 1
+        if f_idx > 0:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-framerate", "12",
+                    "-i", str(reel_dir / "frame_%04d.png"),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-crf", "20", "-movflags", "+faststart",
+                    str(reel_p),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            reel_created = reel_p.exists()
+        shutil.rmtree(reel_dir, ignore_errors=True)
+
+    # 6. Write Rig + Deformation QA Report, README.txt, and Deliverables ZIP
+    files_meta = {
+        "hero_glb": str(hero_glb),
+        "realtime_glb": str(rt_glb),
+        "blend": str(blend_p),
+        "pose_sheet_hd": str(poses_p),
+        "animation_reel_mp4": str(reel_p) if reel_created else None,
+        "report_json": str(report_p),
+        "deliverables_zip": str(zip_p),
+    }
+    summary = {
+        "stem": stem,
+        "category": skel.category,
+        "bone_count": len(skel.bone_names),
+        "bones": skel.bone_names,
+        "clips": list(clips),
+        "fps": int(fps),
+        "deformation_qa": qa,
+        "deliverables": files_meta,
+    }
+    report_p.write_text(json.dumps(summary, indent=2))
+
+    readme_lines = [
+        f"{stem} — Standard Auto-Rig & Animate Deliverable Bundle",
+        "=" * 60,
+        f"Category : {skel.category} ({len(skel.bone_names)} bones, Dual-Quaternion skinning)",
+        f"Clips    : {', '.join(clips)} @ {fps} fps",
+        f"Deformation QA: p99 edge stretch = {qa['max_p99_edge_stretch']}x, max neck seam delta = {qa['max_neck_seam_delta_mm']} mm",
+        "",
+        "Included files:",
+        f"  1. {hero_glb.name} — Hero full-detail rigged & animated GLB",
+        f"  2. {rt_glb.name} — Realtime 60-FPS web/game-engine rigged GLB",
+        f"  3. {poses_p.name} — Balanced Filmic HD pose contact sheet (all clips)",
+        f"  4. {reel_p.name} — Rendered H.264 showcase video looping all clips" if reel_created else "  4. (animation_reel.mp4 skipped — ffmpeg not installed)",
+        f"  5. {report_p.name} — Machine-readable skeleton, clips & deformation QA report",
+        f"  (Editable Blender master saved alongside bundle as {blend_p.name})",
+    ]
+    readme_p.write_text("\n".join(readme_lines) + "\n")
+
+    with zipfile.ZipFile(zip_p, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for fp in (hero_glb, rt_glb, poses_p, report_p, readme_p):
+            if fp.exists():
+                zf.write(fp, fp.name)
+        if reel_created and reel_p.exists():
+            zf.write(reel_p, reel_p.name)
+
+    return summary
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -857,6 +1349,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--blend", default="", help="Optional path to also save rigged .blend")
     ap.add_argument("--preview", default="", help="Optional pose verification strip PNG path")
     ap.add_argument("--report", default="", help="Optional JSON summary path")
+    ap.add_argument("--deliverables-dir", default="", help="Output directory for the full standard deliverable bundle (Hero GLB, Realtime GLB, HD Pose Sheet, MP4 Reel, QA JSON, ZIP)")
+    ap.add_argument("--no-reel", action="store_true", help="Skip MP4 animation reel rendering when building deliverables")
     ns = ap.parse_args(args_raw)
 
     inp = Path(ns.input)
@@ -875,6 +1369,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         meshes, category=ns.category, clips=req_clips, fps=ns.fps
     )
 
+    if ns.deliverables_dir:
+        stem = out.stem.replace("_rigged", "") or inp.stem
+        summary = export_standard_deliverables(
+            arm_obj,
+            meshes,
+            skel,
+            created,
+            ns.deliverables_dir,
+            stem=stem,
+            fps=ns.fps,
+            hero_glb_path=out,
+            render_reel=not ns.no_reel,
+        )
+        if ns.report:
+            Path(ns.report).write_text(json.dumps(summary, indent=2))
+        print(json.dumps(summary, indent=2))
+        return 0
+
     if ns.blend:
         bpy.ops.wm.save_as_mainfile(filepath=str(ns.blend))
 
@@ -888,6 +1400,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         export_lights=False,
     )
 
+    qa = audit_rig_deformation(arm_obj, meshes, created)
     summary = {
         "input": str(inp),
         "output": str(out),
@@ -896,6 +1409,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "bones": skel.bone_names,
         "clips": created,
         "fps": ns.fps,
+        "deformation_qa": qa,
     }
     if ns.preview:
         render_pose_preview_sheet(arm_obj, meshes, created, ns.preview)
