@@ -721,6 +721,75 @@ link x.Color -> out.Surface
         )
         self.assertTrue(np.allclose(w_apron_bow[:, torso_cols].sum(axis=1), 1.0, atol=1e-5))
 
+    def test_segment_parts_uv_seam_weld_and_spatial_knn_hardening(self):
+        """Verify UV-seam-welded adjacency, locked_labels preservation, and 3D k-NN speckle cleanup."""
+        # Build a 12x12 triangulated grid split down the middle along a duplicated-vertex UV seam
+        nx, ny = 12, 12
+        verts = []
+        faces = []
+        # Left half x in [0, 6] and right half x in [6, 12] with SEPARATE vertex indices at x=6 (UV seam!)
+        def _add_half(x0, x1):
+            base = len(verts)
+            cols = x1 - x0 + 1
+            for j in range(ny + 1):
+                for i in range(x0, x1 + 1):
+                    verts.append([i * 0.01, j * 0.01, 0.0])
+            for j in range(ny):
+                for i in range(x1 - x0):
+                    a = base + j * cols + i
+                    b = a + 1
+                    c = a + cols
+                    d = c + 1
+                    faces.append([a, b, d])
+                    faces.append([a, d, c])
+        _add_half(0, 6)
+        _add_half(6, 12)
+        v = np.asarray(verts, dtype=np.float64)
+        f = np.asarray(faces, dtype=np.int32)
+        centroids = (v[f[:, 0]] + v[f[:, 1]] + v[f[:, 2]]) / 3.0
+
+        # Raw index adjacency splits along x=0.06 UV seam (2 components); welded adjacency unites into 1!
+        all_one = np.ones(len(f), dtype=np.int32)
+        adj_raw = segment_parts.build_face_adjacency(f)
+        adj_weld = segment_parts.build_face_adjacency(f, vertices=v, weld_eps=1e-4)
+        self.assertEqual(len(segment_parts.label_components(all_one, adj_raw)), 2)
+        self.assertEqual(len(segment_parts.label_components(all_one, adj_weld)), 1)
+
+        # Construct diagonal hairline (y > 0.08 + 0.25*x -> hair=2, else face=1), plus tiny locked eye=3
+        labels = np.where(centroids[:, 1] > 0.08 + 0.25 * centroids[:, 0], 2, 1).astype(np.int32)
+        eye_mask = np.linalg.norm(centroids[:, :2] - np.array([0.04, 0.045]), axis=1) < 0.011
+        labels[eye_mask] = 3
+        eye_count_orig = int((labels == 3).sum())
+        self.assertGreater(eye_count_orig, 0)
+
+        # Locked micro-part (eye=3) must survive complete_face_labels even with large min_component_ratio
+        comp_out = segment_parts.complete_face_labels(
+            labels, v, f, min_component_ratio=0.10, locked_labels=(3,)
+        )
+        self.assertEqual(int((comp_out == 3).sum()), eye_count_orig)
+
+        # Inject shadowed stitch-valley speckles (hair=2 inside face=1) and stray highlight flecks (face=1 in hair=2)
+        noisy = labels.copy()
+        freckle_a = np.argmin(np.linalg.norm(centroids[:, :2] - np.array([0.085, 0.045]), axis=1))
+        freckle_b = np.argmin(np.linalg.norm(centroids[:, :2] - np.array([0.025, 0.105]), axis=1))
+        noisy[freckle_a] = 2  # dark hair speck inside face
+        noisy[freckle_b] = 1  # bright skin speck inside hair bangs
+
+        pre_qa = segment_parts.audit_label_cleanliness(noisy, v, f, k=16, speckle_consensus=0.70, locked_labels=(3,))
+        self.assertGreaterEqual(pre_qa["speckle_count"], 2)
+        self.assertFalse(pre_qa["passed"])
+
+        cleaned = segment_parts.refine_labels_spatial_knn(
+            noisy, v, f, k_values=(16,), consensus=0.62, passes=2, locked_labels=(3,)
+        )
+        # Both speckles removed, locked eye untouched, diagonal hairline preserved!
+        self.assertEqual(int(cleaned[freckle_a]), 1)
+        self.assertEqual(int(cleaned[freckle_b]), 2)
+        self.assertEqual(int((cleaned == 3).sum()), eye_count_orig)
+        post_qa = segment_parts.audit_label_cleanliness(cleaned, v, f, k=16, speckle_consensus=0.70, locked_labels=(3,))
+        self.assertEqual(post_qa["speckle_count"], 0)
+        self.assertTrue(post_qa["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

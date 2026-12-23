@@ -102,7 +102,7 @@ Detailed in [SKILL.md](SKILL.md) and [DETAIL.md](DETAIL.md), v2 combines sculptu
 1. **Measured Silhouettes & Organic/Mechanical Primitives** — `sections.py` interpolates front/side/single-view CSV contours; `detail.py` provides capped-normal sweeps, watertight gears, chains, lathed keys, pins, bows, gathered hems, 3-layer pleated surfaces, helical curl locks, `organic_displace`, `knit_displace`, `running_stitch`, and outward-biased backlit `felt_fuzz` / wool fibers (`COLOR_0`).
 2. **Resolution-Invariant Procedural PBR & Swatch Sealing** — `surfaces.py` generates deterministic 512–4K tiles (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `wood`, `stone`, `leather`, `ceramic`) with resolution-invariant normal tilt scaling and physically recessed ply grooves + valley AO. `pack_swatch.py` turns 2×2 custom texture swatches into seamless periodic PBR sets and automatically fixes inverted-Y normal maps.
 3. **Editable Node-Graph DSL & Non-Overlapping UV Packing** — `shader_dsl.py` parses, validates, round-trips, and builds ShaderAgent-compatible Blender Principled BSDF node trees; `detail.pack_uv_atlas()` splits folded pleated geometry into non-overlapping `[0, 1]^2` UV charts.
-4. **Multi-View 2D-to-3D Modular Segmentation** — `segment_parts.py` renders multi-view RGB/depth + camera manifests and lifts 2D masks onto 3D mesh faces via depth-tested visibility voting, island pruning, and graph flood-fill label completion (`separate_mesh_by_labels()`).
+4. **Multi-View 2D-to-3D Modular Segmentation & Tint-Bleed Hardening** — `segment_parts.py` renders multi-view RGB/depth + camera manifests, lifts 2D masks onto 3D mesh faces via depth-tested visibility voting, welds glTF UV seams (`weld_eps=1e-4`) before island pruning and flood-fill (`locked_labels` preserves micro-parts like eyes, smiles, snaps, and buttons), applies UV-seam-immune multi-scale 3D spatial k-NN consensus cleanup (`refine_labels_spatial_knn()`), and enforces a speckle QA gate (`audit_label_cleanliness()`) before `separate_mesh_by_labels()`.
 5. **Automated Lookdev, Silhouette & Deformation QA** — `studio.py` + `multiview_qa.py` enforce GLB round-trip parity (`< 0.1 mm` bound drift), grazing-angle `--light-sweep` normal checks, flat-plastic texture-energy detection, 1-view or 8-view Silhouette IoU grading, and persistent HTTP Blender worker execution (`rig_utils.py`).
 
 ---
@@ -119,11 +119,11 @@ Detailed in [SKILL.md](SKILL.md) and [DETAIL.md](DETAIL.md), v2 combines sculptu
 | [sections.py](sections.py) | Pure Python | Multi-view (`z,left,right,front,back`) and single-view (`z,left,right` + `depth_ratio`) measured cross-section parser & interpolator |
 | [pack_swatch.py](pack_swatch.py) | Pure Python | 2×2 periodic seam sealing, inverted-Y normal detection/flipping, packed ORM synthesis |
 | [shader_dsl.py](shader_dsl.py) | Pure Python (+ Blender build) | ShaderAgent-compatible declarative material DSL parser, validator, serializer, and presets |
-| [segment_parts.py](segment_parts.py) | Pure Python (+ Blender split) | Multi-view depth-buffered 2D-mask backprojection, visibility voting, island pruning, label flood-fill |
+| [segment_parts.py](segment_parts.py) | Pure Python (+ Blender split) | Multi-view depth-buffered 2D-mask backprojection, UV-seam-welded adjacency, `locked_labels` flood-fill, multi-scale 3D spatial k-NN speckle cleanup (`refine_labels_spatial_knn`), and `audit_label_cleanliness` QA gate |
 | [multiview_qa.py](multiview_qa.py) | Pure Python | 1-view, 2×2 sheet, and 8-view Silhouette IoU & color/texture-energy QA with RGBA alpha, shadow trimming, `--ref-mask`, and signed boundary diagnostics |
 | [compare_masks.py](compare_masks.py) | Pure Python | Fast pairwise silhouette mask diff & overlay generator |
 | [examples.py](examples.py) & [studies.py](studies.py) | Blender | Runnable baseline builders (`radio`, `vessel`, `bird`) and high-detail studies (`bird` fibers, `dial` brass, `charm` v2 Hybrid Precision) |
-| [test_detail.py](test_detail.py) | Pure Python | **21 deterministic unit tests** covering geometry, PBR math, seam-continuity theorems, accessory isolation, UV packing, DSL, segmentation, and QA (run in CI on Python 3.11 & 3.12) |
+| [test_detail.py](test_detail.py) | Pure Python | **22 deterministic unit tests** covering geometry, PBR math, seam-continuity theorems, accessory isolation, UV-seam-welded spatial segmentation hardening, UV packing, DSL, and QA (run in CI on Python 3.11 & 3.12) |
 
 ---
 
@@ -286,13 +286,13 @@ python3 -m py_compile *.py
 python3 -m unittest -v test_detail
 ```
 
-| Test Group (`test_detail.py` — 21/21 Passing) | Verified Invariants |
+| Test Group (`test_detail.py` — 22/22 Passing) | Verified Invariants |
 | --- | --- |
 | **Auto-Rig Seam Continuity & Accessory Isolation** | Category auto-detection, all 5 skeletons, Seam-Continuity Theorem (`max diff == 0` at shared boundaries), $C^0$ soft top-K rank-swap continuity, 1 mm spatial Lipschitz continuity (`< 0.05`), satchel/braid/apron-bow bone isolation (`0.000000` arm/leg bleed) |
 | **Umeyama Alignment, Skinning & Worker** | Exact similarity recovery (`R, s, t`), glTF top-4 skin-weight sum & pruning, stdlib persistent HTTP Blender worker |
 | **Procedural Geometry & UV Packing** | Capped sweep normals, watertight `gear`/`chain`/`lathe`/`pin`, `bow`/`gather_profile`/`pleated_surface`/`curl_lock`, non-overlapping `pack_uv_atlas` |
 | **Procedural PBR & Swatch Sealing** | Deterministic tile generation, resolution-invariant normal tilt (512 vs 1024), recessed wool grooves & valley AO, 2×2 periodic seam sealing & inverted-Y normal fix |
-| **Shader DSL, Segmentation & Multi-View QA** | ShaderAgent DSL round-trip, 2D-mask-to-3D-face visibility voting & flood-fill, RGBA/shadow-trimmed/masked/sheet Silhouette IoU, organic plush lookdev QA |
+| **Shader DSL, Segmentation & Multi-View QA** | ShaderAgent DSL round-trip, 2D-mask-to-3D-face visibility voting & flood-fill, UV-seam-welded adjacency, `locked_labels` micro-part protection, 3D spatial k-NN speckle cleanup & `audit_label_cleanliness`, RGBA/shadow-trimmed/masked/sheet Silhouette IoU, organic plush lookdev QA |
 
 ---
 

@@ -192,9 +192,27 @@ def backproject_2d_masks_to_faces(
     return best
 
 
-def build_face_adjacency(faces: np.ndarray) -> Dict[int, Set[int]]:
-    """Build triangle edge-sharing adjacency graph in pure Python/NumPy."""
+def build_face_adjacency(
+    faces: np.ndarray,
+    vertices: Optional[np.ndarray] = None,
+    weld_eps: float = 1e-4,
+) -> Dict[int, Set[int]]:
+    """Build triangle edge-sharing adjacency graph, optionally welding UV seams.
+
+    When ``vertices`` is provided and ``weld_eps > 0``, coincident 3D vertex
+    positions are quantized to a ``weld_eps`` grid before pairing edges so
+    glTF/OBJ UV seam splits never shatter continuous regions (such as faces or
+    garments) into disconnected islands.
+    """
     f = np.asarray(faces, dtype=np.int32)
+    if vertices is not None and weld_eps > 0.0 and len(f) > 0:
+        v = np.asarray(vertices, dtype=np.float64)
+        q = np.rint(v / float(weld_eps)).astype(np.int64)
+        q -= q.min(axis=0)
+        strides = (q.max(axis=0) + 2).astype(np.int64)
+        keys = q[:, 0] * (strides[1] * strides[2]) + q[:, 1] * strides[2] + q[:, 2]
+        _, inv = np.unique(keys, return_inverse=True)
+        f = inv[f].astype(np.int32)
     edge_to_faces: Dict[Tuple[int, int], List[int]] = defaultdict(list)
     for fi in range(len(f)):
         v0, v1, v2 = int(f[fi, 0]), int(f[fi, 1]), int(f[fi, 2])
@@ -247,13 +265,17 @@ def complete_face_labels(
     min_component_ratio: float = 0.025,
     adjacent_iters: int = 64,
     knn_k: int = 3,
+    locked_labels: Sequence[int] = (),
+    weld_eps: float = 1e-4,
 ) -> np.ndarray:
     """Clean tiny stray label islands and fill occluded/unlabeled faces cleanly.
 
     Implements GeoSAM2's three-stage label completion in pure NumPy:
       1. Drop tiny disconnected components smaller than ``min_component_ratio``
-         of the largest component in *both* face count and surface area.
-      2. Flood-fill unlabeled faces via iterative edge-adjacency majority voting.
+         of the largest component in *both* face count and surface area
+         (skipping any label listed in ``locked_labels`` so precision micro-parts
+         like eyes, stitched smiles, buttons, or brass snaps are never pruned).
+      2. Flood-fill unlabeled faces via iterative UV-seam-welded adjacency voting.
       3. Assign any remaining isolated unlabeled faces via k-NN centroid voting.
     """
     labels = np.asarray(face_labels, dtype=np.int32).copy()
@@ -265,15 +287,19 @@ def complete_face_labels(
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
     areas = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
     centroids = (a + b + c) / 3.0
-    adj = build_face_adjacency(f)
+    adj = build_face_adjacency(f, vertices=v, weld_eps=weld_eps)
+    locked_set = {int(x) for x in locked_labels}
 
-    # Stage 1: prune tiny noise islands
+    # Stage 1: prune tiny noise islands (never prune protected micro-parts)
     comps = label_components(labels, adj)
     if comps and min_component_ratio > 0.0:
         comp_areas = [float(sum(areas[fi] for fi in comp)) for comp in comps]
         max_sz = max(len(comp) for comp in comps)
         max_ar = max(comp_areas)
         for comp, ar in zip(comps, comp_areas):
+            first_lbl = int(labels[next(iter(comp))])
+            if first_lbl in locked_set:
+                continue
             if len(comp) < max_sz * min_component_ratio and ar < max_ar * min_component_ratio:
                 for fi in comp:
                     labels[fi] = 0
@@ -315,6 +341,156 @@ def complete_face_labels(
                 labels[fi] = Counter(nn_lbls[idx_local].tolist()).most_common(1)[0][0]
 
     return labels
+
+
+def _query_spatial_knn(points: np.ndarray, k: int) -> np.ndarray:
+    """Return ``(N, k)`` nearest-neighbor indices in 3D space (cKDTree if available, else chunked NumPy)."""
+    pts = np.asarray(points, dtype=np.float64)
+    n = len(pts)
+    k_eff = max(1, min(int(k), n))
+    try:
+        from scipy.spatial import cKDTree
+        tree = cKDTree(pts)
+        _, nn = tree.query(pts, k=k_eff, workers=-1)
+        return np.asarray(nn, dtype=np.int32).reshape(n, k_eff)
+    except Exception:
+        out = np.empty((n, k_eff), dtype=np.int32)
+        chunk = 512
+        for start in range(0, n, chunk):
+            sub = pts[start:start + chunk]
+            diff = sub[:, None, :] - pts[None, :, :]
+            d2 = np.einsum("ijk,ijk->ij", diff, diff)
+            nn = np.argpartition(d2, k_eff - 1, axis=1)[:, :k_eff]
+            out[start:start + chunk] = nn
+        return out
+
+
+def refine_labels_spatial_knn(
+    face_labels: np.ndarray,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    k_values: Sequence[int] = (48, 160),
+    consensus: float = 0.60,
+    passes: int = 3,
+    locked_labels: Sequence[int] = (),
+    active_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """UV-seam-immune multi-scale 3D spatial k-NN consensus label cleanup.
+
+    Removes shadowed stitch-valley speckles, highlight flecks, and tiny
+    color-threshold freckles trapped inside textured regions without eroding
+    curved part boundaries (such as diagonal hairlines, collars, or hems, where
+    local consensus stays near 50% < ``consensus``).
+
+    Protected ``locked_labels`` (e.g., glossy bead eyes, stitched smiles, brass
+    snaps) are never eroded into surrounding labels, while enclosed speckles
+    *inside* a locked micro-part are still cleanly filled into that locked label.
+    """
+    labels = np.asarray(face_labels, dtype=np.int32).copy()
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int32)
+    n_f = len(f)
+    if n_f == 0:
+        return labels
+
+    centroids = (v[f[:, 0]] + v[f[:, 1]] + v[f[:, 2]]) / 3.0
+    if active_mask is not None:
+        sub_idx = np.flatnonzero(np.asarray(active_mask, dtype=bool))
+    else:
+        sub_idx = np.arange(n_f, dtype=np.int32)
+    if len(sub_idx) < 4:
+        return labels
+
+    sub_pts = centroids[sub_idx]
+    locked_set = {int(x) for x in locked_labels}
+    thresh = float(consensus)
+
+    for scale_i, k_req in enumerate(k_values):
+        k_eff = min(int(k_req), len(sub_idx))
+        if k_eff < 3:
+            continue
+        nn = _query_spatial_knn(sub_pts, k_eff)
+        n_pass = int(passes) if scale_i == 0 else 1
+        scale_thresh = thresh if scale_i == 0 else max(thresh, 0.68)
+
+        for _ in range(n_pass):
+            cur = labels[sub_idx]
+            nb_l = cur[nn]  # (M, k_eff)
+            uniq = [int(u) for u in np.unique(cur) if int(u) > 0]
+            if len(uniq) <= 1:
+                break
+            best_frac = np.zeros(len(sub_idx), dtype=np.float32)
+            best_lbl = cur.copy()
+            for u in uniq:
+                frac = (nb_l == u).mean(axis=1)
+                better = frac > best_frac
+                best_frac[better] = frac[better]
+                best_lbl[better] = u
+
+            new_cur = cur.copy()
+            flip = (best_lbl != cur) & (best_frac >= scale_thresh)
+            if locked_set:
+                is_locked = np.isin(cur, list(locked_set))
+                # Never erode a locked micro-part; still allow speckles inside a locked part to fill in.
+                flip &= ~is_locked
+            new_cur[flip] = best_lbl[flip]
+            if not np.any(new_cur != cur):
+                break
+            labels[sub_idx] = new_cur
+
+    return labels
+
+
+def audit_label_cleanliness(
+    face_labels: np.ndarray,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    k: int = 48,
+    speckle_consensus: float = 0.72,
+    locked_labels: Sequence[int] = (),
+    max_speckle_ratio: float = 0.005,
+) -> Dict[str, Any]:
+    """Quantitatively audit a modular segmentation for trapped speckles/freckles.
+
+    Counts non-locked faces whose 3D ``k``-NN neighborhood has at least
+    ``speckle_consensus`` agreement on a *different* label — the exact signature
+    of shadowed stitch-valley freckles or stray highlight specks that cause dark
+    mottling under per-part tint multiplication.
+    """
+    labels = np.asarray(face_labels, dtype=np.int32)
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int32)
+    n_f = len(f)
+    if n_f == 0:
+        return {"total_faces": 0, "speckle_count": 0, "speckle_ratio": 0.0, "passed": True}
+
+    centroids = (v[f[:, 0]] + v[f[:, 1]] + v[f[:, 2]]) / 3.0
+    k_eff = min(int(k), n_f)
+    nn = _query_spatial_knn(centroids, k_eff)
+    nb_l = labels[nn]
+    uniq = [int(u) for u in np.unique(labels) if int(u) > 0]
+    best_frac = np.zeros(n_f, dtype=np.float32)
+    best_lbl = labels.copy()
+    for u in uniq:
+        frac = (nb_l == u).mean(axis=1)
+        better = frac > best_frac
+        best_frac[better] = frac[better]
+        best_lbl[better] = u
+
+    speckle = (best_lbl != labels) & (best_frac >= float(speckle_consensus))
+    if locked_labels:
+        speckle &= ~np.isin(labels, [int(x) for x in locked_labels])
+    cnt = int(speckle.sum())
+    ratio = float(cnt / max(n_f, 1))
+    return {
+        "total_faces": int(n_f),
+        "speckle_count": cnt,
+        "speckle_ratio": round(ratio, 6),
+        "unique_labels": uniq,
+        "passed": bool(ratio <= float(max_speckle_ratio)),
+    }
 
 
 def render_multiview_depth(
