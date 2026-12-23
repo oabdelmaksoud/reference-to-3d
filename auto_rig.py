@@ -355,8 +355,14 @@ def compute_capsule_skin_weights(
         allowed: Optional[Tuple[str, ...]] = None
         if any(k in hl for k in ("ear",)):
             allowed = ("ear_L", "ear_R", "head")
-        elif any(k in hl for k in ("hat", "eye", "glint", "head", "cheek", "hair", "beak", "bill", "glasses", "nose")):
+        elif any(k in hl for k in ("hat", "eye", "glint", "cheek", "beak", "bill", "glasses", "nose")):
+            allowed = ("head",)
+        elif any(k in hl for k in ("head", "hair")):
             allowed = ("head", "ear_L", "ear_R")
+        elif any(k in hl for k in ("overall", "dungaree", "jumpsuit")):
+            allowed = ("torso", "leg_L", "leg_R", "tail")
+        elif "sweater" in hl and "sleeve" in hl:
+            allowed = ("arm_L", "arm_R", "torso")
         elif any(k in hl for k in ("wing", "arm", "sleeve", "mitt", "glove", "hand", "flipper")):
             allowed = ("arm_L", "arm_R")
         elif any(k in hl for k in ("boot", "shoe", "foot", "feet", "leg", "paw", "pant", "trouser")):
