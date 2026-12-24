@@ -685,6 +685,135 @@ class LimbSkinning(BlenderCase):
         for name in ("Sleeve_L", "Sleeve_R", "Glove_L", "Glove_R"):
             self.assertLess(self.limb_weights(parts[name], skel, "leg_").max(), 0.05, name)
 
+    def test_sleeves_on_narrow_shoulders_keep_the_arm(self):
+        parts = self.body()
+        for side, sign in (("L", 1), ("R", -1)):
+            bpy.data.objects.remove(parts.pop(f"Arm_{side}"))
+            points, faces = [], []
+            for k in range(25):  # puffed tube from beside the neck, past the hips
+                t = k / 24
+                x, z, r = 0.115 + 0.20 * t, 1.38 - 0.48 * t, 0.045 + 0.075 * np.sin(np.pi * t)
+                points += [(sign * (x + r * np.cos(a)), r * np.sin(a), z)
+                           for a in np.linspace(0, 2 * np.pi, 24, endpoint=False)]
+            faces = [(k * 24 + i, k * 24 + (i + 1) % 24, (k + 1) * 24 + (i + 1) % 24, (k + 1) * 24 + i)
+                     for k in range(24) for i in range(24)]
+            mesh = bpy.data.meshes.new("Sleeve")
+            mesh.from_pydata(points, [], faces)
+            parts[f"Sleeve_{side}"] = bpy.data.objects.new(f"Sleeve_{side}", mesh)
+            bpy.context.collection.objects.link(parts[f"Sleeve_{side}"])
+        auto_rig.build_rig_and_animations_in_blender(list(parts.values()), category="humanoid", clips=["wave"])
+        for side in "LR":
+            sleeve = parts[f"Sleeve_{side}"]
+            hips = {g.index for g in sleeve.vertex_groups if g.name in ("hips", "spine")}
+            pulled = [sum(g.weight for g in v.groups if g.group in hips) for v in sleeve.data.vertices]
+            self.assertLess(max(pulled), 0.05, side)
+
+    def test_open_waistcoat_stays_on_the_torso(self):
+        for gap, arm_x, has_sleeves in ((0.065, 0.31, False), (0.05, 0.27, False), (0.065, 0.31, True)):
+            with self.subTest(gap=gap, arm_x=arm_x, has_sleeves=has_sleeves):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                halves = []
+                for side, sign in (("L", 1), ("R", -1)):
+                    points = []
+                    for z in np.linspace(0.85, 1.42, 21):
+                        rx = 0.25 * max(1 - ((z - 1.15) / 0.37) ** 2, 0.15) ** 0.5
+                        edge = np.arccos(min(gap / rx, 1.0))
+                        points += [(sign * rx * np.cos(a), 0.68 * rx * np.sin(a), z) for a in np.linspace(-edge, edge, 33)]
+                    faces = [(k * 33 + i, k * 33 + i + 1, (k + 1) * 33 + i + 1, (k + 1) * 33 + i)
+                             for k in range(20) for i in range(32)]
+                    if has_sleeves:
+                        start = len(points)
+                        points += [(sign * (arm_x + 0.08 * np.cos(a)), 0.08 * np.sin(a), z)
+                                   for z in np.linspace(0.85, 1.36, 21) for a in np.linspace(0, 2 * np.pi, 24, endpoint=False)]
+                        faces += [(start + k * 24 + i, start + k * 24 + (i + 1) % 24,
+                                   start + (k + 1) * 24 + (i + 1) % 24, start + (k + 1) * 24 + i)
+                                  for k in range(20) for i in range(24)]
+                        # Sew the sleeve to the side of the jacket along the armhole.
+                        faces += [(k * 33 + 16, start + k * 24 + 12, start + (k + 1) * 24 + 12, (k + 1) * 33 + 16)
+                                  for k in range(14, 19)]
+                    mesh = bpy.data.meshes.new(f"Waistcoat_{side}")
+                    mesh.from_pydata(points, [], faces)
+                    halves.append(bpy.data.objects.new(f"Waistcoat_{side}", mesh))
+                    bpy.context.collection.objects.link(halves[-1])
+                clips = ["run", "wave"]
+                arm, _, _ = auto_rig.build_rig_and_animations_in_blender(
+                    [*self.body(arm_x=arm_x).values(), *halves], category="humanoid", clips=clips)
+                qa = auto_rig.audit_rig_deformation(arm, halves, clips)
+                self.assertLess(qa["max_p99_edge_stretch"], 4.5 if has_sleeves else 3.5)
+
+    def test_trim_on_a_cuff_or_boot_does_not_follow_the_skirt_beside_it(self):
+        def disc(name, center):
+            bpy.ops.mesh.primitive_cylinder_add(vertices=16, radius=0.012, depth=0.004, location=center, rotation=(0, np.pi / 2, 0))
+            bpy.context.object.name = name
+            return bpy.context.object
+
+        arm_x, leg_x = 0.34, 0.13
+        cuff = arm_x - 0.06 * (1 - ((0.85 - 1.12) / 0.33) ** 2) ** 0.5 - 0.004
+        boot = leg_x + 0.09 * (1 - ((0.11 - 0.07) / 0.07) ** 2) ** 0.5 + 0.003
+        for name, limb, center, top, hem, bottom in (
+            ("Stud", "arm_L", (cuff, 0, 0.85), 0.312, 0.312, 0.45), ("Lace", "leg_L", (boot, -0.06, 0.11), 0.21, 0.226, 0.06),
+        ):
+            with self.subTest(name):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                points = [((hem + (top - hem) * t) * np.cos(a), 0.9 * (hem + (top - hem) * t) * np.sin(a), bottom + (1 - bottom) * t)
+                          for t in np.linspace(0, 1, 25) for a in np.linspace(0, 2 * np.pi, 48, endpoint=False)]
+                faces = [(k * 48 + i, k * 48 + (i + 1) % 48, (k + 1) * 48 + (i + 1) % 48, (k + 1) * 48 + i)
+                         for k in range(24) for i in range(48)]
+                mesh = bpy.data.meshes.new("Skirt")
+                mesh.from_pydata(points, [], faces)
+                skirt = bpy.data.objects.new("Skirt", mesh)
+                bpy.context.collection.objects.link(skirt)
+                trim = disc(name, center)
+                bpy.context.view_layer.update()
+                _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+                    [*self.body(arm_x=arm_x, leg_x=leg_x).values(), skirt, trim], category="humanoid", clips=["walk"])
+                names = {g.index: g.name for g in trim.vertex_groups}
+                cloth = max(sum(g.weight for g in v.groups if names[g.group] in ("hips", "thigh_L", "thigh_R"))
+                            for v in trim.data.vertices)
+                self.assertGreater(self.limb_weights(trim, skel, limb).min(), 0.9)
+                self.assertLess(cloth, 0.1)
+
+    def test_embroidery_across_the_middle_hangs_with_the_skirt(self):
+        def tube(path, radius=0.004, closed=False):
+            """Build a thin square tube along ``path``."""
+            path = np.array(path)
+            points = [tuple(p + radius * np.array(d)) for p in path for d in ((1, 0, 0), (0, -1, 0), (-1, 0, 0), (0, 0, 1))]
+            count = len(path) if closed else len(path) - 1
+            faces = [(4 * i + k, 4 * i + (k + 1) % 4, 4 * ((i + 1) % len(path)) + (k + 1) % 4, 4 * ((i + 1) % len(path)) + k)
+                     for i in range(count) for k in range(4)]
+            mesh = bpy.data.meshes.new("Embroidery")
+            mesh.from_pydata(points, [], faces)
+            obj = bpy.data.objects.new("Embroidery", mesh)
+            bpy.context.collection.objects.link(obj)
+            return obj
+
+        def on_skirt(angle, z, lift=0.004):
+            r = 0.34 - 0.13 * (z - 0.5) / 0.5 + lift
+            return (r * np.cos(angle), 0.75 * r * np.sin(angle), z)
+
+        points = [on_skirt(a, z, 0.0) for z in np.linspace(0.5, 1.0, 17)
+                  for a in np.linspace(0, 2 * np.pi, 96, endpoint=False)]
+        faces = [(i * 96 + k, i * 96 + (k + 1) % 96, (i + 1) * 96 + (k + 1) % 96, (i + 1) * 96 + k)
+                 for i in range(16) for k in range(96)]
+        mesh = bpy.data.meshes.new("Skirt")
+        mesh.from_pydata(points, [], faces)
+        skirt = bpy.data.objects.new("Skirt", mesh)
+        bpy.context.collection.objects.link(skirt)
+        around = np.linspace(0, 2 * np.pi, 96, endpoint=False)
+        trims = {
+            "hem": tube([on_skirt(a, 0.52 + 0.012 * np.sin(8 * a)) for a in around], closed=True),
+            "slanted hem": tube([on_skirt(a, 0.56 + 0.04 * np.sin(a)) for a in around], closed=True),
+            "sprig": tube([on_skirt(-np.pi / 2 + a, 0.62 + a / 4) for a in np.linspace(-0.2, 0.2, 9)]),
+        }
+        arm, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            [*self.body().values(), skirt, *trims.values()], category="humanoid", clips=["run"])
+        cloth = np.array([v.co for v in skirt.data.vertices])
+        for name, trim in trims.items():
+            nearest = [int(np.linalg.norm(cloth - np.array(v.co), axis=1).argmin()) for v in trim.data.vertices]
+            for limb in ("leg_L", "leg_R"):
+                difference = self.limb_weights(trim, skel, limb) - self.limb_weights(skirt, skel, limb)[nearest]
+                self.assertLess(np.abs(difference).max(), 0.15, (name, limb))
+
     def test_stitches_and_patch_move_with_the_torso_under_them(self):
         parts = self.body(arm_x=0.31)
         torso = parts["Torso"]

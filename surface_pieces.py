@@ -7,6 +7,7 @@ import numpy as np
 
 SAMPLES_PER_PIECE = 64
 LYING_ON_SHARE = 0.5  # a patch or stitch touches its surface nearly everywhere, a resting mitt in one spot
+ELSEWHERE_SHARE = 0.1  # trim belongs elsewhere if more of it than this is closer to a sleeve or boot
 SEWN_EDGE_SHARE = 0.1  # a panel cut from a coat may meet it along a small part of its open edge
 
 
@@ -158,6 +159,64 @@ def find_host_pieces(
             yield piece, host
 
 
+def find_trim(surface: Surface, index: PieceIndex, hosts: Sequence[int], reach: float) -> Iterator[Tuple[int, int]]:
+    """Yield ``(piece, host)`` for pieces that lie within ``reach`` of a larger host all over.
+
+    A leg or trousers inside a skirt touch it only on the outside, so they do not count. Neither does a
+    stud on a cuff or a lace on a boot, which is closer to that sleeve or boot than to the skirt. Trim
+    may lie on larger trim, which is found first.
+    """
+    members, size, tree, polygon_piece = index
+    if not hosts:
+        return
+    host_of = {host: host for host in hosts}
+    on_hosts = surface.points[np.concatenate([members[host] for host in hosts])]
+    low, high = on_hosts.min(axis=0) - reach, on_hosts.max(axis=0) + reach
+    for piece in sorted(members, key=lambda p: -size[p]):
+        points = surface.points[members[piece]]
+        if (points < low).any() or (points > high).any():
+            continue
+        sample = points[_sample(np.arange(len(points)))].tolist()
+        closeness: Dict[int, float] = {}
+        elsewhere = 0
+        for point in sample:
+            near = [(hit[3], polygon_piece[hit[2]]) for hit in tree.find_nearest_range(point, reach)]
+            near = [(gap, p) for gap, p in near if size[p] > size[piece]]
+            gap, host = min(((gap, host_of[p]) for gap, p in near if p in host_of), default=(0.0, -1))
+            if host < 0:
+                break
+            elsewhere += min(near)[1] not in host_of
+            closeness[host] = closeness.get(host, 0.0) + 1.0 / (gap + 0.01 * reach)
+        else:
+            if elsewhere > ELSEWHERE_SHARE * len(sample):
+                continue
+            host = max(closeness, key=closeness.get)
+            host_of.setdefault(piece, host)
+            yield piece, host
+
+
+def surrounds_bone(points: np.ndarray, head: np.ndarray, tail: np.ndarray, opening: float) -> bool:
+    """Tell whether ``points`` lie all around a bone, with no gap wider than ``opening`` radians.
+
+    Each third of the bone is checked, because a waistcoat surrounds the shoulder end of an arm bone too.
+    """
+    along = tail - head
+    length = max(float(np.linalg.norm(along)), 1e-9)
+    axis = along / length
+    first = np.cross(axis, np.eye(3)[np.argmin(np.abs(axis))])
+    second = np.cross(axis, first)
+    from_head = points - head
+    third = np.floor(3.0 * (from_head @ axis) / length)
+    for part in range(3):
+        beside = from_head[third == part]
+        if len(beside) < 3:
+            return False
+        angles = np.sort(np.arctan2(beside @ second, beside @ first))
+        if np.diff(angles, append=angles[0] + 2.0 * np.pi).max() > opening:
+            return False
+    return True
+
+
 def _distance_to_segments(point: np.ndarray, heads: np.ndarray, tails: np.ndarray) -> float:
     along = tails - heads
     t = np.clip(((point - heads) * along).sum(axis=1) / np.maximum((along ** 2).sum(axis=1), 1e-12), 0.0, 1.0)
@@ -181,12 +240,16 @@ def find_pieces_on_body(
         middle = 0.5 * (points.min(axis=0) + points.max(axis=0))
         if _distance_to_segments(middle, heads, tails) <= 0.5 * size[piece]:
             continue
+        sample = points[_sample(np.arange(len(points)))].tolist()
         gaps: Dict[int, float] = {}
-        for point in points[_sample(np.arange(len(points)))].tolist():
-            for hit in tree.find_nearest_range(point, reach):
-                p = polygon_piece[hit[2]]
-                if size[p] > size[piece]:
-                    gaps[p] = min(hit[3], gaps.get(p, reach))
+        for radius in (reach / 16, reach / 4, reach):  # in dense hair the nearest piece is found at once
+            for point in sample:
+                for hit in tree.find_nearest_range(point, radius):
+                    p = polygon_piece[hit[2]]
+                    if size[p] > size[piece]:
+                        gaps[p] = min(hit[3], gaps.get(p, radius))
+            if gaps:
+                break
         host = min(gaps, key=gaps.get, default=None)
         if host is not None and host not in limb_pieces:
             limb_pieces.discard(piece)

@@ -790,6 +790,16 @@ link x.Color -> out.Surface
                 points = np.array([[-0.2, -0.1, 0.0], [0.2, 0.1, top]])
                 self.assertEqual(auto_rig.detect_category(points, list(bounds), bounds), expected)
 
+    def test_hair_ornaments_are_not_animal_ears(self):
+        body = np.array([[x, 0.0, z] for x in np.linspace(-0.2, 0.2, 9) for z in np.linspace(0.0, 0.8, 30)])
+        peaks = np.array([[sign * x, 0.0, z] for sign in (-1, 1) for x in (0.1, 0.15) for z in np.linspace(0.85, 1.0, 10)])
+        points = np.concatenate([body, peaks])
+        self.assertEqual(auto_rig.detect_category(points, ["Head", "Hair", "Body"]), "humanoid")
+        self.assertEqual(auto_rig.detect_category(points, ["Head", "Body"]), "biped_ears")
+        # A tuft of hair between two ears does not make them hair.
+        bounds = {"Hair_Tuft": ((-0.03, 0.0, 0.8), (0.03, 0.0, 0.9)), "Lop_L": ((0.1, 0.0, 0.85), (0.15, 0.0, 1.0))}
+        self.assertEqual(auto_rig.detect_category(points, list(bounds), bounds), "biped_ears")
+
     def test_ears_are_told_apart_without_a_head_part(self):
         for name, low, high, expected in (
             ("human", 0.68, 0.80, "humanoid"), ("upright", 0.80, 1.00, "biped_ears"), ("floppy", 0.60, 0.89, "biped_ears"),

@@ -131,7 +131,7 @@ flowchart LR
 | **PBR, Shaders & Retopo** | [surfaces.py](surfaces.py), [pack_swatch.py](pack_swatch.py), [shader_dsl.py](shader_dsl.py), [retopo_bake.py](retopo_bake.py) | 11 resolution-invariant procedural PBR tiles (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `wood`, `stone`, `leather`, `ceramic`) with 8- or 16-bit normal/height PNG export (`--bit-depth 16 --height`) and anisotropic `--tangent` flow maps; 2×2 periodic swatch seam sealing; ShaderAgent-compatible DSL; QuadriFlow quad retopology + Cycles Normal/AO/Diffuse baking (`quad_retopo_and_bake`) and WebP/Draco GLB optimization (`optimize_glb_realtime`) |
 | **Studio & QA** | [studio.py](studio.py), [multiview_qa.py](multiview_qa.py), [compare_masks.py](compare_masks.py) | Headless Cycles renderer (`--id-map`, `--light-sweep`, `--match-view`, `--turntable8`, `--auto-rig`); GLB round-trip parity (`< 0.1 mm` bound drift, linear tint, ORM, `BLEND` checks); 1-view / sheet Silhouette IoU (RGBA alpha, studio white, or `--ref-mask`), shadow trimming, signed proportion diagnostics, and tactile texture-energy grading |
 | **Rigging & Worker** | [auto_rig.py](auto_rig.py), [surface_pieces.py](surface_pieces.py), [rig_utils.py](rig_utils.py) | 5 parametric skeletons, part-bounds seam fitting, Dual-Quaternion continuous 3D Gaussian or surface Laplacian heat-diffusion skinning (`--skinning capsule\|heat`), 2-bone sagittal leg IK foot grounding, damped-spring secondary physics (ears/tails), Umeyama alignment, $C^0$ soft top-4 glTF weights, deformation & physics QA (`audit_rig_deformation`, `audit_pose_physics`), AgX lookdev, and stdlib HTTP Blender worker |
-| **Examples, Tests & Guides** | [examples.py](examples.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 44 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](SKILL.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
+| **Examples, Tests & Guides** | [examples.py](examples.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 45 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](SKILL.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
 
 ---
 
@@ -171,7 +171,7 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 
 ## Testing & CI
 
-Run the 44 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
+Run the 45 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
 
 ```sh
 python3 -m pip install -r requirements.txt

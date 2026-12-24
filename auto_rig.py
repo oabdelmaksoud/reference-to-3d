@@ -74,6 +74,7 @@ TORSO_PARTS = ("overall", "torso", "body", "coat", "bodice", "dungaree")
 SLEEVE_PARTS = ("sleeve", "arm")
 HAND_PARTS = ("mitt", "glove", "hand")
 BOOT_PARTS = ("boot", "shoe", "foot", "feet")
+HAIR_PARTS = ("hair", "wig")
 LEG_PARTS = ("leg", "legging", "thigh", "trouser", "pants", "shorts", "jeans")  # whole words
 # The hip joint sits this far down the legs, as a share of their length. Legs that end below
 # LEG_TOP_MIN of the figure are leg warmers or patches and say nothing about the hips.
@@ -217,11 +218,16 @@ def detect_category(
     if wy > hz * 1.15 and wy > wx * 1.20:
         return "quadruped"
 
-    # Tall standing figure: check if upper 18% splits into two lateral peaks (bunny/animal ears)
+    # Tall standing figure: check if upper 18% splits into two lateral peaks (bunny/animal ears).
+    # On a figure with a full head of hair, those peaks are the hair and what is pinned in it.
     if hz >= wx * 1.15:
         zn = (v[:, 2] - bmin[2]) / hz
         top_v = v[zn > 0.84]
-        if len(top_v) > 20:
+        top_width = float(np.ptp(top_v[:, 0]))
+        widths = [float(high[0]) - float(low[0]) for low, high in
+                  ((part_bounds or {}).get(n, (bmin, bmax)) for n in part_names or () if _names_part(n, HAIR_PARTS))]
+        has_hair = any(width > 0.5 * top_width for width in widths)  # wider than a tuft or a bow
+        if len(top_v) > 20 and not has_hair:
             x_center = 0.5 * (bmin[0] + bmax[0])
             top_x = top_v[:, 0] - x_center
             mid_gap = (np.abs(top_x) < wx * 0.06).mean()
@@ -550,6 +556,16 @@ BRANCH_BLEND = 0.015
 MIDLINE_BLEND = 0.055
 # A piece that crosses the midline by up to this share of its width still belongs to one side.
 MIDLINE_OVERLAP = 0.10
+# On narrow shoulders a sleeve reaches into the midline band. It may, with up to this share of its
+# points, but no closer to the midline than this share of the band.
+SLEEVE_OVERLAP = 0.25
+SLEEVE_CLEARANCE = 0.5
+# Such a sleeve surrounds an arm bone, apart from an opening of at most this angle in radians.
+SLEEVE_OPENING = 0.5 * math.pi
+# It comes near the midline only at the shoulder, while the edge of a jacket half runs down to the waist.
+# All but a few of its points are also this close to the arm, in skeleton sizes.
+SLEEVE_RADIUS = 0.12
+SLEEVE_STRAY = 0.05
 # A piece reaching this far below the hips, in skeleton sizes, as one tube around both legs is a skirt.
 SKIRT_DROP = 0.04
 # Trousers and skirts start at least this far below the shoulders, in skeleton sizes, and have no arms.
@@ -573,6 +589,8 @@ FREE_ARM_END = 0.02
 HAND_END = 0.05
 # How close, in skeleton sizes, a patch or panel must be to a surface to move with it.
 HOST_REACH = 0.004
+# How close, in skeleton sizes, all of a stitch, trim or ruffle edge must be to a skirt to hang with it.
+TRIM_REACH = 0.008
 # How close a pocket or holster must be to the body to move with it instead of the nearest limb.
 BODY_REACH = 0.02
 
@@ -580,6 +598,28 @@ BODY_REACH = 0.02
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
+
+
+def _is_off_midline(points: np.ndarray, vx: np.ndarray, skel: SkeletonSpec, scale: float) -> bool:
+    """Tell whether a piece lies on one side of the body, clear of the band around the midline.
+
+    A puffed sleeve, which surrounds an arm bone, may reach a little into the band.
+    """
+    if vx.min() <= 0.0 <= vx.max():
+        return False
+    band, from_midline = MIDLINE_BLEND * scale, np.abs(vx)
+    if from_midline.min() > band:
+        return True
+    if from_midline.min() <= SLEEVE_CLEARANCE * band or np.mean(from_midline <= band) > SLEEVE_OVERLAP:
+        return False
+    z_shoulder, z_hip = (float(skel.heads[skel.bone_names.index(bone), 2]) for bone in ("upper_arm_L", "hips"))
+    if points[from_midline <= band, 2].min() < 0.5 * (z_shoulder + z_hip):
+        return False
+    arms = [i for i, bone in enumerate(skel.bone_names) if bone.startswith(("upper_arm_", "forearm_"))]
+    from_arm = np.sqrt(_point_to_segment_dist2(points, skel.heads[arms], skel.tails[arms]).min(axis=1))
+    if np.mean(from_arm > SLEEVE_RADIUS * scale) > SLEEVE_STRAY:
+        return False
+    return any(surface_pieces.surrounds_bone(points, skel.heads[i], skel.tails[i], SLEEVE_OPENING) for i in arms)
 
 
 def _leg_distance_share(vx: np.ndarray, d2: np.ndarray, skel: SkeletonSpec) -> np.ndarray:
@@ -645,9 +685,9 @@ def choose_piece_limbs(
     may_be_trousers: List[np.ndarray] = []
     may_be_tops: List[np.ndarray] = []
     separate_arms: Set[float] = set()
-    for idx in surface_pieces.members_by_piece(pieces).values():
-        one_sided = vx[idx].min() > 0.0 or vx[idx].max() < 0.0
-        if one_sided and np.abs(vx[idx]).min() > MIDLINE_BLEND * scale:
+    members = surface_pieces.members_by_piece(pieces)
+    for idx in members.values():
+        if _is_off_midline(points[idx], vx[idx], skel, scale):
             if np.median(nearness[idx]) > 0.5 and np.linalg.norm(np.ptp(points[idx], axis=0)) > 0.5 * arm_length:
                 separate_arms.add(float(np.sign(vx[idx[0]])))
             hold[idx] = (1.0 if np.median(nearness[idx]) > 0.5 else -1.0, np.sign(vx[idx[0]]), 0.0, 0.0, 0.0, 0.0)
@@ -658,19 +698,26 @@ def choose_piece_limbs(
             is_narrow = np.abs(vx[idx]).max() < elbow_x
             if high < z_shoulder - BELOW_SHOULDER * scale and low < z_hip and is_tall and is_narrow:
                 may_be_trousers.append(idx)
-            elif is_narrow:
+            elif is_narrow and low < z_shoulder - 0.5 * ARM_SEAM * scale:
                 may_be_tops.append(idx)
     if welded is None or edges is None:
         return hold
 
+    edges_of = surface_pieces.members_by_piece(pieces[edges[:, 0]])
+
+    def has_side_branches(idx: np.ndarray) -> bool:
+        """Look at the piece by itself, so that a thousand strands of hair do not each search the whole figure."""
+        own_edges = np.searchsorted(idx, edges[edges_of.get(int(pieces[idx[0]]), np.zeros(0, dtype=np.int64))])
+        return _has_side_branches(points[idx], vx[idx], welded[idx], own_edges, scale)
+
     for idx in may_be_trousers:
-        if not _has_side_branches(idx, points, vx, welded, edges, scale):
+        if not has_side_branches(idx):
             hold[idx, 4] = 1.0
     if separate_arms == {1.0, -1.0}:
         # A top without sleeves meets the arms at the shoulders, but lower down they only hang beside it.
         z_free = z_shoulder - ARM_SEAM * scale
         for idx in may_be_tops:
-            if not _has_side_branches(idx, points, vx, welded, edges, scale):
+            if not has_side_branches(idx):
                 hold[idx, 4] = 1.0 - _smoothstep(z_free, z_free + 0.5 * ARM_SEAM * scale, points[idx, 2])
     all_edges = edges
     joined: List[np.ndarray] = []
@@ -721,18 +768,16 @@ def _crosses_midline(vx: np.ndarray) -> bool:
 
 
 def _has_side_branches(
-    idx: np.ndarray, points: np.ndarray, vx: np.ndarray, welded: np.ndarray, edges: np.ndarray, scale: float,
+    points: np.ndarray, vx: np.ndarray, welded: np.ndarray, edges: np.ndarray, scale: float,
 ) -> bool:
-    """Tell whether a level slice of the piece ``idx`` shows more than two parts, as arms beside a body do.
+    """Tell whether a level slice of one piece shows more than two parts, as arms beside a body do.
 
     The body of a big-headed figure starts as low as trousers, but trousers only split into two legs.
     """
-    inside = np.zeros(len(points), dtype=bool)
-    inside[idx] = True
     z = points[:, 2]
     thickness = FUSED_ARM_SLICE * scale
-    for low in np.arange(float(z[idx].min()), float(z[idx].max()), thickness):
-        parts = _connected_within(inside & (z >= low) & (z < low + thickness), welded, edges)
+    for low in np.arange(float(z.min()), float(z.max()), thickness):
+        parts = _connected_within((z >= low) & (z < low + thickness), welded, edges)
         sides = [float(np.sign(np.median(vx[part]))) for part in parts if np.ptp(vx[part]) > 0.01 * scale]
         if len(sides) > 2 and 1.0 in sides and -1.0 in sides:
             return True
@@ -1972,12 +2017,18 @@ def _choose_limbs_per_mesh(
             return np.abs(own - other) > 0.05
 
         separate = [p for p, idx in members.items()
-                    if (vx[idx].min() > 0.0 or vx[idx].max() < 0.0) and np.abs(vx[idx]).min() > MIDLINE_BLEND * scale]
-        index = surface_pieces.index_pieces(surface, pieces) if separate and surface.polygons else None
+                    if _is_off_midline(surface.points[idx], vx[idx], skel, scale)]
+        index = surface_pieces.index_pieces(surface, pieces) if surface.polygons else None
         hosted: Set[int] = set()
         for piece, host in surface_pieces.find_host_pieces(
             surface, welded, index, separate, would_crack, HOST_REACH * scale
         ) if index else ():
+            hold[members[piece]] = hold_of_host(host, members[piece])
+            hosted.add(piece)
+
+        # Embroidery and trim hang with the skirt under them, also where they cross the midline.
+        skirts = [p for p, idx in members.items() if hold[idx, 2].any()]
+        for piece, host in surface_pieces.find_trim(surface, index, skirts, TRIM_REACH * scale) if index else ():
             hold[members[piece]] = hold_of_host(host, members[piece])
             hosted.add(piece)
 
