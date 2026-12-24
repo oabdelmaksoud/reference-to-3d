@@ -86,6 +86,7 @@ python multiview_qa.py desk_photo.jpg out/v01/matched.png out/v01/audit_1view.pn
 # Full turnaround sheet auto-crop QA (e.g. 2x4 = 8 views):
 python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80 --min-texture-ratio 0.62 --report out/review/qa.json
 # Every run also fails a view that is plainer than its reference (smooth_area_excess above 0.05; --max-smooth-excess).
+# Figures under 256 px tall are reported as smooth_not_measured instead.
 # Pre-sliced reference folder QA:
 python multiview_qa.py refs/ out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
 ~~~

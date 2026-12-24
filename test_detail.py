@@ -272,6 +272,24 @@ class DetailTests(unittest.TestCase):
             # A plain reference, such as a product shot, accepts a plain model.
             self.assertEqual(audit("plain.png", "plain.png").returncode, 0)
             self.assertEqual(audit("ref.png", "plain.png", "--max-smooth-excess", "1").returncode, 0)
+            # The same cloth at another image size is still the same cloth, whichever is the reference.
+            grain = np.clip(120 + rng.normal(0, 22, (200, 110)), 20, 235).astype(np.uint8)
+            big = np.full((1100, 660, 3), 255, dtype=np.uint8)
+            big[50:1050, 55:605] = np.kron(grain, np.ones((5, 5), dtype=np.uint8))[..., None]
+            Image.fromarray(big).save(t / "big.png")
+            Image.fromarray(big).resize((330, 550), Image.LANCZOS).save(t / "half.png")
+            Image.fromarray(big).resize((132, 220), Image.LANCZOS).save(t / "small.png")
+            for reference, render in (("big.png", "half.png"), ("half.png", "big.png")):
+                result = audit(reference, render)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNotNone(json.loads(result.stdout)["views"][0]["smooth_area_excess"])
+            # Too small to judge: reported as not measured, never as a pass or a failure.
+            for reference, render in (("big.png", "small.png"), ("small.png", "big.png"), ("small.png", "plain.png")):
+                result = audit(reference, render, "--minimum", "0")
+                view = json.loads(result.stdout)["views"][0]
+                self.assertIsNone(view["smooth_area_excess"])
+                self.assertTrue(any("smooth_not_measured" in w for w in view["warnings"]), view["warnings"])
+                self.assertNotIn("Smooth area", result.stderr)
 
     def test_multiview_qa_sheet_autocrop_cli(self):
         """multiview_qa.py --sheet must auto-crop a 2x2 sheet and score against renders."""

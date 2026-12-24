@@ -34,6 +34,7 @@ SMOOTH_BLOCK_VARIATION = 0.02
 SMOOTH_ROUNDING = 0.5
 SMOOTH_BLOCK_PX = 8
 SMOOTH_FIGURE_HEIGHT = 512
+SMOOTH_MIN_HEIGHT = 256  # below this, fine cloth and a plain surface look alike
 # Largest share of the figure that may be plain in the render beyond what is plain in the reference.
 # Wool, knit and burlap models measured 0.00-0.01 over their references (0.03 when darkened to 15%);
 # one built from bare shapes measured 0.07-0.12.
@@ -452,19 +453,26 @@ def compare_pair(ref_img, ren_img, size=256, ref_mask=None):
     return iou, color_delta, Image.fromarray(diff)
 
 
-def smooth_area_share(img, mask):
+def _figure_height(mask):
+    rows = np.flatnonzero(mask.any(axis=1))
+    return int(rows[-1] - rows[0] + 1) if len(rows) else 0
+
+
+def smooth_area_share(img, mask, height=SMOOTH_FIGURE_HEIGHT):
     """Return the share of the figure that is plain: blocks with almost no change in brightness.
 
     Seams and embroidery raise the average edge energy of a model built from bare shapes, but the
     panels between them stay plain, while cloth, fibers and displaced surfaces vary everywhere.
-    The figure is scaled to one height first, so the size of the image does not change the answer.
+    The figure is scaled to ``height`` first. Compare two images at the height of the smaller figure:
+    enlarging a small one would blur it and make it read as plain.
     """
     ys, xs = np.where(mask)
     if not len(ys):
         return 0.0
     y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
     block = SMOOTH_BLOCK_PX
-    size = (max(block, round((x1 - x0) * SMOOTH_FIGURE_HEIGHT / (y1 - y0))), SMOOTH_FIGURE_HEIGHT)
+    height = max(block, int(height))
+    size = (max(block, round((x1 - x0) * height / (y1 - y0))), height)
     luma = np.asarray(img.convert("L").crop((x0, y0, x1, y1)).resize(size, Image.LANCZOS), dtype=np.float32)
     inside = np.asarray(
         Image.fromarray((mask[y0:y1, x0:x1] * 255).astype(np.uint8)).resize(size, Image.NEAREST)) >= 128
@@ -519,10 +527,16 @@ def audit_views(pairs, output_png, report_json=None):
         hints = diagnose_differences(m_ref_raw, m_ren_raw)
         lookdev = texture_and_contrast_metrics(ref_im, ren_im, m_ref_raw, m_ren_raw)
         color_warnings = [f"color_shift (delta={cdelta:.0f})"] if cdelta > MAX_COLOR_DELTA else []
-        smooth_ren = smooth_area_share(_to_preview_rgb(ren_im), m_ren_raw)
-        smooth_excess = smooth_ren - smooth_area_share(_to_preview_rgb(ref_im), m_ref_raw)
-        smooth_warnings = ([f"smooth_surface (excess={smooth_excess:.2f})"]
-                           if smooth_excess > MAX_SMOOTH_EXCESS else [])
+        shared_height = min(SMOOTH_FIGURE_HEIGHT, _figure_height(m_ren_raw), _figure_height(m_ref_raw))
+        if shared_height < SMOOTH_MIN_HEIGHT:
+            # Too few pixels to tell cloth from a plain surface: say so instead of reporting a pass.
+            smooth_ren = smooth_excess = None
+            smooth_warnings = [f"smooth_not_measured (figure under {SMOOTH_MIN_HEIGHT} px tall)"]
+        else:
+            smooth_ren = smooth_area_share(_to_preview_rgb(ren_im), m_ren_raw, shared_height)
+            smooth_excess = smooth_ren - smooth_area_share(_to_preview_rgb(ref_im), m_ref_raw, shared_height)
+            smooth_warnings = ([f"smooth_surface (excess={smooth_excess:.2f})"]
+                               if smooth_excess > MAX_SMOOTH_EXCESS else [])
         mark_ref, warn_ref = silhouette_marks(m_ref_raw)
         mark_ren, warn_ren = silhouette_marks(m_ren_raw)
         results.append(dict(
@@ -531,8 +545,8 @@ def audit_views(pairs, output_png, report_json=None):
             color_delta_rgb=round(cdelta, 2),
             texture_energy_ratio=lookdev["texture_energy_ratio"],
             contrast_ratio=lookdev["contrast_ratio"],
-            smooth_area_share=round(smooth_ren, 4),
-            smooth_area_excess=round(smooth_excess, 4),
+            smooth_area_share=None if smooth_ren is None else round(smooth_ren, 4),
+            smooth_area_excess=None if smooth_excess is None else round(smooth_excess, 4),
             diagnostics=hints,
             warnings=sorted(set(
                 warn_ref + warn_ren + lookdev["lookdev_warnings"] + color_warnings + smooth_warnings)),
@@ -569,7 +583,8 @@ def audit_views(pairs, output_png, report_json=None):
         max_color_delta_rgb=max((r["color_delta_rgb"] for r in results), default=0.0),
         mean_texture_energy_ratio=round(mean_tex, 4),
         mean_contrast_ratio=round(mean_con, 4),
-        max_smooth_area_excess=max((r["smooth_area_excess"] for r in results), default=0.0),
+        max_smooth_area_excess=max(
+            (r["smooth_area_excess"] for r in results if r["smooth_area_excess"] is not None), default=None),
         views=results,
     )
     if report_json:
@@ -662,7 +677,7 @@ if __name__ == "__main__":
             f"Mean texture energy ratio {summary['mean_texture_energy_ratio']:.4f} "
             f"below minimum {args.min_texture_ratio:.4f} (flat plastic render)"
         )
-    if summary["max_smooth_area_excess"] > args.max_smooth_excess:
+    if (summary["max_smooth_area_excess"] or 0.0) > args.max_smooth_excess:
         raise SystemExit(
             f"Smooth area {summary['max_smooth_area_excess']:.2f} above maximum {args.max_smooth_excess:.2f}: "
             "too much of the model is plain where the reference has cloth, fibers or relief"

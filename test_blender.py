@@ -491,6 +491,116 @@ class LimbSkinning(BlenderCase):
         self.assertGreater(len(region.data.vertices), 50)
         return auto_rig.audit_rig_deformation(arm, [region], clips)["max_p99_edge_stretch"]
 
+    def dress_body(self, arm_x=0.36):
+        """Fuse a body into one mesh that wears a bell skirt, with bare legs coming out below its hem."""
+        parts = list(self.body(arm_x=arm_x).values())
+        bpy.ops.mesh.primitive_cone_add(vertices=48, radius1=0.36, radius2=0.20, depth=0.50, location=(0, 0, 0.70))
+        return self.fuse([*parts, bpy.context.object])
+
+    def bone_weights(self, obj, bones):
+        groups = {g.index for g in obj.vertex_groups if g.name.startswith(bones)}
+        return np.array([sum(g.weight for g in v.groups if g.group in groups) for v in obj.data.vertices])
+
+    def test_fused_skirt_hangs_while_the_legs_below_its_hem_walk(self):
+        body = self.dress_body()
+        clips = ["walk", "run", "jump"]
+        arm, _, _ = auto_rig.build_rig_and_animations_in_blender([body], category="humanoid", clips=clips)
+        co = np.array([v.co for v in body.data.vertices])
+        radius = np.hypot(co[:, 0], co[:, 1])
+        on_hem = (co[:, 2] > 0.46) & (co[:, 2] < 0.60) & (radius > 0.27)
+        on_shins = (co[:, 2] > 0.12) & (co[:, 2] < 0.28)
+        self.assertGreater(on_hem.sum(), 50)
+        self.assertGreater(on_shins.sum(), 50)
+        lower_leg = self.bone_weights(body, ("shin_", "foot_"))
+        self.assertLess(lower_leg[on_hem].max(), 0.05, "the hem follows the lower legs")
+        self.assertGreater(lower_leg[on_shins].min(), 0.9, "the bare legs follow the skirt")
+        stretch = self.region_stretch(
+            arm, body, clips, lambda x, y, z: 0.46 < z < 0.9 and x * x + y * y > 0.2 ** 2)
+        self.assertLess(stretch, 2.0)
+
+    def test_coarse_fused_skirt_leaves_the_bare_legs_walking(self):
+        def add(kind, **settings):
+            getattr(bpy.ops.mesh, f"primitive_{kind}_add")(vertices=16, **settings)
+            return bpy.context.object
+
+        body = add("cone", radius1=0.34, radius2=0.20, depth=0.45, location=(0, 0, 0.775))
+        for other in (
+            add("cylinder", radius=0.07, depth=0.8, location=(0.12, 0, 0.4)),
+            add("cylinder", radius=0.07, depth=0.8, location=(-0.12, 0, 0.4)),
+            add("cylinder", radius=0.17, depth=0.65, location=(0, 0, 1.225)),
+            add("cylinder", radius=0.14, depth=0.35, location=(0, 0, 1.675)),
+        ):
+            union = body.modifiers.new("Union", "BOOLEAN")
+            union.operation, union.solver, union.object = "UNION", "EXACT", other
+            bpy.context.view_layer.objects.active = body
+            bpy.ops.object.modifier_apply(modifier=union.name)
+            bpy.data.objects.remove(other)
+        auto_rig.build_rig_and_animations_in_blender([body], category="humanoid", clips=["run"])
+        on_legs = [v.co.z < 0.3 for v in body.data.vertices]
+        self.assertGreater(sum(on_legs), 8)
+        self.assertGreater(self.bone_weights(body, ("shin_", "foot_"))[on_legs].min(), 0.9)
+
+    def test_belly_over_thin_legs_is_no_skirt(self):
+        parts = {name: o for name, o in self.body(arm_x=0.48, leg_x=0.10).items()}
+        for side in "LR":
+            parts[f"Leg_{side}"].scale = (0.06, 0.066, 0.44)
+        belly = add_ellipsoid("Belly", (0, 0, 0.98), (0.33, 0.3, 0.24))
+        body = self.fuse([*parts.values(), belly])
+        auto_rig.build_rig_and_animations_in_blender([body], category="humanoid", clips=["run"])
+        in_front = [v.co.y < -0.2 and 0.9 < v.co.z < 1.1 for v in body.data.vertices]
+        self.assertGreater(sum(in_front), 50)
+        self.assertLess(self.bone_weights(body, ("thigh_",))[in_front].max(), 0.5)
+
+    def test_accessory_made_of_two_meshes_stays_off_the_limbs(self):
+        def tube(name, z):
+            bpy.ops.mesh.primitive_cylinder_add(
+                vertices=24, radius=0.08, depth=0.1, end_fill_type="NOTHING", location=(0.3, 0, z))
+            bpy.context.object.name = name
+            return bpy.context.object
+
+        parts = [*self.body().values(), tube("Satchel", 1.0), tube("Satchel_Flap", 0.9)]
+        _, skel, _ = auto_rig.build_rig_and_animations_in_blender(parts, category="humanoid", clips=["run"])
+        for satchel in parts[-2:]:
+            self.assertLess(self.limb_weights(satchel, skel, "arm_").max(), 0.05, satchel.name)
+
+    def test_layers_cut_from_one_shell_move_as_the_whole_shell_does(self):
+        def weights_at(objs):
+            found = {}
+            for obj in objs:
+                names = [g.name for g in obj.vertex_groups]
+                for v in obj.data.vertices:
+                    key = tuple(np.round(obj.matrix_world @ v.co, 5))
+                    found.setdefault(key, []).append({names[g.group]: g.weight for g in v.groups})
+            return found
+
+        whole = self.dress_body()
+        auto_rig.build_rig_and_animations_in_blender([whole], category="humanoid", clips=["run"])
+        expected = weights_at([whole])
+        # A layer's name must not tear it off the shell: "hair" and "pouch" name hanging accessories.
+        for names in (("Upper", "Lower"), ("Red_Yarn_Hair", "Embroidered_Dress"), ("Upper_Layer", "Belt_And_Pouch")):
+            with self.subTest(names=names):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                upper = self.dress_body()
+                upper.name = names[0]
+                lower = upper.copy()
+                lower.data, lower.name = upper.data.copy(), names[1]
+                bpy.context.collection.objects.link(lower)
+                for obj, keeps in ((upper, lambda z: z >= 0.6), (lower, lambda z: z < 0.6)):
+                    mesh = bmesh.new()
+                    mesh.from_mesh(obj.data)
+                    cut = [f for f in mesh.faces if not keeps(f.calc_center_median().z)]
+                    bmesh.ops.delete(mesh, geom=cut, context="FACES")
+                    mesh.to_mesh(obj.data)
+                    mesh.free()
+                auto_rig.build_rig_and_animations_in_blender([upper, lower], category="humanoid", clips=["run"])
+                layered = weights_at([upper, lower])
+                self.assertEqual(set(layered), set(expected))
+                worst = max(
+                    abs(got.get(bone, 0.0) - want[0].get(bone, 0.0))
+                    for key, want in expected.items() for got in layered[key] for bone in {*got, *want[0]})
+                # The skeleton is fitted to part bounds, which the cut changes slightly.
+                self.assertLess(worst, 0.02)
+
     def test_hands_fused_to_the_hips_do_not_tear(self):
         chain = [[(0.20 * s, 0, 1.40), (0.46 * s, 0, 1.10), (0.21 * s, 0, 0.92)] for s in (1, -1)]
         body = self.one_piece(chain)

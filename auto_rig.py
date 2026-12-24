@@ -735,7 +735,7 @@ def choose_piece_limbs(
             left, right = max(vx[idx].max(), 0.0), max(-vx[idx].min(), 0.0)
             if min(left, right) > MIDLINE_OVERLAP * (left + right):
                 if level == BRANCH_LEVELS[0]:
-                    _hold_skirt(hold, idx, points, vx, all_edges, skel, top, scale)
+                    _hold_skirt(hold, idx, points, vx, welded, all_edges, skel, top, scale)
                     if not hold[idx, 2].any():
                         joined.append(idx)
                 continue
@@ -942,8 +942,22 @@ def _blend_joined_legs(
     hold[inside, 5] = is_deep * (1.0 - _smoothstep(0.0, JOIN_FADE * scale, gap))
 
 
+# A skirt is cut at this many heights to find where legs come out below its hem. The legs are at most this
+# share of the cloth's width times depth.
+HEM_SAMPLES = 24
+HEM_NARROWING = 0.6
+# The legs under a hem stay within this many leg radii of their bones. The change from leg to cloth is
+# spread along the surface over about this distance, in skeleton sizes, whatever the mesh density: each
+# averaging step spreads it by one edge, and the spread grows with the square root of the steps.
+HEM_LEG_REACH = 1.5
+# A hem with bare legs below it lies at least this share of the thigh below the hips.
+HEM_THIGH_SHARE = 0.4
+HEM_BLEND = 0.05
+HEM_BLEND_MAX_STEPS = 300
+
+
 def _hold_skirt(
-    hold: np.ndarray, idx: np.ndarray, points: np.ndarray, vx: np.ndarray, edges: np.ndarray,
+    hold: np.ndarray, idx: np.ndarray, points: np.ndarray, vx: np.ndarray, welded: np.ndarray, edges: np.ndarray,
     skel: SkeletonSpec, top: float, scale: float,
 ) -> None:
     """Mark the points ``idx`` in ``hold`` if they are a skirt around both legs, or a tail between them."""
@@ -955,17 +969,119 @@ def _hold_skirt(
     left, right = float(vx[idx].max()), -float(vx[idx].min())
     if max(left, right) < leg_x and float(np.ptp(points[idx, 2])) > 2.0 * (left + right):
         left_share = np.full(len(idx), 0.5)  # a tail follows both thighs alike, so it stays whole
+        hem, leg_height = bottom, bottom
     elif min(left, right) < leg_x:
         return
     else:
         inside = np.zeros(len(points), dtype=bool)
         inside[idx] = True
         own_edges = edges[inside[edges].all(axis=1)]
-        if any(_is_pinched(points, vx, own_edges, height) for height in np.linspace(bottom, top, 8)[1:-1]):
+        hem, leg_height = _find_hem(points, vx, own_edges, bottom, min(top, z_hip))
+        if hem > z_hip - SKIRT_DROP * scale:
             return
+        z_knee = float(skel.heads[skel.bone_names.index("shin_L"), 2])
+        if hem > bottom and hem > z_hip - HEM_THIGH_SHARE * (z_hip - z_knee):
+            return  # a belly over thin legs ends at the hips, a skirt part of the way down the thighs
         left_share = 0.5 + 0.5 * np.clip(SKIRT_SPLIT * vx[idx] / max(left, right), -1.0, 1.0)
-    hold[idx, 2] = 1.0 - _smoothstep(top - 3.0 * BRANCH_BLEND * scale, top, points[idx, 2])
+    is_cloth = 1.0
+    if hem > bottom:
+        is_cloth = _cloth_around_legs(idx, points, welded, edges, skel, hem, leg_height, scale)
+    hold[idx, 2] = (1.0 - _smoothstep(top - 3.0 * BRANCH_BLEND * scale, top, points[idx, 2])) * is_cloth
     hold[idx, 3] = left_share
+
+
+def _cloth_around_legs(
+    idx: np.ndarray, points: np.ndarray, welded: np.ndarray, edges: np.ndarray, skel: SkeletonSpec,
+    hem: float, leg_height: float, scale: float,
+) -> np.ndarray:
+    """Return 1 for the points ``idx`` on a skirt and 0 on the bare legs that come out below its ``hem``.
+
+    The legs are what is connected to their cut at ``leg_height`` while staying close to a leg bone: they
+    end a little above the hem, inside the skirt. A ruffle or scalloped edge hangs clear of them. The
+    change from leg to cloth is spread over the hidden underside of the skirt. A hand that has grown
+    into the skirt stays on it, as one grown into the hips stays on the hips.
+    """
+    z = points[idx, 2]
+    inside = np.zeros(len(points), dtype=bool)
+    inside[idx] = True
+    own = edges[inside[edges].all(axis=1)]
+    on_legs = np.zeros(len(points), dtype=bool)
+
+    def from_bones(places: np.ndarray, bones: Sequence[int]) -> np.ndarray:
+        return np.sqrt(_point_to_segment_dist2(places, skel.heads[bones], skel.tails[bones]).min(axis=1))
+
+    def mark_limb(seeds: np.ndarray, bones: Sequence[int], radius: float, allowed: np.ndarray) -> None:
+        """Mark what is connected to ``seeds`` while staying within the limb's reach of its bones."""
+        close = np.zeros(len(points), dtype=bool)
+        close[idx[seeds | ((from_bones(points[idx], bones) < HEM_LEG_REACH * radius) & allowed)]] = True
+        started = np.zeros(len(points), dtype=bool)
+        started[idx[seeds]] = True
+        for part in _connected_within(close, welded, edges):
+            if started[part].any():
+                on_legs[part] = True
+
+    legs = [i for i, region in enumerate(skel.regions) if region.startswith("leg_")]
+    a, b = own[:, 0], own[:, 1]
+    crossing = (points[a, 2] < leg_height) != (points[b, 2] < leg_height)
+    a, b = a[crossing], b[crossing]
+    if len(a):
+        t = ((leg_height - points[a, 2]) / (points[b, 2] - points[a, 2]))[:, None]
+        radius = float(np.percentile(from_bones(points[a] + t * (points[b] - points[a]), legs), 95))
+        mark_limb(z <= leg_height, legs, radius, z < hem + 2.0 * (hem - leg_height))
+    else:  # too coarse to measure: all that is left below the hem is leg
+        on_legs[idx[z < hem]] = True
+
+    local = np.full(len(points), -1, dtype=np.int64)
+    local[idx] = np.unique(welded[idx], return_inverse=True)[1].ravel()
+    links = local[own]
+    count = int(local.max()) + 1
+    is_cloth = np.zeros(count)
+    is_cloth[local[idx]] = 1.0 - on_legs[idx]
+    if not len(links):
+        return is_cloth[local[idx]]
+    edge_length = float(np.median(np.linalg.norm(points[own[:, 0]] - points[own[:, 1]], axis=1)))
+    steps = int(np.clip(np.ceil((HEM_BLEND * scale / max(edge_length, 1e-9)) ** 2), 1, HEM_BLEND_MAX_STEPS))
+    neighbours = 1.0 + np.bincount(links.ravel(), minlength=count)
+    for _ in range(steps):
+        total = is_cloth + np.bincount(links[:, 0], weights=is_cloth[links[:, 1]], minlength=count)
+        total += np.bincount(links[:, 1], weights=is_cloth[links[:, 0]], minlength=count)
+        is_cloth = total / neighbours
+    return is_cloth[local[idx]]
+
+
+def _cut_size(points: np.ndarray, vx: np.ndarray, edges: np.ndarray, height: float) -> float:
+    """Return the width times the depth of the surface cut at ``height``."""
+    z = points[:, 2]
+    a, b = edges[:, 0], edges[:, 1]
+    crossing = (z[a] < height) != (z[b] < height)
+    if not crossing.any():
+        return 0.0
+    return float(np.ptp(vx[a[crossing]]) * np.ptp(points[a[crossing], 1]))
+
+
+def _find_hem(
+    points: np.ndarray, vx: np.ndarray, edges: np.ndarray, bottom: float, top: float
+) -> Tuple[float, float]:
+    """Return the height where a skirt ends, and a height below it where only legs are left.
+
+    Both are ``bottom`` for a skirt alone. Where bare legs come out below a hem, the hem is the lowest cut
+    that is still one outline.
+
+    Legs are looked for below the hips only. Cloth is much wider than the legs under it, while thighs
+    that merge into one trunk are as wide as the legs they split into: that trunk is no skirt, so
+    ``top`` is returned for it.
+    """
+    heights = np.linspace(top, bottom, HEM_SAMPLES + 2)[1:-1]
+    if _is_pinched(points, vx, edges, float(heights[0])):
+        return top, top
+    for i in range(1, len(heights)):
+        if _is_pinched(points, vx, edges, float(heights[i])):
+            # A wavy or ruffled hem is cut first, so the legs are measured a little further down.
+            sizes = [_cut_size(points, vx, edges, float(h)) for h in heights[i:i + 3]]
+            if min(sizes) >= HEM_NARROWING * _cut_size(points, vx, edges, float(heights[i - 1])):
+                return top, top
+            return float(heights[i - 1]), float(heights[i + int(np.argmin(sizes))])
+    return bottom, bottom
 
 
 def compute_capsule_skin_weights(
@@ -1140,14 +1256,7 @@ def compute_capsule_skin_weights(
         #    and garment parts remain on the unified continuous field W(x, y, z) above.
         if part_hint:
             hl = part_hint.lower()
-            torso_acc_keys = (
-                "satchel", "bag", "pouch", "strap", "sling", "backpack", "quiver",
-                "holster", "cape", "cloak", "scarf", "snap", "buckle", "button", "badge",
-            )
-            head_acc_keys = (
-                "braid", "ponytail", "pigtail", "hair", "bow", "ribbon", "scrunchie",
-                "earring", "glasses", "goggles", "beret",
-            )
+            torso_acc_keys, head_acc_keys = TORSO_ACCESSORY_KEYS, HEAD_ACCESSORY_KEYS
             allowed_acc: Optional[Tuple[str, ...]] = None
             if any(k in hl for k in torso_acc_keys) or ("apron" in hl and "bow" in hl):
                 allowed_acc = ("torso", "head") if any(k in hl for k in ("scarf", "cloak", "cape")) else ("torso",)
@@ -1979,10 +2088,49 @@ def _key_bone(pb: Any, keys: Sequence[Tuple[int, Any, Any]], category: str) -> N
         pb.keyframe_insert(data_path="rotation_euler", frame=fr)
 
 
+# Names of hanging accessories: they follow the torso or the head only, never a limb that swings past.
+TORSO_ACCESSORY_KEYS = (
+    "satchel", "bag", "pouch", "strap", "sling", "backpack", "quiver",
+    "holster", "cape", "cloak", "scarf", "snap", "buckle", "button", "badge",
+)
+HEAD_ACCESSORY_KEYS = (
+    "braid", "ponytail", "pigtail", "hair", "bow", "ribbon", "scrunchie",
+    "earring", "glasses", "goggles", "beret",
+)
+# Meshes that share at least this many point positions are cut from one shell.
+SHELL_SEAM_POINTS = 16
+
+
+def _find_shell_layers(primary: Sequence[Any], starts: np.ndarray, welded: np.ndarray) -> Set[str]:
+    """Return the names of the meshes that are layers cut from the body's shell, as a reconstructed model has.
+
+    Such a layer meets its neighbours point for point, so it must move exactly as they do along that
+    seam: its name does not make it a hanging accessory. An accessory made of several meshes that only
+    meet each other stays one.
+    """
+    owner = np.repeat(np.arange(len(primary)), np.diff(starts))
+    lowest = np.full(int(welded.max()) + 1 if len(welded) else 0, len(primary), dtype=np.int64)
+    highest = np.full(len(lowest), -1, dtype=np.int64)
+    np.minimum.at(lowest, welded, owner)
+    np.maximum.at(highest, welded, owner)
+    shared = lowest != highest
+    pairs, counts = np.unique(np.stack([lowest[shared], highest[shared]], axis=1), axis=0, return_counts=True)
+    group = list(range(len(primary)))
+    for (a, b), count in zip(pairs.tolist(), counts.tolist()):
+        if count >= SHELL_SEAM_POINTS and group[a] != group[b]:
+            group = [group[a] if g == group[b] else g for g in group]
+    names = [o.name.lower() for o in primary]
+    is_accessory = [any(k in n for k in TORSO_ACCESSORY_KEYS + HEAD_ACCESSORY_KEYS) for n in names]
+    on_body = {g for g, accessory in zip(group, is_accessory) if not accessory}
+    return {o.name for o, g in zip(primary, group) if g in on_body and group.count(g) > 1}
+
+
 def _choose_limbs_per_mesh(
     meshes: Sequence[Any], primary: Sequence[Any], skel: SkeletonSpec
-) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+) -> Tuple[Dict[str, Tuple[np.ndarray, np.ndarray]], Set[str]]:
     """Return, per mesh name, :func:`choose_piece_limbs` and the places to weight its points at.
+
+    Also return the names of the meshes that :func:`_find_shell_layers` finds, with their fibers.
 
     Patches, stitches and sewn-on panels copy the hold of the surface they sit on, and fibers that of
     the one they grow from. The places are the points themselves, except for a pocket or holster: it is
@@ -2045,9 +2193,13 @@ def _choose_limbs_per_mesh(
 
     spans = {o.name: slice(int(a), int(b)) for o, a, b in zip(primary, surface.starts, surface.starts[1:])}
     choices = {name: (hold[span], places[span]) for name, span in spans.items()}
+    layers = _find_shell_layers(primary, surface.starts, welded)
     for o in meshes:
         if o.name not in choices and len(o.data.vertices):
-            host = spans.get(re.sub(r"[._]?(wool_?)?fibers.*$", "", o.name, flags=re.IGNORECASE), slice(0, len(hold)))
+            host_name = re.sub(r"[._]?(wool_?)?fibers.*$", "", o.name, flags=re.IGNORECASE)
+            if host_name in layers:
+                layers.add(o.name)
+            host = spans.get(host_name, slice(0, len(hold)))
             points = surface_pieces.world_points(o)
             near = surface_pieces.nearest_point_on(surface, points, host, 0.03 * scale)
             on_pocket = (near >= 0) & (places[near] != surface.points[near]).any(axis=1)
@@ -2055,7 +2207,7 @@ def _choose_limbs_per_mesh(
                 np.where(near[:, None] >= 0, hold[near], 0.0),
                 np.where(on_pocket[:, None], places[near], points),
             )
-    return choices
+    return choices, layers
 
 
 def build_rig_and_animations_in_blender(
@@ -2101,7 +2253,7 @@ def build_rig_and_animations_in_blender(
         part_bounds=part_bounds,
     )
     clip_list = list(clips) if clips else list(DEFAULT_CLIPS[skel.category])
-    limb_choices = _choose_limbs_per_mesh(meshes, primary, skel)
+    limb_choices, shell_layers = _choose_limbs_per_mesh(meshes, primary, skel)
 
     # Build exact Blender ARMATURE using fitted heads & tails
     arm_data = bpy.data.armatures.new(rig_name)
@@ -2149,15 +2301,16 @@ def build_rig_and_animations_in_blender(
         co = np.empty((nv, 3), dtype=np.float64)
         o.data.vertices.foreach_get("co", co.ravel())
         hold, places = limb_choices[o.name]
+        part_hint = "" if o.name in shell_layers and skel.category != "avian" else o.name
         if skinning_mode == "heat" and not _is_fiber_object(o.name) and len(o.data.polygons) > 0:
             o.data.calc_loop_triangles()
             n_tri = len(o.data.loop_triangles)
             tri_idx = np.empty((n_tri, 3), dtype=np.int32)
             o.data.loop_triangles.foreach_get("vertices", tri_idx.ravel())
             w = compute_heat_diffusion_skin_weights(
-                co, tri_idx, skel, part_hint=o.name, hold=hold, places=places)
+                co, tri_idx, skel, part_hint=part_hint, hold=hold, places=places)
         else:
-            w = compute_capsule_skin_weights(places, skel, part_hint=o.name, hold=hold)
+            w = compute_capsule_skin_weights(places, skel, part_hint=part_hint, hold=hold)
         mod = rig_utils.bind_skin_weights(o, arm_obj, w, skel.bone_names, max_influences=4)
         # Dual-Quaternion skinning eliminates candy-wrapper joint collapse & preserves plush volume!
         mod.use_deform_preserve_volume = True
