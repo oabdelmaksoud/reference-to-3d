@@ -28,6 +28,16 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 # Largest accepted distance between the mean RGB colors of the subject in the reference and the
 # render (0-441). Good matches stay under about 40, and lighting alone can add some 50.
 MAX_COLOR_DELTA = 100.0
+# A block of plain, smoothly shaded surface varies by less than this share of its own brightness,
+# so a dark render is judged like a bright one. Half a level allows for 8-bit rounding.
+SMOOTH_BLOCK_VARIATION = 0.02
+SMOOTH_ROUNDING = 0.5
+SMOOTH_BLOCK_PX = 8
+SMOOTH_FIGURE_HEIGHT = 512
+# Largest share of the figure that may be plain in the render beyond what is plain in the reference.
+# Wool, knit and burlap models measured 0.00-0.01 over their references (0.03 when darkened to 15%);
+# one built from bare shapes measured 0.07-0.12.
+MAX_SMOOTH_EXCESS = 0.05
 
 
 def _largest_component(mask):
@@ -442,6 +452,35 @@ def compare_pair(ref_img, ren_img, size=256, ref_mask=None):
     return iou, color_delta, Image.fromarray(diff)
 
 
+def smooth_area_share(img, mask):
+    """Return the share of the figure that is plain: blocks with almost no change in brightness.
+
+    Seams and embroidery raise the average edge energy of a model built from bare shapes, but the
+    panels between them stay plain, while cloth, fibers and displaced surfaces vary everywhere.
+    The figure is scaled to one height first, so the size of the image does not change the answer.
+    """
+    ys, xs = np.where(mask)
+    if not len(ys):
+        return 0.0
+    y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+    block = SMOOTH_BLOCK_PX
+    size = (max(block, round((x1 - x0) * SMOOTH_FIGURE_HEIGHT / (y1 - y0))), SMOOTH_FIGURE_HEIGHT)
+    luma = np.asarray(img.convert("L").crop((x0, y0, x1, y1)).resize(size, Image.LANCZOS), dtype=np.float32)
+    inside = np.asarray(
+        Image.fromarray((mask[y0:y1, x0:x1] * 255).astype(np.uint8)).resize(size, Image.NEAREST)) >= 128
+    rows, cols = size[1] // block, size[0] // block
+
+    def in_blocks(values):
+        return values[:rows * block, :cols * block].reshape(rows, block, cols, block).swapaxes(1, 2).reshape(rows, cols, -1)
+
+    whole = in_blocks(inside).all(axis=2)
+    if not whole.any():
+        return 0.0
+    levels = in_blocks(luma)
+    plain = levels.std(axis=2) < SMOOTH_BLOCK_VARIATION * levels.mean(axis=2) + SMOOTH_ROUNDING
+    return float(np.mean(plain[whole]))
+
+
 def _open_preserve_alpha(item):
     if isinstance(item, Image.Image):
         return item.convert("RGBA" if "A" in item.getbands() else "RGB")
@@ -480,6 +519,10 @@ def audit_views(pairs, output_png, report_json=None):
         hints = diagnose_differences(m_ref_raw, m_ren_raw)
         lookdev = texture_and_contrast_metrics(ref_im, ren_im, m_ref_raw, m_ren_raw)
         color_warnings = [f"color_shift (delta={cdelta:.0f})"] if cdelta > MAX_COLOR_DELTA else []
+        smooth_ren = smooth_area_share(_to_preview_rgb(ren_im), m_ren_raw)
+        smooth_excess = smooth_ren - smooth_area_share(_to_preview_rgb(ref_im), m_ref_raw)
+        smooth_warnings = ([f"smooth_surface (excess={smooth_excess:.2f})"]
+                           if smooth_excess > MAX_SMOOTH_EXCESS else [])
         mark_ref, warn_ref = silhouette_marks(m_ref_raw)
         mark_ren, warn_ren = silhouette_marks(m_ren_raw)
         results.append(dict(
@@ -488,8 +531,11 @@ def audit_views(pairs, output_png, report_json=None):
             color_delta_rgb=round(cdelta, 2),
             texture_energy_ratio=lookdev["texture_energy_ratio"],
             contrast_ratio=lookdev["contrast_ratio"],
+            smooth_area_share=round(smooth_ren, 4),
+            smooth_area_excess=round(smooth_excess, 4),
             diagnostics=hints,
-            warnings=sorted(set(warn_ref + warn_ren + lookdev["lookdev_warnings"] + color_warnings)),
+            warnings=sorted(set(
+                warn_ref + warn_ren + lookdev["lookdev_warnings"] + color_warnings + smooth_warnings)),
         ))
 
         col, row = idx % cols, idx // cols
@@ -505,7 +551,7 @@ def audit_views(pairs, output_png, report_json=None):
             sheet.paste(panel, (box_x, box_y))
         sheet.paste(diff_im.resize((104, 104), Image.NEAREST), (ox + 356, oy + 92))
         draw.text((ox + 8, oy + 8), f"{label} | IoU: {iou:.3f} | dRGB: {cdelta:.1f}", fill=(30, 30, 30))
-        sub_notes = color_warnings + hints[:2] + lookdev["lookdev_warnings"][:1]
+        sub_notes = color_warnings + smooth_warnings + hints[:2] + lookdev["lookdev_warnings"][:1]
         if sub_notes:
             draw.text((ox + 8, oy + 272), " | ".join(sub_notes)[:68], fill=(165, 62, 28))
 
@@ -523,6 +569,7 @@ def audit_views(pairs, output_png, report_json=None):
         max_color_delta_rgb=max((r["color_delta_rgb"] for r in results), default=0.0),
         mean_texture_energy_ratio=round(mean_tex, 4),
         mean_contrast_ratio=round(mean_con, 4),
+        max_smooth_area_excess=max((r["smooth_area_excess"] for r in results), default=0.0),
         views=results,
     )
     if report_json:
@@ -573,6 +620,9 @@ if __name__ == "__main__":
                      help="Optional minimum interior texture-energy ratio vs reference (e.g. 0.62 to block flat plastic)")
     cli.add_argument("--max-color-delta", type=float, default=MAX_COLOR_DELTA,
                      help="Largest accepted mean RGB color distance in any view (default: %(default)s)")
+    cli.add_argument("--max-smooth-excess", type=float, default=MAX_SMOOTH_EXCESS,
+                     help="Largest share of the figure that may be plain in any view beyond what is plain "
+                          "in the reference (default: %(default)s)")
     cli.add_argument("--report", type=Path, default=None, help="Optional JSON metrics report path")
     args = cli.parse_args()
 
@@ -611,6 +661,11 @@ if __name__ == "__main__":
         raise SystemExit(
             f"Mean texture energy ratio {summary['mean_texture_energy_ratio']:.4f} "
             f"below minimum {args.min_texture_ratio:.4f} (flat plastic render)"
+        )
+    if summary["max_smooth_area_excess"] > args.max_smooth_excess:
+        raise SystemExit(
+            f"Smooth area {summary['max_smooth_area_excess']:.2f} above maximum {args.max_smooth_excess:.2f}: "
+            "too much of the model is plain where the reference has cloth, fibers or relief"
         )
     if summary["max_color_delta_rgb"] > args.max_color_delta:
         raise SystemExit(

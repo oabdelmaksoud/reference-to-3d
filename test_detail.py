@@ -233,6 +233,46 @@ class DetailTests(unittest.TestCase):
             self.assertIn("color_shift", proc.stdout)
             subprocess.run([*command, "--max-color-delta", "400"], capture_output=True, check=True)
 
+    def test_multiview_qa_rejects_smooth_shapes_against_a_textured_reference(self):
+        rng = np.random.default_rng(7)
+
+        def figure(textured_share):
+            """A figure on white: cloth-like texture on its top share, plain shapes with seam lines below."""
+            arr = np.full((360, 260, 3), 255, dtype=np.uint8)
+            body = np.full((300, 160), 120.0)
+            rows = int(300 * textured_share)
+            body[:rows] += rng.normal(0, 22, (rows, 160))
+            body[rows:, ::20] = 60
+            arr[30:330, 50:210] = np.clip(body, 20, 235)[..., None]
+            return Image.fromarray(arr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            for name, share in (("ref", 1.0), ("woolly", 1.0), ("plain", 0.3)):
+                figure(share).save(t / f"{name}.png")
+            dark = np.asarray(Image.open(t / "woolly.png")).astype(np.float32)
+            dark[(dark < 250).any(axis=2)] *= 0.3
+            Image.fromarray(dark.astype(np.uint8)).save(t / "dark.png")
+
+            def audit(reference, render, *extra):
+                return subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name("multiview_qa.py")), str(t / reference),
+                     str(t / render), str(t / "audit.png"), "--minimum", "0.90", *extra],
+                    capture_output=True, text=True)
+
+            rejected = audit("ref.png", "plain.png")
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("Smooth area", rejected.stderr)
+            view = json.loads(rejected.stdout)["views"][0]
+            self.assertGreater(view["smooth_area_excess"], 0.3)
+            self.assertTrue(any("smooth_surface" in w for w in view["warnings"]), view["warnings"])
+            self.assertEqual(audit("ref.png", "woolly.png").returncode, 0)
+            # A dark render of the same cloth is still cloth.
+            self.assertEqual(audit("ref.png", "dark.png", "--max-color-delta", "442").returncode, 0)
+            # A plain reference, such as a product shot, accepts a plain model.
+            self.assertEqual(audit("plain.png", "plain.png").returncode, 0)
+            self.assertEqual(audit("ref.png", "plain.png", "--max-smooth-excess", "1").returncode, 0)
+
     def test_multiview_qa_sheet_autocrop_cli(self):
         """multiview_qa.py --sheet must auto-crop a 2x2 sheet and score against renders."""
         ref, ren = self._make_sample_pair(200, 240)
