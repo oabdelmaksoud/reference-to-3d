@@ -492,40 +492,112 @@ def sheet_turn(refs, renders):
     return -1 if other > same else 1
 
 
-ZONES = ("top", "upper middle", "lower middle", "bottom")  # quarters of the object's height
-
-
 def closeups(pairs, output_png, cell=300):
-    """Save reference and render side by side, enlarged, for each quarter of the object in up to four views."""
-    step = max(1, len(pairs) // 4)
-    chosen = pairs[::step][:4]
+    """Save reference and render side by side, enlarged, for up to four views, and return the pictures' paths.
+
+    Every view gets its own picture, NAME_1.png and on. The object is cut into rows, enlarged so that its
+    longer side takes four or five windows, so a car or a pot is enlarged as much as a slender figure.
+    """
+    chosen, output_png, saved = pairs[::max(1, len(pairs) // 4)][:4], Path(output_png), []
+    output_png.parent.mkdir(parents=True, exist_ok=True)
     label_h, gap = 20, 10
-    board = Image.new("RGB", ((2 * cell + gap) * len(chosen), (cell + label_h) * len(ZONES)), (248, 245, 240))
+    for number, item in enumerate(chosen, 1):
+        frames = [_figure_frame(item[1], item[3] if len(item) > 3 else None), _figure_frame(item[2])]
+        if None in frames:
+            continue
+        wide = max(f[3] / f[4] for f in frames)  # in heights of the object
+        window = max(wide, 1.0) / (4 if 0.4 < wide < 2.5 else 5)
+        across, down = max(1, int(np.ceil(wide / window - 0.15))), max(1, int(np.ceil(1 / window - 0.15)))
+        board = Image.new("RGB", (across * cell * 2 + gap, down * (cell + label_h)), (248, 245, 240))
+        draw = ImageDraw.Draw(board)
+        for side, (rgb, left, top, width, height) in enumerate(frames):
+            for row in range(down):
+                middle = (left + width / 2, top + height * (row + 0.5) / down)
+                x, y = side * (across * cell + gap), row * (cell + label_h)
+                strip = _window(rgb, middle, across * window * height / 2, window * height / 2)
+                board.paste(strip.resize((across * cell, cell), Image.LANCZOS), (x, y + label_h))
+                draw.text((x + 4, y + 4), f"{item[0]} {'render' if side else 'reference'}, row {row + 1} of {down}",
+                          fill=(30, 30, 30))
+        saved.append(output_png.with_name(f"{output_png.stem}_{number}{output_png.suffix}"))
+        board.save(saved[-1])
+    return saved
+
+
+def _figure_frame(source, given_mask=None):
+    """Return the picture and its object's left, top, width and height, or None if there is no object."""
+    img = _open_preserve_alpha(source)
+    mask = load_binary_mask(given_mask, target_size=img.size) if given_mask is not None else extract_foreground_mask(img)
+    ys, xs = np.where(mask)
+    if not len(ys):
+        return None
+    return _to_preview_rgb(img), int(xs.min()), int(ys.min()), int(np.ptp(xs)) + 1, int(np.ptp(ys)) + 1
+
+
+def _window(rgb, middle, reach, reach_up=None):
+    """Cut a box out of a picture, ``reach`` to each side, continuing the corner color past the picture's edge."""
+    up = reach if reach_up is None else reach_up
+    box = [int(round(v)) for v in (middle[0] - reach, middle[1] - up, middle[0] + reach, middle[1] + up)]
+    cut = Image.new("RGB", (max(1, box[2] - box[0]), max(1, box[3] - box[1])), rgb.getpixel((0, 0)))
+    cut.paste(rgb, (-box[0], -box[1]))
+    return cut
+
+
+def read_plan(path, model_report=None):
+    """Return the pieces of a plan file, checked: [{"piece", "box", "view", ...}]. See docs/PIECES.md."""
+    plan = json.loads(Path(path).read_text())
+    rows = plan.get("pieces") if isinstance(plan, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f'{path} needs a list "pieces"')
+    names = [row.get("piece") for row in rows]
+    if not all(names) or len(set(names)) != len(names):
+        raise ValueError("every entry of the plan needs its own \"piece\" name")
+    for row in rows:
+        for worn in row.get("over", []):
+            if worn not in names:
+                raise ValueError(f"{row['piece']} is over {worn}, which is not in the plan")
+        box = row.get("box")
+        if box is None and not row.get("inferred"):
+            raise ValueError(f"{row['piece']} needs a \"box\", or \"inferred\": true if no view shows it")
+        if box is not None and not (len(box) == 4 and box[0] < box[2] and box[1] < box[3]):
+            raise ValueError(f"the box of {row['piece']} must be [left, top, right, bottom]")
+    if model_report is not None:
+        built = set(model_report.get("pieces", {}))
+        missing = [n for n in names if n not in built]
+        if missing:
+            raise ValueError("planned but not built: " + ", ".join(missing))
+    return rows
+
+
+def piece_board(rows, pairs, output_png, cell=360):
+    """Save reference and render of every piece side by side, cut out at its box and enlarged.
+
+    A box is [left, top, right, bottom] as fractions of the figure's own bounding box in that view, so the same
+    box fits the reference and the render.
+    """
+    shown = [row for row in rows if row.get("box") is not None]
+    if not shown:
+        raise ValueError("no piece of the plan has a box, so there is nothing to compare")
+    across, label_h, gap = 3, 20, 10
+    lines = -(-len(shown) // across)
+    board = Image.new("RGB", ((2 * cell + gap) * across, (cell + label_h) * lines), (248, 245, 240))
     draw = ImageDraw.Draw(board)
-    for column, item in enumerate(chosen):
-        images = [_open_preserve_alpha(item[1]), _open_preserve_alpha(item[2])]
-        given = item[3] if len(item) > 3 else None
-        masks = [load_binary_mask(given, target_size=images[0].size) if given is not None
-                 else extract_foreground_mask(images[0]), extract_foreground_mask(images[1])]
-        for side, (img, mask) in enumerate(zip(images, masks)):
-            ys, xs = np.where(mask)
-            if not len(ys):
-                continue
-            top, tall, middle = int(ys.min()), int(np.ptp(ys)) + 1, (int(xs.min()) + int(xs.max())) / 2
-            reach = 0.15 * tall  # each window is a little taller than its quarter, and square
-            for row, zone in enumerate(ZONES):
-                center = top + tall * (row + 0.5) / len(ZONES)
-                box = tuple(int(round(v)) for v in (middle - reach, center - reach, middle + reach, center + reach))
-                wide = np.ptp(xs) + 1
-                if wide > 2 * reach:  # show the full width of a wide figure rather than cutting its arms off
-                    half = wide / 2 * 1.04
-                    box = tuple(int(round(v)) for v in (middle - half, center - half, middle + half, center + half))
-                x, y = column * (2 * cell + gap) + side * cell, row * (cell + label_h)
-                rgb = _to_preview_rgb(img)
-                view = Image.new("RGB", (box[2] - box[0], box[3] - box[1]), rgb.getpixel((0, 0)))
-                view.paste(rgb, (-box[0], -box[1]))  # crop() would fill what lies outside the picture with black
-                board.paste(view.resize((cell, cell), Image.LANCZOS), (x, y + label_h))
-                draw.text((x + 4, y + 4), f"{item[0]} {zone}: {'render' if side else 'reference'}", fill=(30, 30, 30))
+    frames = {}
+    for k, row in enumerate(shown):
+        view = int(row.get("view", 0))
+        if not 0 <= view < len(pairs):
+            raise ValueError(f"{row['piece']} asks for view {view}, but there are {len(pairs)}")
+        if view not in frames:
+            given = pairs[view][3] if len(pairs[view]) > 3 else None
+            frames[view] = [_figure_frame(pairs[view][1], given), _figure_frame(pairs[view][2])]
+            if None in frames[view]:
+                raise ValueError(f"no object found in view {view}")
+        x, y = (k % across) * (2 * cell + gap), (k // across) * (cell + label_h)
+        for side, (rgb, left, top, wide, tall) in enumerate(frames[view]):
+            a, b, c, d = row["box"]
+            middle = (left + wide * (a + c) / 2, top + tall * (b + d) / 2)
+            reach = max(wide * (c - a), tall * (d - b)) * 0.56
+            board.paste(_window(rgb, middle, reach).resize((cell, cell), Image.LANCZOS), (x + side * cell, y + label_h))
+            draw.text((x + side * cell + 4, y + 4), f"{row['piece']}: {'render' if side else 'reference'}", fill=(30, 30, 30))
     Path(output_png).parent.mkdir(parents=True, exist_ok=True)
     board.save(output_png)
 
@@ -687,6 +759,9 @@ def _pick_single_render(ren_path):
 def _collect_turnaround_renders(ren_dir, expected_count):
     """Prefer studio.py's v0..vN renders if present; otherwise fall back to sorted images."""
     numbered = [ren_dir / f"v{i}.png" for i in range(expected_count)]
+    ring = [ren_dir / f"v{i}.png" for i in range(8)]  # --turntable8 goes round in eighths
+    if expected_count in (2, 4) and all(p.exists() for p in ring):
+        return ring[::8 // expected_count]
     if all(p.exists() for p in numbered):
         return numbered
     return sorted(p for p in ren_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS)
@@ -715,6 +790,9 @@ if __name__ == "__main__":
     cli.add_argument("--max-smooth-excess", type=float, default=MAX_SMOOTH_EXCESS,
                      help="Largest share of the figure that may be plain in any view beyond what is plain "
                           "in the reference (default: %(default)s)")
+    cli.add_argument("--plan", type=Path, default=None,
+                     help="Plan of the pieces (docs/PIECES.md): saves a picture of every piece beside its reference, "
+                          "and fails if one is missing from report.json beside the renders")
     cli.add_argument("--turn", type=int, choices=(-1, 0, 1), default=0,
                      help="1 if the sheet's second view shows the model's +X side, -1 if it shows the other side; "
                           "0 finds out (default)")
@@ -754,8 +832,17 @@ if __name__ == "__main__":
     summary = audit_views(pairs, args.output, args.report)
     print(json.dumps(summary, indent=2))
     close = args.output.with_name(f"{args.output.stem}_closeups.png")
-    closeups(pairs, close)
-    print(f"LOOK: open {close} and compare every pair. The numbers cannot see a wrong shape, edge, "
+    shots = closeups(pairs, close)
+    if args.plan is not None:
+        built = (args.ren_source if args.ren_source.is_dir() else args.ren_source.parent) / "report.json"
+        try:
+            rows = read_plan(args.plan, json.loads(built.read_text()) if built.exists() else None)
+            board = args.output.with_name(f"{args.output.stem}_pieces.png")
+            piece_board(rows, pairs, board)
+        except ValueError as problem:
+            raise SystemExit(f"Plan: {problem}") from problem
+        print(f"LOOK: open {board} and judge every piece on its own.", file=sys.stderr)
+    print(f"LOOK: open {', '.join(map(str, shots))} and compare every pair. The numbers cannot see a wrong shape, edge, "
           "pattern size, surface or missing part.", file=sys.stderr)
     failed = [f"{v['view']} {v['iou']:.4f}" for v in summary["views"] if v["iou"] < args.minimum]
     if failed:

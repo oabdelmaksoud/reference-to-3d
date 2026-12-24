@@ -137,14 +137,18 @@ def limb(points: Sequence[Sequence[float]], radii: Sequence[float], depth: float
     return fn
 
 
-def ring(center: Sequence[float], axis: Sequence[float], radius: float, thickness: float) -> Shape:
-    """A rolled ring: cuffs, collars, hat rims, boot tops. ``thickness`` is the radius of the roll."""
+def ring(center: Sequence[float], axis: Sequence[float], radius: float, thickness: float,
+         depth: float = 1.0) -> Shape:
+    """A rolled ring: cuffs, collars, hems, hat rims, boot tops. ``thickness`` is the radius of the roll.
+
+    ``depth`` below 1 flattens it from front to back, to fit a limb() of the same depth.
+    """
     c, frame = np.asarray(center, float), _frame(axis)
 
     def fn(u: np.ndarray, v: np.ndarray) -> np.ndarray:
         a, b = TAU * u, TAU * v
         reach = radius + thickness * np.cos(b)
-        return c + np.stack((reach * np.cos(a), reach * np.sin(a), thickness * np.sin(b)), -1) @ frame
+        return c + np.stack((reach * np.cos(a), depth * reach * np.sin(a), thickness * np.sin(b)), -1) @ frame
     return fn
 
 

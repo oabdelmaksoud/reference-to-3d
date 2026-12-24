@@ -72,6 +72,7 @@ yarn.part("Collar", ring((0, 0, .32), (0, 0, 1), .045, .012), stitch=.010)
 | A bundle of strands along a line | `soft.strands(name, lock(guide, width, strands))`: separate strands, shaded gaps, loose fibers | moustache, ponytail, tassel, broom, frayed rope, straw |
 | Loops or tufts over a surface | `soft.strands(name, curls(...))`, `tufts(...)`, `fibers(...)` | curly hair, fleece, mane, moss, grass |
 | A band lying on something | `strap(shapes, points, width, thickness, closed)` lies on whatever it crosses; `.path` guides a `running_stitch()` | belt, bag strap, ribbon, label, tape, barrel hoop |
+| Something put over something else | `cover(shapes, shape, clearance)` keeps it outside what it covers; see [PIECES.md](PIECES.md) | coat, glove, sleeve, lampshade, lid |
 | Something seated on a surface | `snap(shape, point)` gives the spot and its direction | button, rivet, eye, knob, badge |
 | Turned or round about an axis | `lathe()`, `torus()` | bowl, wheel, cork, lens ring |
 | A bent rod, pipe or cord | `sweep()`, `yarn()`, `chain()` | handle, frame, cable, twig |
@@ -87,7 +88,7 @@ yarn.part("Collar", ring((0, 0, .32), (0, 0, 1), .045, .012), stitch=.010)
 # soft_shapes: shapes for part()
 ball(center, radii, boxy=0.0, up=(0, 0, 1), turn=0.0)
 limb(points, radii, depth=1.0, round_ends=True)
-ring(center, axis, radius, thickness)
+ring(center, axis, radius, thickness, depth=1.0)
 SoftMaterial(name, color, kind, tiles=None, seed=1803, **material_options)
     .part(name, shape, **soft_surface_options)
     .strands(name, patches, fuzz=1.0, vary=0.22)
@@ -96,6 +97,7 @@ drape(top, hem, folds=7, depth=0.01, ragged=0.0, thickness=0.002, bulge=0.0, see
 boot(ankle, length, width, height, toe=0.46, shaft=0.72, wrinkles=0.02, turn=0.0, seed=1803)
 sole(ankle, length, width, thickness, lugs=0, turn=0.0, margin=0.06)
 strap(shapes, points, width, thickness, closed=False)
+cover(shapes, shape, clearance=0.002)
 snap(shapes, point)  # .point and .normal
 lock(guide, width, strands=12, depth=0.7, twist=0.6, tips=0.25, loose=0.25, plies=2, seed=1803)
 curls(center, radii, count, size, keep=None, turns=1.6, seed=1803)
@@ -133,7 +135,7 @@ print(reference_paint.paint_from_reference(bpy.data.objects[:], views))
 ```
 
    A part keeps the color of its material. The sheet adds where it is darker, paler or stained, and only from pixels that resemble the part, so choose each color from the picture first. `coverage` tells how much of each part the views showed; the rest is filled in from its surroundings. If it cannot tell which way the sheet turns, pass `turn=1` when the second view shows the model's +X side, or `turn=-1`.
-5. **Render and run the QA gate** as below, and open its `_closeups.png`. Go through every pair and write down what differs in shape, hair, folds, stitch size and fittings; fix the worst five and run again, until what is left is small. The studio's light shows a material in about the color it was given, so a wrong color in the render is a wrong color in the builder.
+5. **Render and run the QA gate** as below, and open its `_closeups_1.png` to `_4.png`. Go through every pair and write down what differs in shape, hair, folds, stitch size and fittings; fix the worst five and run again, until what is left is small. The studio's light shows a material in about the color it was given, so a wrong color in the render is a wrong color in the builder.
 6. **Render the finished pictures** with `--final-size=8192`. It adds `hero_final.png`, framed closely around the model, and `macro_final.png` if the builder returns a `focus`. They are rendered in pieces, on the graphics card if there is one, so 8K fits in ordinary memory. The small proofs stay as they are, because the QA limits fit them. The picture can only be as sharp as the maps: use 8192 tiles for an 8K close-up.
 
 ## Reproduce the benchmark tests

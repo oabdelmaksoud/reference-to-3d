@@ -248,7 +248,7 @@ if source.suffix == ".py":
     if not draft:  # a draft is for looking at, and this file is as large as the model
         b.ops.wm.save_as_mainfile(filepath=str(dest / "master.blend"), compress=True)
     path = str(dest / "model.glb")
-    b.ops.export_scene.gltf(filepath=path, export_apply=True, export_format="GLB",
+    b.ops.export_scene.gltf(filepath=path, export_apply=True, export_format="GLB", export_extras=True,
                             export_cameras=False, export_lights=False)
     mapped = inspect_export(path, expected)
     b.ops.wm.read_factory_settings(use_empty=True)
@@ -259,8 +259,12 @@ delta = max(abs(a - c) for k in ("low", "high") for a, c in zip(before[k], after
 images = {im.name: list(im.size) for im in b.data.images if im.source == "FILE"}
 fiber_faces = sum(len(o.data.polygons) for o in b.context.scene.objects
                   if o.type == "MESH" and is_fibers(o))
-report = dict(input_meshes=before, reopened=after, bounds_change=delta,
-              images=images, texture_indices=mapped, ribbon_triangles=fiber_faces, advice=advice(after))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pieces import check_pieces  # noqa: E402
+
+pieces, piece_notes = check_pieces([o for o in b.context.scene.objects if o.type == "MESH"])
+report = dict(input_meshes=before, reopened=after, bounds_change=delta, images=images, texture_indices=mapped,
+              ribbon_triangles=fiber_faces, pieces=pieces, advice=advice(after) + piece_notes)
 (dest / "report.json").write_text(json.dumps(report, indent=2))
 for note in report["advice"]:
     print("ADVICE:", note)

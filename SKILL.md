@@ -18,18 +18,19 @@ It finds Blender and prints the exact commands for this computer. Fix what it re
 ## 2. Understand the target
 
 - Look at every picture closely, and enlarge the parts that carry its character: hair, stitches, seams, metalwork. Note the views, use, size, closest viewing distance and deliverables. Assume a real size and say so if none is given; ask only when a part must fit something.
-- List every visible part with its material, color, count, position as a fraction of the height, and what makes it unlike a plain version of itself: a tilt, a ragged edge, a dent, a twist. Those marks carry the likeness. Mark what the picture does not show as a guess.
+- **Plan the model as pieces that come off**, unless the user wants one solid mesh: study every piece in the enlarged picture and write `plan.json` as [PIECES.md](docs/PIECES.md) shows, with its material, color, size, parts, and what makes it unlike a plain version of itself: a tilt, a ragged edge, a dent, a twist. Those marks carry the likeness. Mark what the picture does not show as inferred.
 - Keep the original files unchanged and private. Do not send them to a service without permission.
 
 ## 3. Read what the job needs
 
 | Job | Read |
 | --- | --- |
-| Any new build | [CONSTRUCTION.md](docs/CONSTRUCTION.md). Start your builder from `examples.py` (hard objects) or `examples_soft.py` (characters, cloth) |
+| Any new build | [PIECES.md](docs/PIECES.md): the plan, a complete core, pieces over it. [CONSTRUCTION.md](docs/CONSTRUCTION.md). Start your builder from `examples.py` (hard objects) or `examples_soft.py` (characters, cloth) |
 | Measuring from pictures, building helpers, tiles | [DETAIL.md](docs/DETAIL.md) |
 | Plush, knitted, felted or cloth character | Ask for a sculpted or reconstructed base mesh if there may be one. Without it, say so and follow [Soft characters without a base mesh](docs/DETAIL.md#soft-characters-without-a-base-mesh) |
 | Only one picture, or a busy background | [Single-View Reference Protocol](docs/PRECISION.md#single-view-reference-protocol-1-photo-or-1-sketch): find the camera, cut the object out |
 | Close-up, production quality, complex or many-material object | [PRECISION.md](docs/PRECISION.md) |
+| Change, remove or replace a piece of a finished model | [PIECES.md](docs/PIECES.md#4-change-the-finished-model) |
 | Skeleton and motion | [RIGGING.md](docs/RIGGING.md) |
 | Optional GPU generators | [BACKENDS.md](docs/BACKENDS.md) |
 
@@ -37,7 +38,7 @@ It finds Blender and prints the exact commands for this computer. Fix what it re
 
 Write `my_builder.py` in the user's project, not in the kit. Its `build()` creates named meshes in an empty scene: metres, Z up, front facing -Y, feet or base on Z = 0.
 
-1. Large shapes first. Render and compare the outline before adding any detail.
+1. The core first, complete also where clothes, lids or covers will hide it. Then the large shapes over it, each in its own `with piece("Coat", over="Body"):` block. Render and compare the outline before adding any detail.
 2. Then the parts that change the outline, gaps and contact.
 3. Then materials, wear and fibers. Work with 1024 tiles.
 
@@ -51,24 +52,25 @@ Arguments after the output folder go to `build()`, which can import the kit's mo
 
 ```sh
 python3 KIT/multiview_qa.py reference.png out/v01/matched.png out/v01/audit.png --minimum 0.82
-python3 KIT/multiview_qa.py --sheet sheet.jpg --grid 2x4 out/v01/ out/v01/audit.png --minimum 0.80
+python3 KIT/multiview_qa.py --sheet sheet.jpg --grid 2x4 out/v01/ out/v01/audit.png --minimum 0.80 --plan plan.json
 ```
 
 Add `--ref-mask mask.png` when the background is busy. A sheet that turns the other way round is matched up for you, with a `NOTE`.
 
 **Passing is where the work starts.** The numbers catch outline, color and plainness faults; a figure with slabs for hair and blocks for shoes passes. So after every run:
 
-1. Open the `_closeups.png` it saves beside the audit picture: reference and render side by side, enlarged.
+1. Open the `_closeups_1.png` to `_4.png` and, with `--plan`, the `_pieces.png` that it saves beside the audit picture: reference and render side by side, enlarged.
 2. Go through every pair and write down the differences: shape, tilt, thickness, edges, pattern size, surface, wear, missing parts.
 3. Fix the worst five and run again. Use the kit's tool where one fits ([how each kind of thing is made](docs/DETAIL.md#soft-characters-without-a-base-mesh)); where none does, write that shape yourself instead of leaving it plain.
 
-Do at least three such rounds after the outline fits, and stop when what is left is small. Read the `ADVICE` lines too, and open `hero.png`, `side.png` and `back.png`. In the end say what still differs.
+Do at least three such rounds after the outline fits, and stop when what is left is small. Fix every `ADVICE` about a piece, and open `hero.png`, `side.png` and `back.png`. In the end say what still differs.
 
 ## 6. Finish
 
 - For 8K, remake the tiles with `--size 8192` and add `--final-size=8192`. Run one 8K job at a time; it needs several GB of free disk.
 - Rig if asked, then look at the pose sheet, not only the report.
-- Deliver the GLB, `master.blend`, the pictures and the builder. State the assumed size, what was guessed, what differs from the reference and what was not tested.
+- Take off the outermost pieces with `pieces.py remove` and look at what is under them.
+- Deliver the GLB, `master.blend`, the pictures, the plan and the builder. List the pieces and how to change them. State the assumed size, what was guessed, what differs from the reference and what was not tested.
 
 ## Rules
 

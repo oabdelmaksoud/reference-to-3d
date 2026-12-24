@@ -2848,6 +2848,7 @@ def export_standard_deliverables(
     bpy.ops.export_scene.gltf(
         filepath=str(hero_glb),
         export_format="GLB",
+        export_extras=True,  # keeps the names of the pieces
         export_skins=True,
         export_animations=True,
         export_nla_strips=True,
@@ -2913,6 +2914,7 @@ def export_standard_deliverables(
     bpy.ops.export_scene.gltf(
         filepath=str(rt_glb),
         export_format="GLB",
+        export_extras=True,  # keeps the names of the pieces
         use_selection=True,
         export_skins=True,
         export_animations=True,
@@ -3111,6 +3113,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bpy.ops.export_scene.gltf(
         filepath=str(out),
         export_format="GLB",
+        export_extras=True,  # keeps the names of the pieces
         export_skins=True,
         export_animations=True,
         export_nla_strips=True,

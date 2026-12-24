@@ -15,6 +15,7 @@ def finish(name, color, metal=0, rough=.42, mat_group=None):
     if mat_name not in b.data.materials:
         mat = b.data.materials.new(mat_name)
         mat.use_nodes = True
+        mat.use_backface_culling = True  # a closed part: seeing its inside means that something is missing
         inputs = mat.node_tree.nodes.get("Principled BSDF").inputs
         rgb = [_srgb_to_linear(v / 255.0) for v in bytes.fromhex(color)]
         inputs["Base Color"].default_value = (*rgb, 1.0)

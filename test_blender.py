@@ -23,6 +23,7 @@ import bpy
 import bmesh  # the bpy package only provides it once bpy is loaded
 import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 import auto_rig
 import detail
@@ -1603,6 +1604,106 @@ class SoftExample(unittest.TestCase):
         self.assertLess(sum(len(o.data.polygons) for o in parts), 1_500_000)
         sleeve = bpy.data.objects["Arm_L"]
         self.assertEqual(sleeve.children[0].name, "Arm_L.fibers")
+
+
+class Pieces(unittest.TestCase):
+    """A piece can be taken off: nothing under it may be missing or left in the air."""
+
+    @staticmethod
+    def _ball(name, at, size, half=False):
+        bpy.ops.mesh.primitive_uv_sphere_add(location=at, segments=24, ring_count=16)
+        obj = bpy.context.object
+        obj.name, obj.scale = name, size
+        material = bpy.data.materials.new(name)
+        material.use_backface_culling = True
+        obj.data.materials.append(material)
+        if half:  # open at the top, as a body would be that was never closed under its hat
+            mesh = obj.data
+            keep = [tuple(p.vertices) for p in mesh.polygons if p.center.z < .2]
+            points = [tuple(v.co) for v in mesh.vertices]
+            mesh.clear_geometry()
+            mesh.from_pydata(points, [], keep)
+        return obj
+
+    def _check(self, half, hand_at):
+        import pieces
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        with pieces.piece("Body"):
+            self._ball("Torso", (0, 0, 1), (.5, .5, 1), half)
+            self._ball("Hand", hand_at, (.15, .15, .15))
+        with pieces.piece("Coat", over="Body"):
+            self._ball("Shell", (0, 0, 1.2), (.7, .7, 1.1))
+            self._ball("Sleeve", (.9, 0, 1), (.45, .2, .2))
+        bpy.context.view_layer.update()
+        return pieces.check_pieces(list(bpy.context.scene.objects))
+
+    def test_a_complete_body_gives_no_advice(self):
+        found, notes = self._check(False, (.6, 0, 1))
+        self.assertEqual(notes, [])
+        self.assertEqual(found["Coat"]["objects"], ["Shell", "Sleeve"])
+        self.assertEqual(found["Coat"]["over"], ["Body"])
+
+    def test_a_hole_and_a_floating_hand_are_reported(self):
+        _, notes = self._check(True, (1.3, 0, 1))
+        self.assertTrue(any("hole" in n and "Torso" in n for n in notes), notes)
+        self.assertTrue(any("Hand hangs in the air" in n for n in notes), notes)
+
+    def test_a_body_that_shows_through_its_coat_is_reported(self):
+        import pieces
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        with pieces.piece("Body"):
+            self._ball("Torso", (0, 0, 1), (.5, .5, 1))
+        with pieces.piece("Coat", over="Body"):
+            self._ball("Shell", (.06, 0, 1), (.52, .52, 1.02))
+        bpy.context.view_layer.update()
+        _, notes = pieces.check_pieces(list(bpy.context.scene.objects))
+        self.assertTrue(any("Body shows through the piece Coat" in n for n in notes), notes)
+
+    def test_hard_objects_are_checked_as_well_as_figures(self):
+        """A plate with a dense knob just above it, a mirrored part, a copy, and pieces stacked on pieces."""
+        import pieces
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        with pieces.piece("Pot"):
+            bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, .5))
+            self._ball("Handle", (.6, 0, .5), (-.2, .1, .1))
+        for m in [o for o in bpy.data.objects if not o.data.materials]:
+            m.data.materials.append(bpy.data.materials["Handle"])
+        with pieces.piece("Lid", over="Pot"):
+            self._ball("Plate", (0, 0, 1.06), (.6, .6, .1))
+        with pieces.piece("Knob", over="Lid"):
+            self._ball("Grip", (0, 0, 1.25), (.1, .1, .1))
+        with pieces.piece("Cap", over="Knob"):
+            copy = bpy.data.objects["Grip"].copy()
+            copy.name = "Copy"
+            copy.location.z = 1.44
+            bpy.context.collection.objects.link(copy)
+        bpy.context.view_layer.update()
+        found, notes = pieces.check_pieces(list(bpy.context.scene.objects))
+        self.assertEqual(notes, [])
+        self.assertEqual(found["Cap"]["objects"], ["Copy"])
+
+    def test_a_small_part_just_above_a_plate_is_held_by_it(self):
+        import pieces
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, .5))
+        self._ball("Bulb", (0, 0, 1.105), (.1, .1, .1))
+        bpy.context.view_layer.update()
+        parts = list(bpy.context.scene.objects)
+        spots = [np.array([o.matrix_world @ v.co for v in o.data.vertices]) for o in parts]
+        trees = [BVHTree.FromPolygons([tuple(p) for p in q], [tuple(f.vertices) for f in o.data.polygons])
+                 for q, o in zip(spots, parts)]
+        self.assertEqual(pieces._links(spots, trees, .012), [(0, 1)])
+
+    def test_names_survive_export_and_import(self):
+        import pieces
+        self._check(False, (.6, 0, 1))
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "a.glb")
+            bpy.ops.export_scene.gltf(filepath=path, export_extras=True)
+            self.assertEqual(sorted(pieces.list_pieces(pieces.read_glb(path))), ["Body", "Coat"])
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            bpy.ops.import_scene.gltf(filepath=path)
+            self.assertEqual({o["piece"] for o in bpy.context.scene.objects if o.type == "MESH"}, {"Body", "Coat"})
 
 
 class Tufts(unittest.TestCase):

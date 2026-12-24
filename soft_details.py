@@ -5,7 +5,7 @@
     leather.part("Belt", strap(coat_shape, waist_points, width=.026, thickness=.004, closed=True))
     grey.strands("Moustache_L", lock(guide, width=.02, strands=14))
 
-drape(), boot(), sole() and strap() return a shape for SoftMaterial.part(). lock() and curls() return
+drape(), boot(), sole(), cover() and strap() return a shape for SoftMaterial.part(). lock() and curls() return
 patches of yarn for SoftMaterial.strands(). drops() returns patches for detail.combine().
 """
 from __future__ import annotations
@@ -20,6 +20,7 @@ from soft_shapes import TAU, Shape, _smooth_path
 Patch = Tuple[np.ndarray, np.ndarray, np.ndarray]
 Shapes = Union[Shape, Sequence[Shape]]
 SAMPLES = 161  # points each way when a shape is searched for its nearest spot
+COVER_GRID = 97  # points each way at which a cover is tested against what lies beneath
 GOLDEN_TURN = np.pi * (1 + 5 ** 0.5)
 
 
@@ -203,6 +204,35 @@ def snap(shapes: Shapes, point: Sequence[float]) -> Spot:
     return Spot(p[0], n[0])
 
 
+def cover(shapes: Shapes, shape: Shape, clearance: float = 0.002) -> Shape:
+    """Return ``shape`` pushed outward wherever it would come nearer than ``clearance`` to the ``shapes`` beneath.
+
+    For whatever is put over something complete: a coat over a body, a glove over a hand, a lid over a rim. The
+    thing beneath keeps its own closed surface, so the cover can be taken off or changed.
+
+        coat.part("Coat", cover([torso, legs], limb(...), clearance=.004))
+    """
+    if clearance < 0:
+        raise ValueError("clearance must be zero or more")
+    samples = [_samples(s) for s in _as_list(shapes)]
+    line = np.linspace(0, 1, COVER_GRID)
+    grid = np.asarray(shape(*np.meshgrid(line, line)), dtype=float)
+    spots, normals = _nearest(samples, grid.reshape(-1, 3))
+    height = ((grid.reshape(-1, 3) - spots) * normals).sum(axis=1)
+    near = np.linalg.norm(grid.reshape(-1, 3) - spots, axis=1) <= np.abs(height) * 1.05 + clearance
+    lift = np.where(near, np.maximum(clearance - height, 0), 0)[:, None] * normals
+    lift = lift.reshape(COVER_GRID, COVER_GRID, 3)
+
+    def fn(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+        x, y = (np.clip(np.asarray(w, dtype=float), 0, 1) * (COVER_GRID - 1) for w in (u, v))
+        i, j = (np.minimum(w.astype(int), COVER_GRID - 2) for w in (x, y))
+        a, b = (x - i)[..., None], (y - j)[..., None]
+        push = ((1 - b) * ((1 - a) * lift[j, i] + a * lift[j, i + 1])
+                + b * ((1 - a) * lift[j + 1, i] + a * lift[j + 1, i + 1]))
+        return np.asarray(shape(u, v), dtype=float) + push
+    return fn
+
+
 def strap(shapes: Shapes, points: Any, width: float, thickness: float, closed: bool = False) -> Shape:
     """A flat band that lies on one or more shapes along ``points``: belts, bag straps, boot straps, hat bands.
 
@@ -334,10 +364,16 @@ def curls(center: Sequence[float], radii: Sequence[float], count: int, size: flo
 def drops(shape: Shape, count: int, size: float, flow: Sequence[float] = (0, 0, -1), seed: int = 1803) -> List[Patch]:
     """Beads and short runs of water on a shape. Combine them with ``material(..., transmission=1, rough=.02)``."""
     rng = np.random.default_rng(seed)
-    p, n, _ = _samples(shape)
+    line = np.linspace(0, 1, SAMPLES)
+    grid = np.asarray(shape(*np.meshgrid(line, line)), dtype=float)
+    ways = np.cross(np.gradient(grid, axis=1), np.gradient(grid, axis=0))
+    if detail._faces_inward(grid):
+        ways = -ways
+    p, share = grid.reshape(-1, 3), np.linalg.norm(ways, axis=2).ravel()  # by area, or they would crowd at the poles
+    n = ways.reshape(-1, 3) / np.maximum(share, 1e-12)[:, None]
     down = np.asarray(flow, dtype=float)
     patches = []
-    for i in rng.choice(len(p), count):
+    for i in rng.choice(len(p), count, p=share / share.sum()):
         along = down - n[i] * (down @ n[i])
         along = detail.unit(along if np.linalg.norm(along) > 0.05 else np.cross(n[i], [1.0, 0.0, 0.0]))
         big = size * (0.35 + 0.65 * rng.random() ** 2)

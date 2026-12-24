@@ -734,6 +734,170 @@ class DetailTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             soft_details.curls((0, 0, 0), (1, 1, 1), 5, .1, lambda d: d[:, 2] > 2)
 
+    def test_cover_stays_outside_what_it_covers_and_leaves_the_rest_alone(self):
+        import soft_details
+        from soft_shapes import limb
+        body = limb([(0, 0, .1), (0, 0, .3)], [.05, .05], round_ends=False)
+        coat = limb([(0, 0, .1), (0, 0, .3)], [.070, .040], round_ends=False)
+        before, after = self._grid(coat), self._grid(soft_details.cover(body, coat, .004))
+        self.assertGreater(np.linalg.norm(after[..., :2], axis=-1).min(), .0535)
+        np.testing.assert_allclose(after[:40], before[:40], atol=1e-9)
+
+    @staticmethod
+    def _dressed_glb(names=("Body", "Coat")):
+        """A body and a coat that share a material, with buttons, loose fibers and a texture on the coat."""
+        import pieces
+        data, views, accessors = b"", [], []
+
+        def add(array, kind, code):
+            nonlocal data
+            raw = array.tobytes()
+            views.append({"buffer": 0, "byteOffset": len(data), "byteLength": len(raw)})
+            accessors.append({"bufferView": len(views) - 1, "componentType": code, "count": len(array), "type": kind})
+            data += raw + b"\0" * (-len(raw) % 4)
+            return len(accessors) - 1
+        meshes = []
+        for k, material in enumerate((0, 0, 1, 2)):
+            spots = add(np.full((3 + k, 3), k, "<f4"), "VEC3", 5126)
+            meshes.append({"primitives": [{"attributes": {"POSITION": spots}, "material": material,
+                                           "indices": add(np.zeros(12 if k == 1 else 3, "<u2"), "SCALAR", 5123)}]})
+        views.append({"buffer": 0, "byteOffset": len(data), "byteLength": 5})
+        data += b"IMAGE\0\0\0"
+        doc = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1, 2]}], "meshes": meshes,
+               "nodes": [{"name": "Torso", "mesh": 0, "extras": {"piece": names[0], "piece_over": ""}},
+                         {"name": "Shell", "mesh": 1, "children": [3], "translation": [0, 1, 0],
+                          "extras": {"piece": names[1], "piece_over": names[0]}},
+                         {"name": "Button", "mesh": 2, "extras": {"piece": names[1], "piece_over": names[0]}},
+                         {"name": "Shell.fibers", "mesh": 3, "translation": [0, 0, 2],
+                          "extras": {"piece": names[1], "piece_over": names[0]}}],
+               "materials": [{"name": "Wool"}, {"name": "Brass"},
+                             {"name": "Wool_Fuzz", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+               "textures": [{"source": 0}], "images": [{"bufferView": len(views) - 1, "mimeType": "image/png"}],
+               "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": len(data)}]}
+        return pieces.Glb(doc, data)
+
+    @staticmethod
+    def _spots(model, node):
+        """Read the points of a node back through every index, to prove that they still lead to the right data."""
+        doc = model.doc
+        spots = doc["accessors"][doc["meshes"][doc["nodes"][node]["mesh"]]["primitives"][0]["attributes"]["POSITION"]]
+        view = doc["bufferViews"][spots["bufferView"]]
+        return np.frombuffer(model.data, "<f4", spots["count"] * 3, view["byteOffset"]).reshape(-1, 3)
+
+    def test_pieces_come_off_with_everything_that_was_theirs(self):
+        import pieces
+        model = self._dressed_glb()
+        self.assertEqual(pieces.list_pieces(model)["Coat"]["over"], ["Body"])
+        bare = pieces.remove(model, "Coat")
+        self.assertEqual([n["name"] for n in bare.doc["nodes"]], ["Torso"])
+        self.assertEqual([m["name"] for m in bare.doc["materials"]], ["Wool"])
+        self.assertNotIn("images", bare.doc)
+        self.assertNotIn(b"IMAGE", bare.data)
+        coat = pieces.remove(model, "Body")
+        np.testing.assert_array_equal(self._spots(coat, 1), np.full((5, 3), 2))
+        self.assertEqual(coat.doc["nodes"][0]["children"], [2])
+        self.assertEqual(len(model.doc["nodes"]), 4)
+        for wrong in ("Hat", "coat"):
+            with self.assertRaisesRegex(ValueError, "Body, Coat"):
+                pieces.remove(model, wrong)
+        with tempfile.TemporaryDirectory() as folder:
+            pieces.write_glb(coat, Path(folder) / "a.glb")
+            self.assertEqual(pieces.read_glb(Path(folder) / "a.glb").doc, coat.doc)
+
+    def test_recolor_changes_one_piece_and_spares_its_buttons_and_the_shared_material(self):
+        import pieces
+        red = pieces.recolor(self._dressed_glb(), "Coat", "#ff0000")
+
+        def color(node):
+            mesh = red.doc["meshes"][red.doc["nodes"][node]["mesh"]]
+            look = red.doc["materials"][mesh["primitives"][0]["material"]].get("pbrMetallicRoughness", {})
+            return look.get("baseColorFactor")
+        self.assertEqual([color(k) for k in range(4)], [None, [1, 0, 0, 1], None, [1, 0, 0, 1]])
+        with self.assertRaises(ValueError):
+            pieces.recolor(self._dressed_glb(), "Coat", "red")
+
+    def test_replace_puts_in_the_new_piece_where_it_was_made(self):
+        import pieces
+        new = pieces.replace(self._dressed_glb(), "Coat", self._dressed_glb(("Doll", "Raincoat")), "Raincoat")
+        self.assertEqual(sorted(pieces.list_pieces(new)), ["Body", "Raincoat"])
+        self.assertEqual(pieces.list_pieces(new)["Raincoat"]["over"], ["Body"])
+        names = [n["name"] for n in new.doc["nodes"]]
+        for name, value in (("Torso", 0), ("Shell", 1), ("Button", 2), ("Shell.fibers", 3)):
+            self.assertTrue((self._spots(new, names.index(name)) == value).all())
+        self.assertEqual(new.doc["nodes"][names.index("Shell.fibers")]["matrix"][12:15], [0, 1, 2])
+        view = new.doc["bufferViews"][new.doc["images"][0]["bufferView"]]
+        self.assertEqual(new.data[view["byteOffset"]:][:5], b"IMAGE")
+        rigged = self._dressed_glb()
+        rigged.doc["skins"] = [{"joints": [0]}]
+        with self.assertRaisesRegex(ValueError, "rigged"):
+            pieces.replace(rigged, "Coat", self._dressed_glb(), "Coat")
+
+    def test_pieces_keep_joints_and_variants_and_refuse_compressed_files(self):
+        import pieces
+        model = self._dressed_glb()
+        doc = model.doc
+        doc["nodes"][0]["skin"] = 0
+        doc["skins"] = [{"joints": [2]}]  # the button's node also carries a joint
+        doc["animations"] = [{"samplers": [{"input": 0, "output": 0}], "channels": [
+            {"sampler": 0, "target": {"node": 1, "path": "weights"}}, {"sampler": 0, "target": {"node": 2, "path": "rotation"}}]}]
+        doc["meshes"][0]["primitives"][0]["extensions"] = {
+            "KHR_materials_variants": {"mappings": [{"material": 1, "variants": [0]}]}}
+        bare = pieces.remove(model, "Coat").doc
+        self.assertEqual([n["name"] for n in bare["nodes"]], ["Torso", "Button"])
+        self.assertEqual(bare["skins"][0]["joints"], [1])
+        self.assertEqual([c["target"]["path"] for c in bare["animations"][0]["channels"]], ["rotation"])
+        choice = bare["meshes"][0]["primitives"][0]["extensions"]["KHR_materials_variants"]["mappings"][0]["material"]
+        self.assertEqual(bare["materials"][choice]["name"], "Brass")
+        doc["extensionsUsed"] = ["KHR_draco_mesh_compression"]
+        with tempfile.TemporaryDirectory() as folder:
+            pieces.write_glb(model, Path(folder) / "a.glb")
+            with self.assertRaisesRegex(ValueError, "compressed"):
+                pieces.read_glb(Path(folder) / "a.glb")
+
+    def test_recolor_goes_by_area_and_changes_the_glow_too(self):
+        import pieces
+        spots = np.zeros((63, 3), "<f4")
+        spots[:3] = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]  # one large triangle, then twenty tiny ones
+        spots[3:] = np.tile([(0, 0, 0), (.01, 0, 0), (0, .01, 0)], (20, 1))
+        views = [{"buffer": 0, "byteOffset": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 720}]
+        doc = {"asset": {"version": "2.0"}, "scenes": [{"nodes": [0, 1]}], "buffers": [{"byteLength": 756}], "bufferViews": views,
+               "nodes": [{"name": n, "mesh": k, "extras": {"piece": "Lamp"}} for k, n in enumerate(("Shade", "Knob"))],
+               "accessors": [{"bufferView": k, "componentType": 5126, "type": "VEC3", "count": n} for k, n in enumerate((3, 60))],
+               "meshes": [{"primitives": [{"attributes": {"POSITION": k}, "material": k}]} for k in (0, 1)],
+               "materials": [{"name": "Material", "emissiveFactor": [1, .5, 0]}, {"name": "Material.001"}]}
+        blue = pieces.recolor(pieces.Glb(doc, spots.tobytes()), "Lamp", "0000ff").doc
+        by_name = {m["name"]: m for m in blue["materials"]}
+        self.assertEqual(by_name["Material"]["emissiveFactor"], [0, 0, 1])
+        self.assertNotIn("pbrMetallicRoughness", by_name["Material.001"])
+
+    def test_drops_spread_evenly_over_a_ball(self):
+        import soft_details
+        from soft_shapes import ball
+        made = soft_details.drops(ball((0, 0, 0), (1, 1, 1)), 600, .001)
+        near_poles = np.mean([abs(p.mean(axis=0)[2]) > np.cos(np.pi / 6) for p, _, _ in made])
+        self.assertLess(near_poles, .19)  # 13% of a ball lies that near its poles
+
+    def test_plan_shows_every_piece_and_reports_what_was_not_built(self):
+        with tempfile.TemporaryDirectory() as folder:
+            plan, out = Path(folder) / "plan.json", Path(folder) / "p.png"
+            rows = [{"piece": "Body", "inferred": True}, {"piece": "Hat", "over": ["Body"], "box": [0, 0, 1, .25]}]
+            plan.write_text(json.dumps({"pieces": rows}))
+            self.assertEqual(len(multiview_qa.read_plan(plan, {"pieces": {"Body": {}, "Hat": {}}})), 2)
+            with self.assertRaisesRegex(ValueError, "not built: Hat"):
+                multiview_qa.read_plan(plan, {"pieces": {"Body": {}}})
+            im = Image.new("RGB", (100, 200), "white")
+            ImageDraw.Draw(im).rectangle((30, 20, 70, 180), fill=(40, 60, 160))
+            ImageDraw.Draw(im).rectangle((30, 20, 70, 58), fill=(200, 30, 30))
+            multiview_qa.piece_board(rows, [("v0", im, im)], out)
+            board = np.asarray(Image.open(out).convert("RGB")).astype(int)
+            self.assertGreater(board[200, 180, 0], 150)
+            np.testing.assert_allclose(board[25:375, :360], board[25:375, 360:720], atol=2)
+            for bad in ([{"piece": "Hat"}], [{"piece": "Hat", "box": [1, 0, 0, 1]}],
+                        [{"piece": "Hat", "over": ["Head"], "inferred": True}]):
+                plan.write_text(json.dumps({"pieces": bad}))
+                with self.assertRaises(ValueError):
+                    multiview_qa.read_plan(plan)
+
     def test_qa_finds_which_way_a_sheet_turns_and_saves_closeups(self):
         def view(k):
             """A dark figure whose red nose shows on the side it faces, turned by k eighths."""
@@ -749,10 +913,24 @@ class DetailTests(unittest.TestCase):
         self.assertEqual(multiview_qa.sheet_turn([view(-k) for k in range(8)], renders), -1)
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder) / "closeups.png"
-            multiview_qa.closeups([(f"v{k}", view(k), view(k)) for k in range(8)], out)
-            board = np.asarray(Image.open(out).convert("RGB")).astype(int)
-            np.testing.assert_allclose(board[25:315, 0:300], board[25:315, 300:600], atol=2)  # the same view twice
-            self.assertGreater((board[25:315, :300, 0] - board[25:315, :300, 2]).max(), 100)
+            shots = multiview_qa.closeups([(f"v{k}", view(k), view(k)) for k in range(8)], out)
+            self.assertEqual([p.name for p in shots], [f"closeups_{k}.png" for k in (1, 2, 3, 4)])
+            board = np.asarray(Image.open(shots[0]).convert("RGB")).astype(int)
+            half = (board.shape[1] - 10) // 2
+            np.testing.assert_allclose(board[25:315, :half], board[25:315, half + 10:], atol=2)  # the same view twice
+            car = Image.new("RGB", (400, 200), "white")
+            ImageDraw.Draw(car).rectangle((20, 60, 380, 160), fill=(60, 80, 90))
+            ImageDraw.Draw(car).rectangle((20, 60, 40, 80), fill=(200, 30, 30))  # a lamp a fifth of the height
+            board = np.asarray(Image.open(multiview_qa.closeups([("v", car, car)], out)[0]).convert("RGB")).astype(int)
+            self.assertGreater(((board[..., 0] > 150) & (board[..., 1] < 90)).sum(), 2 * 70 ** 2)
+
+    def test_qa_picks_the_right_quarter_turns_for_a_four_view_sheet(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for k in range(8):
+                (Path(folder) / f"v{k}.png").touch()
+            names = {n: [p.stem for p in multiview_qa._collect_turnaround_renders(Path(folder), n)] for n in (4, 8)}
+        self.assertEqual(names[4], ["v0", "v2", "v4", "v6"])
+        self.assertEqual(len(names[8]), 8)
 
     def test_guides_name_the_kit_folder_in_commands(self):
         # An assistant runs these from the user's project, where a bare script name does not exist.
