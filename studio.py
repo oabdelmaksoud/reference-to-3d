@@ -10,6 +10,7 @@ render_id_map = False
 render_turntable8 = False
 render_light_sweep = False
 match_view_arg = None
+draft = False  # only one picture, for tuning shapes and colors
 final_size = 0  # longest side in pixels of the finished pictures; 0 keeps the quick proofs only
 auto_rig_category = None
 auto_rig_clips = None
@@ -36,6 +37,8 @@ while i < len(raw_args):
             auto_rig_category = "auto"
     elif tok.startswith("--auto-rig="):
         auto_rig_category = tok.split("=", 1)[1]
+    elif tok == "--draft":
+        draft = True
     elif tok.startswith("--final-size"):
         if "=" not in tok:
             i += 1  # also accept "--final-size 8192"
@@ -51,6 +54,8 @@ while i < len(raw_args):
         pos_args.append(tok)
     i += 1
 
+if draft and final_size:
+    raise ValueError("--draft makes no finished pictures: use --final-size in a full run")
 source, dest = map(lambda s: Path(s).resolve(), pos_args[:2])
 if not b.app.background:
     raise RuntimeError("Use a new background Blender process")
@@ -58,6 +63,13 @@ dest.mkdir(parents=True, exist_ok=False)
 b.ops.wm.read_factory_settings(use_empty=True)
 spec = {}
 if source.suffix == ".py":
+    # The builder may live anywhere: let it import the kit and the files beside it, and leave no caches behind.
+    sys.dont_write_bytecode = True
+    kit = Path(__file__).resolve().parent
+    sys.path[:0] = [str(kit), str(source.parent)]
+    hidden = sorted(p.name for p in source.parent.glob("*.py") if source.parent != kit and p != source and (kit / p.name).exists())
+    if hidden:
+        print("ADVICE:", ", ".join(hidden), "beside the builder has the name of a kit module, and the kit's is imported. Rename yours.")
     result = runpy.run_path(str(source))["build"](*pos_args[2:])
     if isinstance(result, dict):
         spec = result
@@ -79,7 +91,7 @@ def is_fibers(obj):
 def measure():
     b.context.view_layer.update()
     graph = b.context.evaluated_depsgraph_get()
-    points, triangles, parts = [], 0, []
+    points, solid, triangles, parts, heavy = [], [], 0, [], {}
     for obj in b.context.scene.objects:
         if obj.type != "MESH":
             continue
@@ -87,19 +99,43 @@ def measure():
         mesh_data = ev.to_mesh()
         mesh_data.calc_loop_triangles()
         triangles += len(mesh_data.loop_triangles)
+        heavy[obj.name] = len(mesh_data.loop_triangles)
         if len(mesh_data.vertices):
             xyz = np.empty((len(mesh_data.vertices), 3), dtype='f')
             mesh_data.vertices.foreach_get("co", xyz.ravel())
             matrix = np.asarray(ev.matrix_world, dtype='f')
             world = xyz @ matrix[:3, :3].T + matrix[:3, 3]
             points.extend([world.min(axis=0), world.max(axis=0)])
+            if not is_fibers(obj):
+                solid.append(float(world[:, 2].min()))
         parts.append(obj.name)
         ev.to_mesh_clear()
     if not triangles or not all(math.isfinite(x) for p in points for x in p):
         raise ValueError("Empty or invalid bounds")
     low, high = [Vector([fn(axis) for axis in zip(*points)]) for fn in (min, max)]
     materials = sorted({m.name for o in b.context.scene.objects if o.type == "MESH" for m in o.data.materials if m})
-    return dict(materials=materials, parts=sorted(parts), triangles=triangles, low=list(low), high=list(high))
+    heaviest = dict(sorted(heavy.items(), key=lambda item: -item[1])[:8])
+    return dict(materials=materials, parts=sorted(parts), triangles=triangles, heaviest=heaviest,
+                floor=min(solid, default=low[2]), low=list(low), high=list(high))
+
+
+HEAVY_PART, HEAVY_MODEL = 250_000, 1_500_000
+
+
+def advice(found):
+    """Return what to look at again in a model that exports without error."""
+    height, below = found["high"][2] - found["low"][2], -found["floor"]  # loose fibers may reach below
+    notes = []
+    if .002 * height < below < .10 * height:
+        notes.append(f"The lowest point is {1000 * below:.1f} mm below the floor (Z = 0): raise the model by that much.")
+    notes += [f"{name} has {count:,} triangles. " + (
+                  "Use a lower fuzz." if ".fibers" in name else
+                  "Give threads a larger stitch, other finishes a smaller part, and your own meshes fewer divisions.")
+              for name, count in found["heaviest"].items() if count > HEAVY_PART]
+    if found["triangles"] > HEAVY_MODEL:
+        notes.append(f"The model has {found['triangles']:,} triangles: too many for most games. "
+                     "quad_retopo_and_bake() in retopo_bake.py makes a light copy of one part at a time.")
+    return notes
 
 
 def inspect_export(path, expected):
@@ -221,8 +257,10 @@ images = {im.name: list(im.size) for im in b.data.images if im.source == "FILE"}
 fiber_faces = sum(len(o.data.polygons) for o in b.context.scene.objects
                   if o.type == "MESH" and is_fibers(o))
 report = dict(input_meshes=before, reopened=after, bounds_change=delta,
-              images=images, texture_indices=mapped, ribbon_triangles=fiber_faces)
+              images=images, texture_indices=mapped, ribbon_triangles=fiber_faces, advice=advice(after))
 (dest / "report.json").write_text(json.dumps(report, indent=2))
+for note in report["advice"]:
+    print("ADVICE:", note)
 if before["materials"] != after["materials"] or before["triangles"] != after["triangles"] or before["parts"] != after["parts"] or delta > .0001:
     changed = [f"{k}: {len(before[k])} -> {len(after[k])}, now {sorted(set(after[k]) ^ set(before[k]))}"
                for k in ("materials", "parts") if before[k] != after[k]]
@@ -359,19 +397,21 @@ cam.data.type = "PERSP"
 cam.data.lens = 50.0
 cam.location = center + Vector((.95, -2.0, .84)) * size
 aim(cam)
-scene.render.filepath = str(dest / "hero.png")
-b.ops.render.render(write_still=True)
-render_final("hero", fill=True)
+mv = parse_match_view(match_view_arg, spec.get("match_view"))
+if not (draft and mv):
+    scene.render.filepath = str(dest / "hero.png")
+    b.ops.render.render(write_still=True)
+    render_final("hero", fill=True)
 
 cam.data.type = "ORTHO"
 cam.data.ortho_scale = size * 1.13
-for name, xyz in [("front", (0, -2, 0)), ("side", (2, 0, 0)), ("back", (0, 2, 0))]:
+for name, xyz in [] if draft else [("front", (0, -2, 0)), ("side", (2, 0, 0)), ("back", (0, 2, 0))]:
     cam.location = center + Vector(xyz) * size
     aim(cam)
     scene.render.filepath = str(dest / (name + ".png"))
     b.ops.render.render(write_still=True)
 
-if "focus" in spec:
+if "focus" in spec and not draft:
     # 85mm portrait macro at 48 samples so Cycles denoising preserves tactile yarn & fiber silhouette.
     focus = Vector(spec["focus"])
     direction = Vector(spec.get("direction", (.8, -2, .95))).normalized()
@@ -421,7 +461,6 @@ if render_light_sweep:
         lmp.hide_render = False
     scene.cycles.samples = 24
 
-mv = parse_match_view(match_view_arg, spec.get("match_view"))
 if mv is not None:
     # Single-view matched camera on a pure-white world for 1-view quantitative Silhouette IoU QA.
     floor.hide_render = True

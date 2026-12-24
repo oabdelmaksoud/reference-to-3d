@@ -37,7 +37,6 @@ Write a new builder that exports build() and imports the helpers as shown in [st
 - **Organic plush deformation, 3D knit relief, hand-stitching & needle-felt fuzz.** Never leave plush hats, mittens, sleeves, aprons or boots as smooth geometric primitives. Apply `organic_displace()` / `displace_mesh(obj, strength, freq, slump)` to add soft multi-octave puff and gravity slump, `knit_displace()` / `displace_knit(obj, rows, cols, depth)` to push real 3D chunky knit ribs into the silhouette, `running_stitch(name, path, mat, ...)` for physical 3D arched dashed thread seams on aprons/pockets/boots, and `felt_fuzz(obj, mat, count, length, width, curl)` on needle-felted heads and ears for a genuine backlit fur halo.
 - **Non-overlapping UV atlases.** For folded, overhanging or sculpted meshes that need clean baked maps or seam-free grain, call `pack_uv_atlas(points, faces, size=2048, pad=4)` in `detail.py` to split the mesh into separating-axis overlap-free charts and shelf-pack them at uniform texel density inside `[0, 1]^2`.
 - **Woven detail & fibers.** Use `knit(name, fn, mat, rows, pitch, radius)` on a smooth surface periodic in `u`. Start around `0.26 * pitch` for yarn radius. Use `fibers(obj, mat, count, length, width, seed, outward_bias=0.35, vertex_gradient=True)` on selected wool meshes with applied scale, and pass `vertex_color=True` to `detail.material()` so the neutral root-to-tip gradient (`COLOR_0`) renders identically in Cycles and glTF while keeping full recolorability. Use visible tactile widths (`0.0003–0.0005 m` at figure scale) so strands survive Cycles denoising at 48 macro samples.
-- **Surface tile library & custom swatch packer.** Generate seamless resolution-invariant PBR tiles with `surfaces.py` across all eleven kinds (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `ceramic`, `stone`, `leather`, `wood`), or turn any custom 2×2 height/normal/roughness/AO swatch atlas into a seamless `color.jpg` + `normal.png` + `orm.png` tile folder with `python pack_swatch.py swatch_2x2.png tiles/custom --size 2048` (automatic yarn repeat period search, cosine seam feathering and height-anchored normal alignment). Use `felt` (never a rectangular weave!) on needle-felted animal fur, `oatmeal_linen` on speckled canvas/aprons/mitts and `aged_leather` on worn plush boots. Pass `alpha_mode="BLEND", double_sided=True` to `detail.material()` for translucent organza/tulle over a modeled opaque inner lining.
 - **Surface tile library, 16-bit PBR & custom swatch packer.** Generate seamless resolution-invariant PBR tiles with `surfaces.py` across all eleven kinds (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `ceramic`, `stone`, `leather`, `wood`) — pass `--bit-depth 16 --height --tangent` for 16-bit RGB `normal.png`, 16-bit grayscale `height.png`, and anisotropic `tangent.png` flow maps — or turn any custom 2×2 height/normal/roughness/AO swatch atlas into a seamless `color.jpg` + `normal.png` + `orm.png` tile folder with `python pack_swatch.py swatch_2x2.png tiles/custom --size 2048`. Use `felt` (never a rectangular weave!) on needle-felted animal fur, `oatmeal_linen` on speckled canvas/aprons/mitts and `aged_leather` on worn plush boots. Pass `alpha_mode="BLEND", double_sided=True` to `detail.material()` for translucent organza/tulle over a modeled opaque inner lining.
 - **Editable procedural Blender shaders (`shader_dsl.py`).** Author validated, resolution-independent Blender node graphs (`ShaderGraph.from_dsl()`, `validate_dsl()`, `to_bpy()`) or start from built-in presets (`porcelain_glaze`, `patinated_brass`, `translucent_jade`, `frosted_glass`, `velvet_plush`, `weathered_copper`), and inspect materials before full scene assembly via `shader_dsl.render_swatch()` (canonical `plane`, `bright_ball`, `dark_ball` Cycles strip).
 - **Multi-view 2D-to-3D modular part splitting & contact surgery (`segment_parts.py`).** Render RGB + exact linear Z-depth + camera matrices with `render_multiview_depth()`, project 2D garment/part masks onto mesh faces with `backproject_2d_masks_to_faces()`, clean islands and fill occluded creases across UV-seam-welded 3D adjacency (`weld_eps=1e-4`) with `complete_face_labels(..., locked_labels=...)`, run multi-modal RGB + roughness + metallic + dihedral crease Potts-MRF refinement (`refine_labels_multimodal_mrf()`), remove stitch-valley freckles via `refine_labels_spatial_knn()`, enforce `audit_label_cleanliness()`, sever fused rest-pose contact bridges with watertight boundary loop capping (`sever_contact_and_recess()`, `separate_contacts_in_blender()`), and separate into named Blender sub-objects with `separate_mesh_by_labels()`.
@@ -54,15 +53,42 @@ Use this when no sculpted or reconstructed mesh is available. It needs no 3D gen
 3. **Make each soft part from its material.** One call adds threads or grain, creases, wear and loose fibers:
 
 ```python
+from soft_shapes import SoftMaterial, ball, limb, ring
 import detail
 
-face = detail.material("Face", "c9a878", rough=.92, vertex_color=True)
-fuzz = detail.material("Face_Fuzz", "c9a878", rough=.95, vertex_color=True)
-head, report = detail.soft_surface("Head", head_shape, face, "burlap", fiber_mat=fuzz)
-hair = detail.combine("Hair", [detail.yarn(path, .004, plies=3, turns=8) for path in locks], hair_mat)
+yarn = SoftMaterial("Sweater", "7d2f86", "knit", tiles="tiles/doll")
+skin = SoftMaterial("Skin", "c98f63", "felt", tiles="tiles/doll")
+skin.part("Head", ball((0, 0, .40), (.08, .08, .09)))
+yarn.part("Arm_L", limb([(.05, 0, .30), (.10, 0, .26), (.13, -.03, .20)], [.025, .024, .020]), stitch=.010)
+yarn.part("Collar", ring((0, 0, .32), (0, 0, 1), .045, .012), stitch=.010)
+hair = detail.combine("Hair", [detail.yarn(path, .004, plies=3, turns=8) for path in locks], yarn.plain)
 ```
 
-   The finishes are `burlap`, `linen`, `knit`, `felt`, `leather` and `wool`. `soft_finish(obj, kind)` does the same to a mesh that already has UVs and enough points; it says so if there are too few. Give metal, eyes and other parts without a finish a material of their own.
+   Start from [examples_soft.py](../examples_soft.py), a whole small figure with a satchel. `ball(..., boxy=.8)` makes bags, boots and cushions. Any function `fn(u, v)` that returns points works too.
+   The helpers and their options (`yarn` and `sweep` return a patch for `combine`; the others build an object):
+
+```python
+# soft_shapes: shapes for part()
+ball(center, radii, boxy=0.0, up=(0, 0, 1), turn=0.0)
+limb(points, radii, depth=1.0, round_ends=True)
+ring(center, axis, radius, thickness)
+SoftMaterial(name, color, kind, tiles=None, seed=1803, **material_options).part(name, shape, **soft_surface_options)
+# detail
+material(name, rgb, folder=None, rough=0.5, metal=0, sheen=0, alpha=1.0, alpha_mode='OPAQUE', double_sided=False, vertex_color=False)
+soft_surface(name, fn, mat, kind, fiber_mat=None, repeat=(1, 1), seed=1803, scale=1.0, fuzz=1.0, flip=None, stitch=None, relief=1.0)
+soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0, stitch=None, relief=1.0)
+tufts(name, obj, mat, count, length, width, flow=(0.0, 0.0, -1.0), lift=0.35, seed=1803)
+yarn(path, radius, plies=3, turns=8.0, sides=18, cap=True)
+sweep(path, radius, sides=12, closed=False, cap=False)
+running_stitch(name, path, mat, normal_hint=(0, -1, 0), pitch=0.009, dash_ratio=0.58, radius=0.0012, lift=0.0011)
+combine(name, patches, mat)
+lathe(name, origin, axis, profile_rz, mat, nu=36)
+torus(name, center, normal_axis, major_r, minor_r, mat, nu=36, nv=14, oval_aspect=1.0, major_dir=None)
+chain(name, start, end, mat, links=10, minor_r=0.0015)
+```
+
+   **Measure the stitch.** Count the V shapes across a part in the picture, divide the part's width by that, and pass it as `stitch`, in metres. This decides more than anything else whether knitting looks right. `relief` deepens or flattens the threads or grain. Compare a close-up with the picture: smooth, printed-looking knitting needs about `relief=.6`. The quality check does not notice a wrong stitch size.
+   The finishes are `burlap`, `linen`, `knit`, `felt`, `leather` and `wool`. `detail.soft_finish(obj, kind)` does the same to a mesh that already has UVs and enough points; it says so if there are too few. Give metal, eyes and other parts without a finish a plain `detail.material()`.
    For a fluffy tail, a mane or a shaggy ruff, cover the finished part with `tufts(name, obj, mat, count, length, width, flow=(0, 0, -1))`. `flow` is the way the locks are combed. They stand off the surface, so make the part under them thinner by about a lock's width.
    **For 8K output, give each finish its fiber-level maps.** The mesh carries the threads; the maps carry what is too fine to model: single fibers, the twist of a yarn, leather pores.
 
@@ -70,7 +96,7 @@ hair = detail.combine("Hair", [detail.yarn(path, .004, plies=3, turns=8) for pat
 python soft_tiles.py tiles/fox knit leather linen --size 8192   # use --size 1024 while you iterate
 ```
 
-   Pass the folder of the same finish: `detail.material("Coat", "2b2429", "tiles/fox/knit", vertex_color=True)`. `soft_surface()` then lays the tile at its real size with its fibers along the modeled threads, and keeps the color you gave. Locks made by `tufts()` and loose fibers have no UVs: give them a plain material. Each 8K finish adds about 30 to 50 MB to the GLB.
+   Pass the folder above them as `tiles` to `SoftMaterial`, or the folder of the same finish to `detail.material("Coat", "2b2429", "tiles/fox/knit", vertex_color=True)`. `soft_surface()` then lays the tile at its real size with its fibers along the modeled threads, and keeps the color you gave. Locks made by `tufts()` and loose fibers have no UVs: give them a plain material. Each 8K finish adds about 30 to 50 MB to the GLB.
 4. **Paint the wear from the sheet**, as the last step of `build()`:
 
 ```python

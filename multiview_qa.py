@@ -680,8 +680,9 @@ if __name__ == "__main__":
         )
     if (summary["max_smooth_area_excess"] or 0.0) > args.max_smooth_excess:
         raise SystemExit(
-            f"Smooth area {summary['max_smooth_area_excess']:.2f} above maximum {args.max_smooth_excess:.2f}: "
-            "too much of the model is plain where the reference has cloth, fibers or relief"
+            f"Smooth area {summary['max_smooth_area_excess']:.4f} above maximum {args.max_smooth_excess:.4f}: "
+            "too much of the model is plain where the reference has cloth, fibers or relief. If that area is polished "
+            "metal, glass or glaze in the reference, do not roughen it to pass: use --max-smooth-excess 0.15 and say so"
         )
     if summary["max_color_delta_rgb"] > args.max_color_delta:
         raise SystemExit(

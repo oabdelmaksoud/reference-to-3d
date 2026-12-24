@@ -1591,6 +1591,20 @@ class SoftTiles(unittest.TestCase):
         self.assertFalse(list(tiled.parent.glob("*.part")))
 
 
+class SoftExample(unittest.TestCase):
+    def test_the_example_builds_and_stands_on_the_floor(self):
+        import examples_soft
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        examples_soft.build()
+        bpy.context.view_layer.update()
+        parts = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+        low = min((o.matrix_world @ v.co).z for o in parts for v in o.data.vertices)
+        self.assertTrue(-.001 < low < .004, low)
+        self.assertLess(sum(len(o.data.polygons) for o in parts), 1_500_000)
+        sleeve = bpy.data.objects["Arm_L"]
+        self.assertEqual(sleeve.children[0].name, "Arm_L.fibers")
+
+
 class Tufts(unittest.TestCase):
     def test_locks_face_outward_and_take_their_vertex_colors(self):
         bpy.ops.wm.read_factory_settings(use_empty=True)

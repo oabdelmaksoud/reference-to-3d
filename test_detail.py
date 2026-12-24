@@ -606,6 +606,149 @@ class DetailTests(unittest.TestCase):
         np.testing.assert_allclose(fitted[:, 1] / fitted[:, 0], 1.1 / 1.4)
         np.testing.assert_array_equal(detail.fit_under_white(wear / 2), wear / 2)
 
+    def test_setup_check_reads_versions_and_reports_a_missing_blender(self):
+        import contextlib
+        import io
+        from unittest import mock
+        import check_setup
+        self.assertEqual(check_setup.parse_version("Blender 5.3.1\n\tbuild date: x"), (5, 3))
+        self.assertIsNone(check_setup.parse_version("command not found"))
+        for found, version, ready in (([], None, False), (["/x/blender"], (4, 1), False), (["/x/my blender"], (4, 5), True)):
+            said = io.StringIO()
+            with mock.patch.object(check_setup, "find_blender", return_value=found), \
+                    mock.patch.object(check_setup, "blender_version", return_value=version), \
+                    contextlib.redirect_stdout(said):
+                self.assertEqual(check_setup.main() == 0, ready, said.getvalue())
+            self.assertEqual("No Blender 4.2" in said.getvalue(), not ready)
+        self.assertIn(check_setup.command("/x/my blender", "-b"), said.getvalue())
+        self.assertEqual(check_setup.command("/x/my blender", "-b", windows=False), "'/x/my blender' -b")
+        self.assertEqual(check_setup.command(r"C:\Program Files\B's\blender.exe", "-b", "a,b", windows=True),
+                         r"& 'C:\Program Files\B''s\blender.exe' -b 'a,b'")
+
+    def test_skill_and_guides_link_to_things_that_exist(self):
+        import re
+        kit = Path(__file__).resolve().parent
+        for page in [kit / "SKILL.md", kit / "README.md", *sorted((kit / "docs").glob("*.md"))]:
+            for link, anchor in re.findall(r"\]\((?!https?:|mailto:)([^)#\s]*)(?:#([^)\s]+))?\)", page.read_text(encoding="utf-8")):
+                target = (page.parent / link).resolve() if link else page
+                self.assertTrue(target.exists(), f"{page.name} links to {link}")
+                if anchor and target.suffix == ".md":
+                    heads = re.findall(r"^#+ (.+)$", target.read_text(encoding="utf-8"), re.M)
+                    names = [re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in heads]
+                    self.assertIn(anchor, names, f"{page.name} links to {link}#{anchor}")
+
+    def test_soft_shapes_have_their_size_and_face_outward(self):
+        import soft_shapes
+        u, v = np.meshgrid(np.linspace(0, 1, 121), np.linspace(0, 1, 121))
+        ball = soft_shapes.ball((1, 2, 3), (.3, .2, .1))(u, v)
+        np.testing.assert_allclose((ball.reshape(-1, 3).min(0), ball.reshape(-1, 3).max(0)), ((.7, 1.8, 2.9), (1.3, 2.2, 3.1)), atol=.003)
+        box = soft_shapes.ball((0, 0, 0), (.3, .2, .1), boxy=1)(u, v).reshape(-1, 3)
+        self.assertGreater((np.abs(box) / (.3, .2, .1)).min(axis=1).max(), .85)  # its corners are nearly filled
+        turned = soft_shapes.ball((0, 0, 0), (.3, .2, .1), turn=90)(u, v).reshape(-1, 3)
+        np.testing.assert_allclose(np.ptp(turned, axis=0), (.4, .6, .2), atol=.004)
+        arm = soft_shapes.limb([(0, 0, 0), (.1, 0, .1), (.3, 0, .1)], [.03, .02, .02])
+        np.testing.assert_allclose(arm(u, v)[:, 0], arm(u, v)[:, -1], atol=1e-9)
+        np.testing.assert_allclose(arm.path[[0, -1]], [(0, 0, 0), (.3, 0, .1)], atol=1e-9)
+        cuff = soft_shapes.ring((0, 0, 0), (0, 0, 1), .05, .01)
+        for shape in (soft_shapes.ball((0, 0, 0), (.3, .2, .1)), arm, cuff):
+            p, f, _ = detail.grid(shape(u, v))
+            a, b, c = (p[f[:, k]] for k in range(3))
+            self.assertGreater(np.einsum("ij,ij->i", a, np.cross(b, c)).sum(), 0)  # positive volume: right side out
+        with self.assertRaises(ValueError):
+            soft_shapes.limb([(0, 0, 0)], [.1])
+
+    def test_points_are_spread_evenly_over_a_box(self):
+        import soft_shapes
+        shape = soft_shapes.ball((0, 0, 0), (.07, .03, .05), boxy=.8)
+        u, v = np.meshgrid(np.linspace(0, 1, 97), np.linspace(0, 1, 97))
+
+        def unevenness(fn):
+            steps = np.linalg.norm(np.diff(fn(u, v), axis=1), axis=2).mean(axis=0)
+            return steps.max() / steps.min()
+        self.assertGreater(unevenness(shape), 2.5)
+        self.assertLess(unevenness(detail._evenly(shape)), 1.3)
+
+    def test_grain_is_random_and_not_woven(self):
+        u, v = np.meshgrid(np.linspace(0, .06, 128), np.linspace(0, .06, 128))
+        p, f, _ = detail.grid(np.stack((u, 0 * u, v), -1))
+
+        def strongest_wave(moved):
+            height = np.linalg.norm(moved - p, axis=1) * np.sign((moved - p)[:, 1])
+            power = np.abs(np.fft.fft2(height.reshape(128, 128) - height.mean())) ** 2
+            return np.sort(power.ravel())[-8:].sum() / power.sum()  # crossing waves put their power in a few spots
+        self.assertLess(strongest_wave(detail._grain_displace(p, f, .0002, 1400.0, 5)), .15)
+        self.assertGreater(strongest_wave(detail.organic_displace(p, f, strength=.0002, freq=1400.0, seed=5)), .15)
+
+    def test_stitch_and_relief_change_only_what_they_name(self):
+        plain, wide = detail._spec("knit", 1.0, None, 1.0), detail._spec("knit", 1.0, .012, 1.0)
+        self.assertEqual(plain, detail.SOFT_FINISHES["knit"])
+        self.assertEqual((wide["pitch"], wide["wrinkle"]), (.012, plain["wrinkle"]))
+        self.assertAlmostEqual(detail._spec("leather", 1.0, None, .5)["grain"][0], detail.SOFT_FINISHES["leather"]["grain"][0] / 2)
+        for bad in (("leather", 1.0, .01, 1.0), ("knit", 1.0, 0, 1.0), ("knit", 1.0, None, -1), ("granite", 1.0, None, 1.0)):
+            with self.assertRaises(ValueError):
+                detail._spec(*bad)
+
+    def test_camera_is_found_from_marks(self):
+        import reference_view
+        marks = np.array([(0, 0, .6), (.12, -.05, .3), (-.12, .02, .3), (.05, -.1, 0), (-.05, .06, 0), (0, .15, .35), (0, -.12, .5)])
+        for view in ((0, 0, 50), (35, 20, 70), (-150, 12, 40)):
+            pixels = reference_view.project(marks, .7, *view) * 900 + (400, 300)
+            found = reference_view.find_camera(marks, pixels, .7)
+            self.assertLess(found["miss_px"], 1.0, view)
+            self.assertLess(abs((found["azimuth"] - view[0] + 180) % 360 - 180), 2, view)
+            self.assertLess(abs(found["elevation"] - view[1]), 2, view)
+            self.assertEqual(found["warnings"], [])
+            mirrored = reference_view.find_camera(marks * (-1, 1, 1), pixels, .7)
+            self.assertIn("swapped", " ".join(mirrored["warnings"]), view)
+        with self.assertRaisesRegex(ValueError, "plane"):
+            reference_view.find_camera(marks * (1, 0, 1), pixels, .7)
+
+    def test_a_spot_in_the_picture_becomes_a_point(self):
+        import reference_view
+        marks = np.array([(0, 0, .6), (.05, -.1, 0), (.12, -.05, .3), (-.12, .02, .35)])
+        view = (35, 12, 70)
+        pixels = reference_view.project(marks, .7, *view) * 900 + (400, 300)
+        at = reference_view.placer(view, .7, list(zip(marks, pixels)))
+        for point, pixel in zip(marks, pixels):
+            np.testing.assert_allclose(at(pixel, y=point[1]), point, atol=1e-6)
+            np.testing.assert_allclose(at(pixel, x=point[0]), point, atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            at(pixels[0], x=0, y=0)
+        with self.assertRaisesRegex(ValueError, "looks along"):
+            reference_view.placer((0, 0, 70), .7, list(zip(marks, reference_view.project(marks, .7, 0, 0, 70))))((0, 0), z=.3)
+
+    def test_mask_keeps_holes(self):
+        import reference_view
+        mask = np.asarray(reference_view.draw_mask((40, 30), [[(5, 5), (30, 5), (30, 25), (5, 25)], [(12, 10), (20, 10), (20, 20), (12, 20)]]))
+        self.assertEqual((mask[7, 7], mask[15, 15], mask[2, 2]), (255, 0, 0))
+        joined = np.asarray(reference_view.draw_mask((40, 30), [[(5, 5), (20, 5), (20, 25), (5, 25)], [(15, 8), (30, 8), (30, 20), (15, 20)]]))
+        self.assertEqual((joined[10, 17], joined[10, 28]), (255, 255))  # overlapping outlines add up
+
+    def test_tight_bends_do_not_fold_through_themselves(self):
+        import soft_shapes
+        from unittest import mock
+        u, v = np.meshgrid(np.linspace(0, 1, 97), np.linspace(0, 1, 193))
+
+        def folded(points, radius):
+            p, f, _ = detail.grid(soft_shapes.limb(points, [radius] * len(points))(u, v))
+            path = soft_shapes.limb(points, [radius] * len(points)).path
+            a, b, c = (p[f[:, k]] for k in range(3))
+            normal, middle = np.cross(b - a, c - a), (a + b + c) / 3
+            near = path[np.argmin(((middle[:, None] - path[None, ::4]) ** 2).sum(-1), axis=1) * 4]
+            return (np.einsum("ij,ij->i", normal, middle - near) < 0).mean()
+        for reach in (.10, .04):
+            elbow = [(0, 0, 0), (0, 0, reach), (reach, 0, reach)]
+            self.assertLess(folded(elbow, .02), .002, reach)
+        with mock.patch.object(soft_shapes, "_ease_bends", lambda path, wide: (path, wide)):
+            self.assertGreater(folded(elbow, .02), .01)  # the check does see folds
+        # A widened limb keeps its thickness at each point, even when the points are unevenly spaced.
+        arm = soft_shapes.limb([(0, 0, 0), (0, 0, .30), (.05, 0, .30), (.10, 0, .30)], [.02, .05, .02, .02])(u, v)
+        around = arm[np.argmin(abs(arm[:, :, 2].mean(axis=1) - .15))]
+        self.assertAlmostEqual(np.ptp(around[:, 1]) / 2, .035, delta=.004)
+        with self.assertWarns(UserWarning):
+            hairpin = soft_shapes.limb([(0, 0, 0), (0, 0, .2), (.05, 0, 0)], [.02] * 3)
+        self.assertLess(np.linalg.norm(hairpin.path - (0, 0, .2), axis=1).min(), .003)  # it still goes where it was told
+
     def test_too_pale_paint_keeps_its_hue(self):
         import reference_paint
         fitted = reference_paint._within_white(np.array([[1.4, 1.2, .7], [.5, .4, .3], [-.1, .2, .1]]))

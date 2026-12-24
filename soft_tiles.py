@@ -158,7 +158,10 @@ def field(kind: str, u: np.ndarray, v: np.ndarray, seed: int = 1803) -> Tuple[np
         slant = v * threads - 0.75 * side
         row = np.floor(slant)
         thread = ((column % threads) * 2 + (signed > 0)) * threads + row % threads
-        height, shade = _yarn(side * 1.6, 2 * (slant - row) - 1, thread, 1 << 12, size / threads, 3, 0.42, seed)
+        across = 2 * (slant - row) - 1
+        height, shade = _yarn(side * 1.6, across, thread, 1 << 12, size / threads, 3, 0.42, seed)
+        # Light does not reach the slanted grooves between rows, nor quite the middle of a V. They draw it.
+        shade = shade * (1 - 0.50 * np.abs(across) ** 5) * (1 - 0.22 * (np.abs(2 * side - 1)) ** 8)
         return height, shade, 0.92 - 0.04 * shade
     if kind in ("felt", "wool"):
         width, layers, wave = (24e-6, 10, 0.030) if kind == "felt" else (34e-6, 7, 0.018)

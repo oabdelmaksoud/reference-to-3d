@@ -993,7 +993,9 @@ def stitch_displace(points, faces, uv, cols=30, rows=30, depth=0.0018):
     leg = np.sin(np.pi * np.clip(side, 0.0, 1.0)) ** 0.7
     along = (tex[:, 1] * float(rows) - 0.75 * side) % 1.0          # the legs rise away from the middle
     plump = np.sin(np.pi * along) ** 0.6
-    relief = (2.0 * leg * (0.35 + 0.65 * plump) - 1.0) * float(depth)
+    # The slanted grooves between rows draw the V, so they are the deep ones. Deep grooves between the
+    # columns as well would cut every leg into a bead.
+    relief = (2.0 * (0.55 + 0.45 * leg) * plump - 1.0) * float(depth)
     return (p + nrm * relief[:, None]).astype(np.float32)
 
 
@@ -1091,16 +1093,65 @@ def _metres_per_uv(points, faces, uv):
     return float(np.median(np.linalg.norm(along_u, axis=1))), float(np.median(np.linalg.norm(along_v, axis=1)))
 
 
-def finish_points(points, faces, uv, kind, seed=1803, scale=1.0):
+def _grain_displace(points, faces, strength, freq, seed):
+    """Displace along the normals by random bumps, ``freq`` waves per metre in radians as in organic_displace().
+
+    organic_displace() adds up a few straight waves. That suits slow creases, but as fine grain they
+    cross like a weave.
+    """
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+
+    def random(cell):
+        n = (cell * np.array([374761393, 668265263, 1274126177]) + int(seed) * 7919).sum(axis=-1).astype(np.uint32)
+        n = (n ^ (n >> np.uint32(15))) * np.uint32(2654435761)
+        n = (n ^ (n >> np.uint32(13))) * np.uint32(3266489917)
+        return ((n ^ (n >> np.uint32(16))) & np.uint32(0xFFFFFF)) / float(0xFFFFFF)
+
+    total = np.zeros(len(p))
+    turn = np.array([[0.36, 0.48, -0.80], [-0.80, 0.60, 0.0], [0.48, 0.64, 0.60]])  # no grid lines along the axes
+    for share, finer in ((0.7, 1.0), (0.3, 1.9)):
+        at = (p @ (turn if finer == 1.0 else turn.T)) * (freq * finer / np.pi)
+        cell = np.floor(at).astype(np.int64)
+        near = at - cell
+        near = near * near * (3.0 - 2.0 * near)
+        level = np.zeros(len(p))
+        for corner in np.ndindex(2, 2, 2):
+            weight = np.prod(np.where(corner, near, 1.0 - near), axis=1)
+            level += weight * random(cell + np.array(corner))
+        total += share * (2.0 * level - 1.0)
+    return p + _vertex_normals(p, faces) * (float(strength) * 1.6 * total)[:, None]
+
+
+def _spec(kind, scale, stitch, relief):
+    """Return a finish at the wanted size, in real metres."""
+    if kind not in SOFT_FINISHES:
+        raise ValueError(f"Unknown finish {kind!r}: use one of {sorted(SOFT_FINISHES)}")
+    spec = dict(SOFT_FINISHES[kind])
+    if stitch is not None:
+        if "pitch" not in spec:
+            raise ValueError(f"{kind} has no threads to size: stitch is for burlap and knit")
+        if stitch <= 0:
+            raise ValueError("stitch must be above zero")
+        spec["depth"] *= min(stitch / (spec["pitch"] * scale), 2.0)  # large stitches are flatter for their size
+        spec["pitch"] = stitch / scale
+    if relief < 0:
+        raise ValueError("relief cannot be negative")
+    for key in ("wrinkle", "grain"):
+        if key in spec:
+            spec[key] = (spec[key][0] * relief, spec[key][1])
+    if "depth" in spec:
+        spec["depth"] *= relief
+    return spec
+
+
+def finish_points(points, faces, uv, kind, seed=1803, scale=1.0, stitch=None, relief=1.0):
     """Give a smooth soft surface the relief and wear of ``kind``: one of :data:`SOFT_FINISHES`.
 
     Returns the moved points, the wear_colors() to multiply into the base color, and a report. Sizes
     are in metres at real size; pass ``scale`` for a character built larger or smaller than life. The
     thread count follows the surface's size, not its UV repeat.
     """
-    if kind not in SOFT_FINISHES:
-        raise ValueError(f"Unknown finish {kind!r}: use one of {sorted(SOFT_FINISHES)}")
-    spec = SOFT_FINISHES[kind]
+    spec = _spec(kind, scale, stitch, relief)
     p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
     start = p
@@ -1122,7 +1173,7 @@ def finish_points(points, faces, uv, kind, seed=1803, scale=1.0):
         report.update(thread_pitch_m=pitch, threads_per_uv=(cols, rows))
     else:
         height, waves = spec["grain"]
-        p = organic_displace(p, f, strength=height * scale, freq=waves / scale, seed=seed + 1).astype(np.float64)
+        p = _grain_displace(p, f, height * scale, waves / scale, seed + 1)
     colors = wear_colors(p, f, seed=seed, cavity=spec["cavity"], mottle=spec["mottle"], freq=45.0 / scale)
     # Where the two edges of a tube meet, each got its own relief. Bring them together or a slit opens.
     _, group = np.unique(np.round(start / (SAME_POINT * scale)).astype(np.int64), axis=0, return_inverse=True)
@@ -1364,7 +1415,7 @@ def fit_under_white(colors):
     return colors / np.maximum(colors.max(axis=1, keepdims=True), 1.0)
 
 
-def soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0):
+def soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0, stitch=None, relief=1.0):
     """Turn a smooth soft part into ``kind`` in place: relief, creases, wear shading and loose fibers.
 
     ``kind`` is one of :data:`SOFT_FINISHES`. The part's material must come from
@@ -1395,7 +1446,7 @@ def soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0):
     data.uv_layers.active.data.foreach_get("uv", loop_uv.ravel())
     uv = np.zeros((len(p), 2), dtype='f')
     uv[loop_vertex] = loop_uv
-    new_p, colors, report = finish_points(p, f, uv, kind, seed=seed, scale=scale)
+    new_p, colors, report = finish_points(p, f, uv, kind, seed=seed, scale=scale, stitch=stitch, relief=relief)
     data.vertices.foreach_set("co", new_p.ravel())
     spec = SOFT_FINISHES[kind]
     wear_level = 1.0 - 0.5 * spec["cavity"] - 0.5 * spec["mottle"]
@@ -1447,18 +1498,40 @@ def _faces_inward(grid):
     return float(outward.sum()) < -1e-3 * float(np.abs(outward).sum())
 
 
-def soft_surface(name, fn, mat, kind, fiber_mat=None, repeat=(1, 1), seed=1803, scale=1.0, fuzz=1.0, flip=None):
+def _evenly(fn):
+    """Return the same shape with its points spread evenly, so threads keep their size and corners do not bunch."""
+    line = np.linspace(0, 1, 193)
+    p = np.asarray(fn(*np.meshgrid(line, line)), dtype=float)
+    steps = []
+    for axis in (1, 0):
+        length = np.linalg.norm(np.diff(p, axis=axis), axis=2).mean(axis=1 - axis)
+        if length.max() < 1.15 * max(length.min(), 1e-12) or length.sum() <= 0:
+            steps.append(line)
+            continue
+        length = np.maximum(length, 0.02 * length.mean())
+        steps.append(np.r_[0.0, length.cumsum()] / length.sum())
+    return lambda u, v: fn(np.interp(u, steps[0], line), np.interp(v, steps[1], line))
+
+
+SMALL_STITCH, WIDE_STITCH = 0.005, 0.008  # from the first to the second, stitches get more points, to show each V
+
+
+def soft_surface(name, fn, mat, kind, fiber_mat=None, repeat=(1, 1), seed=1803, scale=1.0, fuzz=1.0, flip=None,
+                 stitch=None, relief=1.0):
     """Build a parametric patch as soft material ``kind``, dense enough for its threads to show.
 
     Like surface() followed by soft_finish(), with the divisions chosen from the part's real size. A
     closed tube or ball that ``fn`` describes inside out is turned, so its finish ends up on the outside.
     An open patch keeps the front it has, since either side may be meant: ``flip=True`` turns it.
+    ``stitch`` is the width of one knitted V or burlap thread in metres: measure it in the picture.
+    ``relief`` deepens or flattens threads, grain and creases. ``scale`` is only for a model built larger or
+    smaller than life. soft_shapes.py has ready shapes for ``fn``.
     """
     _require_bpy()
-    if kind not in SOFT_FINISHES:
-        raise ValueError(f"Unknown finish {kind!r}: use one of {sorted(SOFT_FINISHES)}")
-    spec = SOFT_FINISHES[kind]
-    spacing = scale * (spec["pitch"] / (POINTS_PER_THREAD + 1.0) if "pitch" in spec else 2.0 / spec["grain"][1])
+    spec = _spec(kind, scale, stitch, relief)
+    fn = _evenly(fn)
+    points_per_thread = np.interp(spec.get("pitch", 0.0) * scale, (SMALL_STITCH, WIDE_STITCH), (POINTS_PER_THREAD + 1.0, 9.0))
+    spacing = scale * (spec["pitch"] / points_per_thread if "pitch" in spec else 2.0 / spec["grain"][1])
     u, v = np.meshgrid(np.linspace(0, 1, 97), np.linspace(0, 1, 97))
     p = np.asarray(fn(u, v), dtype=float)
     across = np.linalg.norm(np.diff(p, axis=1), axis=2).sum(axis=1).max()
@@ -1474,4 +1547,5 @@ def soft_surface(name, fn, mat, kind, fiber_mat=None, repeat=(1, 1), seed=1803, 
         shape = fn
         fn = lambda u, v: shape(1.0 - u, v)  # noqa: E731  (the same shape, wound the other way round)
     obj = surface(name, fn, mat, nu, nv, repeat)
-    return obj, soft_finish(obj, kind, fiber_mat=fiber_mat, seed=seed, scale=scale, fuzz=fuzz)
+    return obj, soft_finish(obj, kind, fiber_mat=fiber_mat, seed=seed, scale=scale, fuzz=fuzz,
+                            stitch=stitch, relief=relief)
