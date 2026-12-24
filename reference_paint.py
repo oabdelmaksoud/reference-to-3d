@@ -15,7 +15,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
-from detail import _set_tint, _shows_vertex_color
+from detail import _set_tint, _shows_vertex_color, fit_under_white
 
 LIKENESS = 0.09        # how far, in Oklab, a sample may be from the part's color before it counts for little
 LIGHTNESS_SHARE = 0.4  # shading and wear change lightness freely, so it counts less than hue
@@ -427,13 +427,17 @@ def paint_from_reference(objs: Sequence[Any], images: Sequence[np.ndarray], turn
         # A soft finish raises the material to make up for its own dark creases, which are evened out above.
         tint = np.asarray(mat.get("given_tint", mat["expected_tint"]), dtype=float)
         mat["given_tint"] = list(tint)
-        palest = np.minimum(np.percentile(np.concatenate(list(shades.values())), 98, axis=0), 1 / np.maximum(tint, 1e-4))
+        level = float(mat.get("map_level", 1.0))  # a texture tile darkens the part evenly: make up for it
+        palest = np.percentile(np.concatenate(list(shades.values())), 98, axis=0) / level
+        palest = np.minimum(palest, 1 / np.maximum(tint, 1e-4))
         _set_tint(mat, tint * palest)
+        fitted = fit_under_white(np.concatenate(list(shades.values())) / level / palest)
+        fitted = dict(zip(shades, np.split(fitted, np.cumsum([len(s) for s in shades.values()])[:-1])))
         for obj in group:
             shade = np.ones((len(obj.data.vertices), 4), dtype=np.float32)
-            shade[:, :3] = _within_white(shades[obj] / palest)
+            shade[:, :3] = fitted[obj]
             obj.data.color_attributes["Color"].data.foreach_set("color", shade.ravel())
             obj["reference_painted"] = True
             for child in obj.children:
-                _recolor_fibers(child, obj, shade, palest, recolored)
+                _recolor_fibers(child, obj, shade, palest * level, recolored)  # fibers have no tile
     return dict(turn=result.turn, coverage={k: round(v, 3) for k, v in result.coverage.items()})

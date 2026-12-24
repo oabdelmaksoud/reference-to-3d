@@ -64,6 +64,13 @@ hair = detail.combine("Hair", [detail.yarn(path, .004, plies=3, turns=8) for pat
 
    The finishes are `burlap`, `linen`, `knit`, `felt`, `leather` and `wool`. `soft_finish(obj, kind)` does the same to a mesh that already has UVs and enough points; it says so if there are too few. Give metal, eyes and other parts without a finish a material of their own.
    For a fluffy tail, a mane or a shaggy ruff, cover the finished part with `tufts(name, obj, mat, count, length, width, flow=(0, 0, -1))`. `flow` is the way the locks are combed. They stand off the surface, so make the part under them thinner by about a lock's width.
+   **For 8K output, give each finish its fiber-level maps.** The mesh carries the threads; the maps carry what is too fine to model: single fibers, the twist of a yarn, leather pores.
+
+```sh
+python soft_tiles.py tiles/fox knit leather linen --size 8192   # use --size 1024 while you iterate
+```
+
+   Pass the folder of the same finish: `detail.material("Coat", "2b2429", "tiles/fox/knit", vertex_color=True)`. `soft_surface()` then lays the tile at its real size with its fibers along the modeled threads, and keeps the color you gave. Locks made by `tufts()` and loose fibers have no UVs: give them a plain material. Each 8K finish adds about 30 to 50 MB to the GLB.
 4. **Paint the wear from the sheet**, as the last step of `build()`:
 
 ```python
@@ -74,6 +81,7 @@ print(reference_paint.paint_from_reference(bpy.data.objects[:], views))
 
    A part keeps the color of its material. The sheet adds where it is darker, paler or stained, and only from pixels that resemble the part, so choose each color from the picture first. `coverage` tells how much of each part the views showed; the rest is filled in from its surroundings. If it cannot tell which way the sheet turns, pass `turn=1` when the second view shows the model's +X side, or `turn=-1`.
 5. **Render and run the QA gate** as below. The studio's light shows a material in about the color it was given, so a wrong color in the render is a wrong color in the builder.
+6. **Render the finished pictures** with `--final-size=8192`. It adds `hero_final.png`, framed closely around the model, and `macro_final.png` if the builder returns a `focus`. They are rendered in pieces, on the graphics card if there is one, so 8K fits in ordinary memory. The small proofs stay as they are, because the QA limits fit them. The picture can only be as sharp as the maps: use 8192 tiles for an 8K close-up.
 
 ## Reproduce the benchmark tests
 

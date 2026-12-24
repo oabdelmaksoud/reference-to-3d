@@ -533,6 +533,79 @@ class DetailTests(unittest.TestCase):
         self.assertGreater(middle, 36)  # the leg is 56 pixels wide
         self.assertLess(middle, 56)
 
+    def test_soft_tiles_match_their_finish_and_meet_at_the_edges(self):
+        import soft_tiles
+        self.assertEqual(set(soft_tiles.TILES), set(detail.SOFT_FINISHES))
+        spots = np.linspace(0.003, 0.997, 211)
+        for kind, tile in soft_tiles.TILES.items():
+            if tile.threads:
+                self.assertAlmostEqual(tile.size / tile.threads, detail.SOFT_FINISHES[kind]["pitch"])
+            ends = [soft_tiles.field(kind, spots, np.full(211, v)) for v in (1e-7, 1 - 1e-7)]
+            here, inside = (np.abs(a[0] - b[0]).mean() for a, b in
+                            (ends, [soft_tiles.field(kind, spots, np.full(211, v)) for v in (0.31, 0.37)]))
+            self.assertLess(here, 0.5 * inside, kind)  # far closer than two unrelated rows
+
+    def test_soft_tiles_hold_detail_that_a_smaller_picture_cannot(self):
+        import soft_tiles
+        at = (np.arange(512) + 0.5) / 8192
+        u, v = np.meshgrid(at, at)
+        for kind in soft_tiles.TILES:
+            shade = soft_tiles.field(kind, u, v)[1]
+            halved = shade.reshape(256, 2, 256, 2).mean(axis=(1, 3)).repeat(2, 0).repeat(2, 1)
+            self.assertGreater(np.abs(shade - halved).mean() * 255, 0.6, kind)  # surfaces.py tiles reach 0.3 to 0.5
+            self.assertTrue(np.isfinite(shade).all() and shade.min() > 0 and shade.max() <= 1.05, kind)
+
+    def test_soft_tile_files_are_complete(self):
+        import soft_tiles
+        with tempfile.TemporaryDirectory() as folder:
+            about = soft_tiles.generate(Path(folder) / "knit", "knit", 512)
+            sizes = {}
+            for name in ("color.jpg", "orm.jpg", "normal.jpg"):
+                with Image.open(Path(folder) / "knit" / name) as picture:
+                    sizes[name], pixels = picture.size, np.asarray(picture, dtype=float)
+            normal = pixels / 127.5 - 1
+        self.assertEqual(sizes, {"color.jpg": (512, 512), "normal.jpg": (256, 256), "orm.jpg": (256, 256)})
+        self.assertTrue(0.3 < about["level"] < 1)
+        self.assertLess(np.abs(normal[..., :2].mean(axis=(0, 1))).max(), 0.05)  # leans no way on average
+        self.assertGreater(normal[..., 2].min(), 0)
+        with self.assertRaises(ValueError):
+            soft_tiles.generate("unused", "granite", 512)
+
+    def test_picture_tiles_cover_every_pixel_once(self):
+        import blender_images
+        for length in (1, 199, 200, 701):
+            spans = blender_images.tile_spans(length, 200, 32)
+            self.assertEqual([p for a, b, _, _ in spans for p in range(a, b)], list(range(length)))
+            self.assertTrue(all(0 <= c <= a < b <= d <= length for a, b, c, d in spans))
+        picture = np.random.default_rng(1).integers(0, 256, (37, 23, 3), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            out = blender_images.PngRows(Path(folder) / "p.png", 23, 37)
+            out.add(picture[:20])
+            out.add(picture[20:])
+            out.close()
+            with Image.open(Path(folder) / "p.png") as written:
+                np.testing.assert_array_equal(np.asarray(written), picture)
+
+    def test_final_picture_is_framed_around_the_model(self):
+        from blender_images import frame_tightly
+        view, shift_x, shift_y, ratio = frame_tightly((-0.1, 0.0), (0.3, 0.8), margin=0.0)
+        self.assertAlmostEqual(ratio, 2.0)
+        # In Blender a shift of 1 moves the view by its longest side.
+        self.assertAlmostEqual(shift_y * view - view / 2, 0.0)
+        self.assertAlmostEqual(shift_y * view + view / 2, 0.8)
+        self.assertAlmostEqual(shift_x * view - view / ratio / 2, -0.1)
+        with self.assertRaises(ValueError):
+            frame_tightly((0.0, 0.0), (0.0, 1.0))
+
+    def test_colors_above_white_keep_their_shading(self):
+        wear = np.linspace(0.3, 1.0, 500)[:, None] * np.array([1.4, 1.1, 0.8])
+        fitted = detail.fit_under_white(wear)
+        self.assertLessEqual(fitted.max(), 1.0)
+        self.assertTrue((np.diff(fitted[:, 0]) > 0).all())        # cut off at 1, the pale end would be flat
+        np.testing.assert_allclose(fitted[:100], wear[:100])      # creases stay as dark as they were
+        np.testing.assert_allclose(fitted[:, 1] / fitted[:, 0], 1.1 / 1.4)
+        np.testing.assert_array_equal(detail.fit_under_white(wear / 2), wear / 2)
+
     def test_too_pale_paint_keeps_its_hue(self):
         import reference_paint
         fitted = reference_paint._within_white(np.array([[1.4, 1.2, .7], [.5, .4, .3], [-.1, .2, .1]]))

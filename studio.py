@@ -10,6 +10,7 @@ render_id_map = False
 render_turntable8 = False
 render_light_sweep = False
 match_view_arg = None
+final_size = 0  # longest side in pixels of the finished pictures; 0 keeps the quick proofs only
 auto_rig_category = None
 auto_rig_clips = None
 pos_args = []
@@ -35,6 +36,12 @@ while i < len(raw_args):
             auto_rig_category = "auto"
     elif tok.startswith("--auto-rig="):
         auto_rig_category = tok.split("=", 1)[1]
+    elif tok.startswith("--final-size"):
+        if "=" not in tok:
+            i += 1  # also accept "--final-size 8192"
+        final_size = int(tok.split("=", 1)[1] if "=" in tok else (raw_args + ["0"])[i])
+        if not 800 <= final_size <= 16384:
+            raise ValueError("--final-size must be between 800 and 16384 pixels")
     elif tok == "--clips" and i + 1 < len(raw_args):
         auto_rig_clips = [c.strip() for c in raw_args[i + 1].split(",") if c.strip()]
         i += 1
@@ -258,6 +265,58 @@ softbox_world = build_softbox_world()
 white_world = build_white_world()
 scene.world = softbox_world
 
+
+
+def use_gpu():
+    """Render on the graphics card if there is one, and tell whether that worked."""
+    prefs = b.context.preferences.addons.get("cycles")
+    for kind in ("METAL", "OPTIX", "CUDA", "HIP", "ONEAPI") if prefs else ():
+        try:
+            prefs.preferences.compute_device_type = kind
+        except TypeError:  # this Blender was built without it
+            continue
+        prefs.preferences.refresh_devices()
+        cards = [d for d in prefs.preferences.devices if d.type == kind]
+        if cards:
+            for device in prefs.preferences.devices:
+                device.use = device.type == kind
+            scene.cycles.device = "GPU"
+            return True
+    return False
+
+
+def render_final(name, fill=False):
+    """Render the present view once more at --final-size, with ``fill`` framed closely around the model.
+
+    The proofs stay small and loosely framed: the QA limits fit them.
+    """
+    if not final_size:
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from blender_images import frame_tightly, render_in_tiles
+    cycles, r = scene.cycles, scene.render
+    settings = ("samples", "device", "use_adaptive_sampling", "adaptive_threshold")
+    before_final = {key: getattr(cycles, key) for key in settings}
+    # An 8K picture holds about a hundred times the pixels of a proof, so each needs fewer samples.
+    cycles.samples, cycles.use_adaptive_sampling, cycles.adaptive_threshold = 32, True, 0.05
+    use_gpu()
+    ratio, lens = r.resolution_y / r.resolution_x, (cam.data.lens, cam.data.shift_x, cam.data.shift_y)
+    if fill:
+        b.context.view_layer.update()
+        to_cam = cam.matrix_world.inverted()
+        spots = [to_cam @ (o.matrix_world @ Vector(c)) for o in scene.objects if o.type == "MESH" and o != floor
+                 for c in o.bound_box]
+        slopes = [(s.x / -s.z, s.y / -s.z) for s in spots]
+        view, cam.data.shift_x, cam.data.shift_y, ratio = frame_tightly(
+            [min(s[k] for s in slopes) for k in (0, 1)], [max(s[k] for s in slopes) for k in (0, 1)])
+        cam.data.lens = cam.data.sensor_width / view
+    longest = final_size / max(1.0, ratio)
+    render_in_tiles(scene, dest / f"{name}_final.png", round(longest), round(longest * ratio))
+    cam.data.lens, cam.data.shift_x, cam.data.shift_y = lens
+    for key, value in before_final.items():
+        setattr(cycles, key, value)
+
+
 lo, hi = map(Vector, (after["low"], after["high"]))
 center = (lo + hi) / 2
 size = (hi - lo).length
@@ -302,6 +361,7 @@ cam.location = center + Vector((.95, -2.0, .84)) * size
 aim(cam)
 scene.render.filepath = str(dest / "hero.png")
 b.ops.render.render(write_still=True)
+render_final("hero", fill=True)
 
 cam.data.type = "ORTHO"
 cam.data.ortho_scale = size * 1.13
@@ -324,6 +384,7 @@ if "focus" in spec:
     aim(cam, focus)
     scene.render.filepath = str(dest / "macro.png")
     b.ops.render.render(write_still=True)
+    render_final("macro")
     scene.cycles.samples = 24
 
 if render_light_sweep:

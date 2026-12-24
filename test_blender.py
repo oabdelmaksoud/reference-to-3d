@@ -7,6 +7,7 @@ or, with the official "bpy" package installed: python test_blender.py
 Pillow and SciPy are hidden on purpose: official Blender builds ship neither.
 """
 from pathlib import Path
+import json
 import os
 import subprocess
 import sys
@@ -1455,6 +1456,139 @@ class StiffParts(unittest.TestCase):
         for spot, weights in seam[0].items():
             for bone in set(weights) | set(seam[1][spot]):
                 self.assertAlmostEqual(weights.get(bone, 0), seam[1][spot].get(bone, 0), places=3)
+
+
+class SoftTiles(unittest.TestCase):
+    """Soft parts with fiber-level maps. The maps here are plain stand-ins: making real ones needs Pillow."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self._folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self._folder.cleanup)
+
+    def tile(self, kind, size_m, threads, shade=0.7):
+        folder = Path(self._folder.name) / kind
+        folder.mkdir()
+        for name, color in (("color", (shade,) * 3), ("normal", (.5, .5, 1)), ("orm", (1, .9, 0))):
+            image = bpy.data.images.new(name, 8, 8)
+            image.pixels.foreach_set(np.tile(np.array([*color, 1], dtype=np.float32), 64))
+            image.filepath_raw, image.file_format = str(folder / f"{name}.png"), "PNG"
+            image.save()
+            bpy.data.images.remove(image)
+        (folder / "color.png").rename(folder / "color.jpg")
+        level = ((shade + 0.055) / 1.055) ** 2.4
+        (folder / "tile.json").write_text(json.dumps(dict(kind=kind, size_m=size_m, threads=threads, level=level)))
+        return folder
+
+    def test_threads_of_the_tile_follow_the_modeled_threads(self):
+        def tube(u, v):
+            return np.stack((.04 * np.cos(2 * np.pi * u), .04 * np.sin(2 * np.pi * u), .1 * v), -1)
+        for kind, size, threads in (("knit", .08, 16), ("leather", .08, 0)):
+            mat = detail.material(kind, "8a5a3a", self.tile(kind, size, threads), vertex_color=True)
+            obj, report = detail.soft_surface(kind, tube, mat, kind)
+            uv = np.array([d.uv for d in obj.data.uv_layers.active.data])
+            wide, high = np.ptp(uv, axis=0)
+            if threads:
+                np.testing.assert_allclose((wide * threads, high * threads), report["threads_per_uv"], rtol=1e-4)
+            else:
+                self.assertAlmostEqual(wide, round(wide), places=4)  # meets itself around the tube
+                self.assertAlmostEqual(high, .1 / size, delta=.1)
+            shown = np.array(mat["expected_tint"]) * mat["map_level"]
+            self.assertTrue((shown > np.array(mat["given_tint"])).all())  # makes up for the tile and the wear
+
+    def test_a_pale_part_keeps_its_hue_under_a_dark_tile(self):
+        mat = detail.material("Cream", "f0c890", self.tile("wool", .048, 0, shade=.6), vertex_color=True)
+        obj, _ = detail.soft_surface("Cream", lambda u, v: np.stack((.1 * u, 0 * u, .1 * v), -1), mat, "wool")
+        color = np.empty(4 * len(obj.data.vertices), dtype=np.float32)
+        obj.data.color_attributes["Color"].data.foreach_get("color", color)
+        shown = color.reshape(-1, 4)[:, :3] * np.array(mat["expected_tint"])
+        given = np.array(mat["given_tint"])
+        np.testing.assert_allclose(shown[:, 1] / shown[:, 0], given[1] / given[0], rtol=.02)
+
+    def test_grain_is_not_stretched_on_a_boxy_part(self):
+        def ball(squash):
+            def place(u, v):
+                a, b = 2 * np.pi * u, np.pi * (v - .5)
+                p = np.stack((np.cos(a) * np.cos(b), np.sin(a) * np.cos(b), np.sin(b)), -1)
+                return np.sign(p) * np.abs(p) ** squash * np.array([.05, .02, .07])
+            return place
+        mat = detail.material("Leather", "8a5a3a", self.tile("leather", .08, 0), vertex_color=True)
+        obj, report = detail.soft_surface("Satchel", ball(.45), mat, "leather")
+        self.assertEqual(report["tile_repeat"], "box")
+        data = obj.data
+        data.calc_loop_triangles()
+        spots = np.array([v.co for v in data.vertices])
+        uv = np.array([d.uv for d in data.uv_layers.active.data])
+        mirrored, sizes = 0, []
+        for tri in data.loop_triangles:
+            p, t = spots[list(tri.vertices)], uv[list(tri.loops)] * .08
+            solid = np.linalg.norm(np.cross(p[1] - p[0], p[2] - p[0]))
+            flat = np.linalg.det(np.array([t[1] - t[0], t[2] - t[0]]))
+            if solid > 1e-9:
+                sizes.append(abs(flat) / solid)
+                mirrored += flat < 0
+        self.assertLess(mirrored / len(sizes), .02)
+        self.assertGreater(np.percentile(sizes, 10), .4)  # no streaks: the tile is close to its real size
+
+    def test_uv_seams_of_an_imported_mesh_survive(self):
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=.05, segments=256, ring_count=128)  # points shared across the seam
+        ball = bpy.context.object
+        ball.data.materials.append(detail.material("Shirt", "8a5a3a", self.tile("linen", .064, 0), vertex_color=True))
+        report = detail.soft_finish(ball, "linen")
+        uv = np.array([d.uv for d in ball.data.uv_layers.active.data])
+        widest = max(np.ptp(uv[list(face.loop_indices)], axis=0).max() for face in ball.data.polygons)
+        self.assertNotEqual(report["tile_repeat"], "box")
+        self.assertLess(widest, .2)  # no face smeared across the tile
+
+    def test_a_pale_part_keeps_its_creases_and_most_of_its_light(self):
+        def panel(u, v):
+            return np.stack((.1 * u, 0 * u, .1 * v), -1)
+        shown = {}
+        for name, folder in (("plain", None), ("tiled", self.tile("linen", .064, 0, shade=.9))):
+            mat = detail.material(name, "e8dcc0", folder, vertex_color=True)
+            obj, _ = detail.soft_surface(name, panel, mat, "linen")
+            color = np.empty(4 * len(obj.data.vertices), dtype=np.float32)
+            obj.data.color_attributes["Color"].data.foreach_get("color", color)
+            shown[name] = color.reshape(-1, 4)[:, 0]
+            light = shown[name].mean() * mat["expected_tint"][0] * mat.get("map_level", 1.0) / mat["given_tint"][0]
+            self.assertGreater(light, .8, name)
+            self.assertGreater(shown[name].std() / shown[name].mean(), .09, name)
+            self.assertLess((shown[name] > .999).mean(), .05, name)  # cut off at white, most of it would be flat
+
+    def test_a_tile_of_another_finish_is_refused(self):
+        mat = detail.material("Knit", "8a5a3a", self.tile("knit", .08, 16), vertex_color=True)
+        with self.assertRaisesRegex(ValueError, "knit tile"):
+            detail.soft_surface("Belt", lambda u, v: np.stack((.1 * u, 0 * u, .1 * v), -1), mat, "leather")
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=.05)
+        with self.assertRaisesRegex(ValueError, "no UVs"):
+            detail.tufts("Locks", bpy.context.object, mat, 5, .02, .004)
+        with self.assertRaisesRegex(ValueError, "no UVs"):
+            detail.fibers(bpy.context.object, mat, 5, .02, .004)
+
+    def test_a_picture_made_in_tiles_matches_one_made_whole(self):
+        import blender_images
+        bpy.ops.mesh.primitive_monkey_add(size=1)
+        bpy.ops.object.light_add(type="SUN")
+        bpy.ops.object.camera_add(location=(0, -4, 0), rotation=(np.pi / 2, 0, 0))
+        scene = bpy.context.scene
+        scene.camera, scene.render.engine, scene.cycles.samples = bpy.context.object, "CYCLES", 16
+        scene.render.resolution_x, scene.render.resolution_y = 141, 93
+        whole, tiled = (Path(self._folder.name) / n for n in ("whole.png", "tiled.png"))
+        scene.render.filepath = str(whole)
+        bpy.ops.render.render(write_still=True)
+        blender_images.render_in_tiles(scene, tiled, 141, 93, tile=50, margin=16)
+        a, b = (blender_images._read_pixels(p)[..., :3] for p in (whole, tiled))
+        self.assertLess(np.abs(a - b).mean(), .01)
+        self.assertFalse(scene.render.use_border)
+        scene.render.image_settings.color_depth, scene.render.use_stamp = "16", True
+        blender_images.render_in_tiles(scene, tiled, 141, 93, tile=50, margin=16)
+        again = blender_images._read_pixels(tiled)[..., :3]
+        self.assertLess(np.abs(a - again).mean(), .01)
+        self.assertEqual((scene.render.image_settings.color_depth, scene.render.use_stamp), ("16", True))
+        with self.assertRaises(OSError):
+            blender_images.render_in_tiles(scene, tiled.parent / "missing" / "x.png", 141, 93)
+        self.assertFalse(scene.render.use_border)
+        self.assertFalse(list(tiled.parent.glob("*.part")))
 
 
 class Tufts(unittest.TestCase):

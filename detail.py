@@ -4,6 +4,7 @@ Pure-NumPy geometry helpers (srgb_to_linear, hex_to_linear_rgba, grid, sweep,
 patch builders) can be imported and unit-tested outside Blender without bpy.
 """
 from pathlib import Path
+import json
 import numpy as np
 
 try:
@@ -100,7 +101,15 @@ def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
 
     folder = Path(folder).resolve()
 
+    about = folder / "tile.json"
+    if about.exists():  # made by soft_tiles.py for one of the soft finishes
+        tile = json.loads(about.read_text())
+        mat["tile_kind"], mat["tile_size"] = tile["kind"], float(tile["size_m"])
+        mat["tile_threads"], mat["map_level"] = int(tile["threads"]), float(tile["level"])
+
     def texture(filename, y, non_color=True):
+        if not (folder / filename).exists():
+            filename = str(Path(filename).with_suffix(".jpg"))
         node = nodes.new("ShaderNodeTexImage")
         node.location = (-1200, y)
         img = bpy.data.images.load(str(folder / filename), check_existing=True)
@@ -773,6 +782,11 @@ def knit(name, fn, mat, rows, pitch, radius, steps=20, sides=12):
     return combine(name, courses(), mat)
 
 
+def _refuse_tile(mat, what):
+    if mat is not None and "tile_kind" in mat:
+        raise ValueError(f"{what} have no UVs, so they cannot show the maps of {mat.name}: give them a plain material")
+
+
 def fibers(obj, mat, count, length, width, seed=1803, outward_bias=0.35,
            center=None, vertex_gradient=True):
     """Attach tapered, five-triangle wool ribbons by outward-biased visible area."""
@@ -816,6 +830,7 @@ def fibers(obj, mat, count, length, width, seed=1803, outward_bias=0.35,
         shade = np.array([0.74, 0.74, 0.86, 0.86, 0.94, 0.94, 1.00], dtype=np.float32)
         vcol = np.ones((count, 7, 4), dtype=np.float32)
         vcol[:, :, :3] = shade[None, :, None]
+    _refuse_tile(mat, "Fibers")
     fuzz = mesh(name=obj.name + ".fibers", points=np.stack(layers, axis=1),
                 faces=idx, mat=mat, vcol=vcol)
     fuzz.parent = obj
@@ -858,6 +873,7 @@ def tufts(name, obj, mat, count, length, width, flow=(0.0, 0.0, -1.0), lift=0.35
     _require_bpy()
     if count <= 0:
         raise ValueError("tufts() needs a count above zero")
+    _refuse_tile(mat, "Locks")
     data = obj.data
     data.calc_loop_triangles()
     p, f = np.empty((len(data.vertices), 3)), np.empty((len(data.loop_triangles), 3), dtype=np.int32)
@@ -1088,7 +1104,7 @@ def finish_points(points, faces, uv, kind, seed=1803, scale=1.0):
     p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
     start = p
-    report = dict(kind=kind, relief=spec["relief"])
+    report = dict(kind=kind, relief=spec["relief"], metres_per_uv=_metres_per_uv(p, f, uv))
     strength, freq = spec["wrinkle"]
     if strength:
         p = organic_displace(p, f, strength=strength * scale, freq=freq / scale, seed=seed).astype(np.float64)
@@ -1203,6 +1219,7 @@ def felt_fuzz(obj, mat, count, length=0.0065, width=0.00055, curl=0.38,
     f = np.empty((len(data.loop_triangles), 3), dtype='i')
     data.loop_triangles.foreach_get("vertices", f.ravel())
     pts, idx, vcol = _felt_fuzz_patches(p, f, count, length, width, curl, seed, outward_bias, center)
+    _refuse_tile(mat, "Fibers")
     fuzz = mesh(name=obj.name + ".fibers", points=pts, faces=idx, mat=mat, vcol=vcol)
     fuzz.visible_shadow = False
     fuzz.parent = obj
@@ -1247,6 +1264,106 @@ def displace_knit(obj, rows=28, cols=44, depth=0.0028):
     return obj
 
 
+MAX_GRAIN_STRETCH = 1.6  # above this, grain laid along the UVs shows as streaks
+
+
+def _uv_stretch(points, uv):
+    """Return how unevenly a tile lies on triangles: the 90th percentile over the surface, 1 being perfect.
+
+    ``points`` has shape (n, 3, 3) and ``uv`` (n, 3, 2), both in metres.
+    """
+    e1, e2 = points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]
+    d1, d2 = uv[:, 1] - uv[:, 0], uv[:, 2] - uv[:, 0]
+    det = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    area = np.linalg.norm(np.cross(e1, e2), axis=1)
+    good = (np.abs(det) > 1e-14) & (area > 1e-14)
+    if not good.any():
+        return float("inf")
+    e1, e2, d1, d2, det = e1[good], e2[good], d1[good], d2[good], det[good, None]
+    du = (e1 * d2[:, 1:] - e2 * d1[:, 1:]) / det
+    dv = (e2 * d1[:, :1] - e1 * d2[:, :1]) / det
+    uu, vv, cross = (du * du).sum(1), (dv * dv).sum(1), (du * dv).sum(1)
+    half, root = (uu + vv) / 2, np.sqrt(((uu - vv) / 2) ** 2 + cross ** 2)
+    # Both a skewed tile and one of the wrong size count.
+    ratio = np.sqrt(np.maximum(half + root, 1 / np.maximum(half - root, 1e-9)))
+    order = np.argsort(ratio)
+    total = np.cumsum(area[good][order])
+    return float(ratio[order][np.searchsorted(total, 0.9 * total[-1])])
+
+
+def _box_uv(points, normals):
+    """Lay UVs in metres from the nearest of the six box sides, never mirrored: a mirrored tile looks sunken."""
+    axis = np.abs(normals).argmax(axis=1)
+    sign = np.where(np.take_along_axis(normals, axis[:, None], 1)[:, 0] < 0, -1.0, 1.0)
+    across, up = np.array([1, 0, 0])[axis], np.array([2, 2, 1])[axis]
+    rows = np.arange(len(points))
+    turn = np.where(axis == 1, -sign, sign)
+    return np.stack((points[rows, across] * turn, points[rows, up]), axis=1)
+
+
+def _tube_edges_meet(points, loop_uv, k, tolerance):
+    """Return whether the first and last edge of a part along UV direction ``k`` lie on each other."""
+    ends = []
+    for edge in (loop_uv[:, k].min(), loop_uv[:, k].max()):
+        there = np.abs(loop_uv[:, k] - edge) < 1e-6
+        order, spots = np.unique(np.round(loop_uv[there, 1 - k], 6), return_index=True)
+        ends.append((order, points[there][spots]))
+    (first, a), (last, b) = ends
+    return len(first) == len(last) and np.allclose(a, b, atol=tolerance)
+
+
+def _fit_tile(data, loop_uv, points, report, mat, scale):
+    """Lay the UVs so that a soft_tiles.py tile has its real size and its fibers follow the modeled threads."""
+    if mat is None or "tile_kind" not in mat:
+        return
+    corners = np.empty(len(data.loops), dtype=np.int32)
+    data.loops.foreach_get("vertex_index", corners)
+    real = mat["tile_size"] * scale
+    if mat["tile_threads"]:
+        repeat = np.array(report["threads_per_uv"], dtype=float) / mat["tile_threads"]
+    else:
+        repeat = np.array(report["metres_per_uv"]) / real
+        for k in (0, 1):  # where the two edges of a tube meet, the tile must meet itself
+            if _tube_edges_meet(points[corners], loop_uv, k, SAME_POINT * scale):
+                span = max(float(np.ptp(loop_uv[:, k])), 1e-9)
+                repeat[k] = max(1.0, round(repeat[k] * span)) / span
+    new_uv = loop_uv * repeat
+    report["tile_repeat"] = tuple(repeat)
+    if mat["tile_kind"] in ("felt", "leather", "wool"):  # grain without a direction
+        tri_loops, owner = np.empty(3 * len(data.loop_triangles), dtype=np.int32), np.empty(len(data.loop_triangles), dtype=np.int32)
+        data.loop_triangles.foreach_get("loops", tri_loops)
+        data.loop_triangles.foreach_get("polygon_index", owner)
+        tri_loops = tri_loops.reshape(-1, 3)
+        spots = points[corners[tri_loops]].astype(float)
+        report["tile_stretch"] = _uv_stretch(spots, new_uv[tri_loops] * real)
+        if report["tile_stretch"] > MAX_GRAIN_STRETCH:
+            counts = np.empty(len(data.polygons), dtype=np.int32)
+            data.polygons.foreach_get("loop_total", counts)
+            # From the shape before its relief: creases would send neighboring faces to different sides.
+            normals = np.zeros((len(counts), 3))
+            np.add.at(normals, owner, np.cross(spots[:, 1] - spots[:, 0], spots[:, 2] - spots[:, 0]))
+            new_uv = _box_uv(points[corners], np.repeat(normals, counts, axis=0)) / real
+            report["tile_repeat"] = "box"
+    data.uv_layers.active.data.foreach_set("uv", new_uv.astype('f').ravel())
+
+
+def fit_under_white(colors):
+    """Bring vertex colors above 1 into range, keeping their hue and the shading of their pale areas.
+
+    Cutting them off at 1 would leave a pale part flat. Instead the brightest tones bend smoothly toward
+    white, as on film, and darker ones stay as they are. The further above 1 they reach, the earlier it starts.
+    """
+    colors = np.maximum(np.asarray(colors, dtype=float), 0.0)
+    level = colors.max(axis=1)
+    over = float(np.percentile(level, 98)) - 1.0
+    if over > 0.0:
+        room = min(0.5 * over, 0.6)
+        knee = 1.0 - room
+        bent = knee + room * (1.0 - np.exp(-np.maximum(level - knee, 0.0) / room))
+        colors = colors * np.where(level > knee, bent / np.maximum(level, 1e-9), 1.0)[:, None]
+    return colors / np.maximum(colors.max(axis=1, keepdims=True), 1.0)
+
+
 def soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0):
     """Turn a smooth soft part into ``kind`` in place: relief, creases, wear shading and loose fibers.
 
@@ -1261,6 +1378,10 @@ def soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0):
     data = obj.data
     if not data.uv_layers.active:
         raise ValueError("soft_finish requires an active UV layer on " + obj.name)
+    for slot in obj.material_slots:
+        made_for = slot.material.get("tile_kind", kind) if slot.material else kind
+        if made_for != kind:
+            raise ValueError(f"{slot.material.name} has a {made_for} tile, but {obj.name} is to be {kind}")
     if not any(_shows_vertex_color(slot.material) for slot in obj.material_slots):
         raise ValueError(obj.name + " would not show its wear: create its material with vertex_color=True")
     data.calc_loop_triangles()
@@ -1277,9 +1398,11 @@ def soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0):
     new_p, colors, report = finish_points(p, f, uv, kind, seed=seed, scale=scale)
     data.vertices.foreach_set("co", new_p.ravel())
     spec = SOFT_FINISHES[kind]
-    raise_by = 1.0 / (1.0 - 0.5 * spec["cavity"] - 0.5 * spec["mottle"])
+    wear_level = 1.0 - 0.5 * spec["cavity"] - 0.5 * spec["mottle"]
+    _fit_tile(data, loop_uv, p, report, obj.active_material, scale)
     for slot in obj.material_slots:
         mat = slot.material
+        raise_by = 1.0 / (wear_level * mat.get("map_level", 1.0)) if mat else 1.0
         if not _shows_vertex_color(mat) or "expected_tint" not in mat:
             continue
         if "given_tint" not in mat:
@@ -1288,7 +1411,7 @@ def soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0):
         # Near white, or with another finish on the same material, the tint cannot do it all: lighten the wear.
         missing = np.asarray(mat["given_tint"]) * raise_by / np.maximum(np.asarray(mat["expected_tint"]), 1e-6)
         if mat == obj.active_material:
-            colors[:, :3] = np.clip(colors[:, :3] * missing, 0.0, 1.0)
+            colors[:, :3] = fit_under_white(colors[:, :3] * missing)
     attr = data.color_attributes.get("Color")
     if attr is not None and attr.domain != "POINT":
         data.color_attributes.remove(attr)
