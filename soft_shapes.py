@@ -18,6 +18,8 @@ import detail
 TAU = 2.0 * np.pi
 BEND_ROOM = 1.15  # the tightest bend of a limb, as a multiple of its thickness there
 EASE_SPAN = np.hanning(63)[1:-1]  # neighbors of a tight bend that move with it
+STRAND_FUZZ = 4.0e5  # loose fibers per square metre of yarn
+MAX_STRAND_FUZZ = 40000
 Shape = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
 
@@ -98,7 +100,8 @@ def limb(points: Sequence[Sequence[float]], radii: Sequence[float], depth: float
     """A bent, tapering tube through ``points`` with a radius at each: arms, legs, bodies, sleeves, tails.
 
     A bend tighter than the limb is thick is widened, so the middle line may then pass a little inside a point.
-    ``depth`` below 1 flattens it from front to back. ``round_ends=False`` leaves both ends open, as for a sleeve.
+    ``depth`` below 1 flattens it from front to back. Round ends reach one radius beyond the first and last
+    point, so start a leg that far above the floor. ``round_ends=False`` leaves both ends open, as for a sleeve.
     """
     p, r = np.asarray(points, float), np.asarray(radii, float)
     if len(p) < 2 or len(p) != len(r):
@@ -163,3 +166,24 @@ class SoftMaterial:
         """Build one part and return its object. Takes the options of detail.soft_surface()."""
         self._seed += 1
         return detail.soft_surface(name, shape, self.mat, self.kind, fiber_mat=self.fuzz, seed=self._seed, **kwargs)[0]
+
+    def strands(self, name: str, patches: Sequence[Any], fuzz: float = 1.0, vary: float = 0.22) -> Any:
+        """Build hair or yarn from the patches of soft_details.lock(), curls() or detail.yarn(), and return its object.
+
+        Grooves and gaps come out darker, every strand differs a little (``vary``) and loose fibers grow on it.
+        Bare tubes of one color read as plastic or clay. ``fuzz`` is more or less loose fiber; 0 leaves it out.
+        """
+        self._seed += 1
+        rng = np.random.default_rng(self._seed)
+        points, faces, uv = detail.merge_patches(patches)
+        shade = detail.wear_colors(points, faces, seed=self._seed, cavity=0.6, mottle=0.08)
+        each = np.repeat(1.0 - vary * rng.random(len(patches)), [len(p[0]) for p in patches])
+        shade = np.concatenate([shade[:, :3] * each[:, None], np.ones((len(points), 1))], axis=1)
+        obj = detail.mesh(name, points, faces, self.plain, uv, vcol=shade)
+        if fuzz > 0:
+            corners = points[faces[:, :3]]
+            area = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1).sum()
+            width = np.median([np.ptp(p[0], axis=0).max() for p in patches])
+            count = int(min(area * STRAND_FUZZ * fuzz, MAX_STRAND_FUZZ))
+            detail.fibers(obj, self.fuzz, count, length=min(0.0035, 0.12 * width), width=0.00012, seed=self._seed)
+        return obj

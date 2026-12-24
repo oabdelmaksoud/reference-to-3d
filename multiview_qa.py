@@ -21,6 +21,7 @@ import argparse
 from collections import deque
 import json
 from pathlib import Path
+import sys
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -454,6 +455,81 @@ def compare_pair(ref_img, ren_img, size=256, ref_mask=None):
     return iou, color_delta, Image.fromarray(diff)
 
 
+def _figure_crop(img, mask, size):
+    """Return the figure cut out at its bounding box as an RGB array of (width, height) ``size`` and its mask."""
+    ys, xs = np.where(mask)
+    if not len(ys):
+        return np.zeros((size[1], size[0], 3), np.float32), np.zeros((size[1], size[0]), bool)
+    box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+    rgb = np.asarray(_to_preview_rgb(img).crop(box).resize(size, Image.BICUBIC), dtype=np.float32)
+    inside = Image.fromarray((mask[box[1]:box[3], box[0]:box[2]] * 255).astype(np.uint8)).resize(size, Image.NEAREST)
+    return rgb, np.asarray(inside) >= 128
+
+
+def sheet_turn(refs, renders):
+    """Return 1 if the reference views turn the way the renders do, -1 if they turn the other way.
+
+    studio.py's second view shows the model's +X side; many sheets show the other side second, and pairing
+    them in order would compare every side view with its mirror image.
+    """
+    count = len(refs)
+    if count < 3 or count != len(renders):
+        return 1
+    refs, renders = [[Image.open(i) if not isinstance(i, Image.Image) else i for i in group] for group in (refs, renders)]
+    ref_masks, ren_masks = ([extract_foreground_mask(i) for i in group] for group in (refs, renders))
+
+    def likeness(i, j):
+        a, b = bbox_align_mask(ref_masks[i], 128, 4), bbox_align_mask(ren_masks[j], 128, 4)
+        outline = (a & b).sum() / max((a | b).sum(), 1)
+        (p, m), (q, n) = _figure_crop(refs[i], ref_masks[i], (24, 48)), _figure_crop(renders[j], ren_masks[j], (24, 48))
+        both = m & n
+        if both.sum() < 20:
+            return outline
+        x, y = p[both] - p[both].mean(axis=0), q[both] - q[both].mean(axis=0)
+        return outline + float((x * y).sum() / max(np.sqrt((x ** 2).sum() * (y ** 2).sum()), 1e-6))
+    sides = [i for i in range(1, count) if i * 2 != count]
+    same, other = (sum(likeness(i, way * i % count) for i in sides) for way in (1, -1))
+    return -1 if other > same else 1
+
+
+ZONES = ("top", "upper middle", "lower middle", "bottom")  # quarters of the object's height
+
+
+def closeups(pairs, output_png, cell=300):
+    """Save reference and render side by side, enlarged, for each quarter of the object in up to four views."""
+    step = max(1, len(pairs) // 4)
+    chosen = pairs[::step][:4]
+    label_h, gap = 20, 10
+    board = Image.new("RGB", ((2 * cell + gap) * len(chosen), (cell + label_h) * len(ZONES)), (248, 245, 240))
+    draw = ImageDraw.Draw(board)
+    for column, item in enumerate(chosen):
+        images = [_open_preserve_alpha(item[1]), _open_preserve_alpha(item[2])]
+        given = item[3] if len(item) > 3 else None
+        masks = [load_binary_mask(given, target_size=images[0].size) if given is not None
+                 else extract_foreground_mask(images[0]), extract_foreground_mask(images[1])]
+        for side, (img, mask) in enumerate(zip(images, masks)):
+            ys, xs = np.where(mask)
+            if not len(ys):
+                continue
+            top, tall, middle = int(ys.min()), int(np.ptp(ys)) + 1, (int(xs.min()) + int(xs.max())) / 2
+            reach = 0.15 * tall  # each window is a little taller than its quarter, and square
+            for row, zone in enumerate(ZONES):
+                center = top + tall * (row + 0.5) / len(ZONES)
+                box = tuple(int(round(v)) for v in (middle - reach, center - reach, middle + reach, center + reach))
+                wide = np.ptp(xs) + 1
+                if wide > 2 * reach:  # show the full width of a wide figure rather than cutting its arms off
+                    half = wide / 2 * 1.04
+                    box = tuple(int(round(v)) for v in (middle - half, center - half, middle + half, center + half))
+                x, y = column * (2 * cell + gap) + side * cell, row * (cell + label_h)
+                rgb = _to_preview_rgb(img)
+                view = Image.new("RGB", (box[2] - box[0], box[3] - box[1]), rgb.getpixel((0, 0)))
+                view.paste(rgb, (-box[0], -box[1]))  # crop() would fill what lies outside the picture with black
+                board.paste(view.resize((cell, cell), Image.LANCZOS), (x, y + label_h))
+                draw.text((x + 4, y + 4), f"{item[0]} {zone}: {'render' if side else 'reference'}", fill=(30, 30, 30))
+    Path(output_png).parent.mkdir(parents=True, exist_ok=True)
+    board.save(output_png)
+
+
 def _figure_height(mask):
     rows = np.flatnonzero(mask.any(axis=1))
     return int(rows[-1] - rows[0] + 1) if len(rows) else 0
@@ -639,6 +715,9 @@ if __name__ == "__main__":
     cli.add_argument("--max-smooth-excess", type=float, default=MAX_SMOOTH_EXCESS,
                      help="Largest share of the figure that may be plain in any view beyond what is plain "
                           "in the reference (default: %(default)s)")
+    cli.add_argument("--turn", type=int, choices=(-1, 0, 1), default=0,
+                     help="1 if the sheet's second view shows the model's +X side, -1 if it shows the other side; "
+                          "0 finds out (default)")
     cli.add_argument("--report", type=Path, default=None, help="Optional JSON metrics report path")
     args = cli.parse_args()
 
@@ -651,7 +730,11 @@ if __name__ == "__main__":
             rens = _collect_turnaround_renders(args.ren_source, len(ref_imgs))
             if len(rens) != len(ref_imgs):
                 raise SystemExit(f"Sheet produced {len(ref_imgs)} cells vs {len(rens)} renders in {args.ren_source}")
-            pairs = [(f"v{i}", r_im, ren_p) for i, (r_im, ren_p) in enumerate(zip(ref_imgs, rens))]
+            turn = args.turn or sheet_turn(ref_imgs, rens)
+            if turn < 0:
+                print("NOTE: the sheet turns the other way round from the renders, so its view 1 is compared with "
+                      f"render {len(rens) - 1}, and so on. Pass --turn 1 if that is wrong.", file=sys.stderr)
+            pairs = [(f"v{i}", r_im, rens[turn * i % len(rens)]) for i, r_im in enumerate(ref_imgs)]
     else:
         if args.ref_source is None:
             cli.error("Provide ref_source (image or folder) or --sheet")
@@ -670,6 +753,10 @@ if __name__ == "__main__":
 
     summary = audit_views(pairs, args.output, args.report)
     print(json.dumps(summary, indent=2))
+    close = args.output.with_name(f"{args.output.stem}_closeups.png")
+    closeups(pairs, close)
+    print(f"LOOK: open {close} and compare every pair. The numbers cannot see a wrong shape, edge, "
+          "pattern size, surface or missing part.", file=sys.stderr)
     failed = [f"{v['view']} {v['iou']:.4f}" for v in summary["views"] if v["iou"] < args.minimum]
     if failed:
         raise SystemExit(f"IoU below minimum {args.minimum:.4f} in {', '.join(failed)}")

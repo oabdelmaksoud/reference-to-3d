@@ -19,6 +19,9 @@ import rig_utils
 import auto_rig
 
 
+TAU_TEST = 2 * np.pi
+
+
 class DetailTests(unittest.TestCase):
     def test_outline_multiview_csv(self):
         shape = sections.measured(Path(__file__).with_name("sleeve.csv"))
@@ -654,6 +657,102 @@ class DetailTests(unittest.TestCase):
                     heads = re.findall(r"^#+ (.+)$", target.read_text(encoding="utf-8"), re.M)
                     names = [re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in heads]
                     self.assertIn(anchor, names, f"{page.name} links to {link}#{anchor}")
+
+    @staticmethod
+    def _grid(shape, n=121):
+        return shape(*np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n)))
+
+    def test_drape_hangs_between_its_lines_with_deepening_folds_and_faces_out(self):
+        import soft_details
+        a = np.linspace(-2.6, 2.6, 9)
+        top = np.c_[.06 * np.sin(a), .06 * np.cos(a), 0 * a + .30]
+        hem = np.c_[.12 * np.sin(a), .12 * np.cos(a), 0 * a + .20]
+        for lines in ((top, hem), (top[::-1], hem[::-1])):  # the way round must not turn it inside out
+            p = self._grid(soft_details.drape(*lines, folds=8, depth=.010, thickness=.002), 241)
+            self.assertFalse(detail._faces_inward(p[:115]))
+            outside, inside = p[60], p[180]
+            self.assertTrue((np.linalg.norm(outside[:, :2], axis=1) > np.linalg.norm(inside[:, :2], axis=1)).mean() > .95)
+            np.testing.assert_allclose(p[0][:, 2], .30, atol=.002)
+
+            def wobble(row):
+                r = np.linalg.norm(p[row][:, :2], axis=1)
+                return (r - np.convolve(np.pad(r, 20, "edge"), np.ones(41) / 41, "valid")).std()
+            self.assertGreater(wobble(110), 4 * wobble(20))
+        ring = np.vstack([np.c_[np.cos(b := np.linspace(0, TAU_TEST, 9)), np.sin(b), 0 * b]])
+        p = self._grid(soft_details.drape(ring * .05 + [0, 0, .3], ring * .1 + [0, 0, .2], ragged=.006))
+        np.testing.assert_allclose(p[:, 0], p[:, -1], atol=1e-9)
+        with self.assertRaises(ValueError):
+            soft_details.drape(top, np.vstack([hem, hem[:1]]))
+
+    def test_strap_and_snap_lie_on_the_shape_and_on_the_outer_of_two(self):
+        import soft_details
+        from soft_shapes import limb
+        inner, outer = (limb([(0, 0, .10), (0, 0, .30)], [r, r], round_ends=False) for r in (.05, .06))
+        t = np.linspace(0, TAU_TEST, 13)[:-1]
+        waist = np.c_[.07 * np.cos(t), .07 * np.sin(t), 0 * t + .2]
+        for shapes, radius in ((inner, .05), ([inner, outer], .06), ([outer, inner], .06)):
+            p = self._grid(soft_details.strap(shapes, waist, .02, .004, closed=True))
+            r = np.linalg.norm(p[..., :2], axis=-1)
+            self.assertGreater(r.min(), radius - .0015)
+            self.assertLess(r.max(), radius + .0045)
+            self.assertAlmostEqual(np.ptp(p[..., 2]), .02, delta=.001)
+            self.assertFalse(detail._faces_inward(p))
+            np.testing.assert_allclose(p[0], p[-1], atol=1e-9)
+            spot = soft_details.snap(shapes, (0, -.08, .2))
+            np.testing.assert_allclose(spot.point, (0, -radius, .2), atol=5e-4)
+            np.testing.assert_allclose(spot.normal, (0, -1, 0), atol=.03)
+
+    def test_boot_points_its_toe_forward_and_its_sole_reaches_the_floor(self):
+        import soft_details
+        size = dict(length=.12, width=.07)
+        p = self._grid(soft_details.boot((.05, 0, .015), height=.09, **size))
+        under = self._grid(soft_details.sole((.05, 0, .015), thickness=.015, lugs=18, **size))
+        self.assertAlmostEqual(under[..., 2].min(), 0, places=9)
+        self.assertAlmostEqual(p[..., 2].min(), .015, places=9)
+        self.assertGreater(-p[..., 1].min(), 2 * p[..., 1].max())
+        top = p[p[..., 2] > .09]
+        self.assertLess(np.ptp(top[:, 1]), .065)
+        for shape in (p, under):
+            self.assertFalse(detail._faces_inward(shape))
+        turned = self._grid(soft_details.boot((.05, 0, .015), height=.09, turn=20, **size))
+        self.assertGreater(turned[turned[..., 1].argmin() // 121, turned[..., 1].argmin() % 121, 0], .06)
+
+    def test_locks_and_curls_are_separate_strands_of_the_size_asked_for(self):
+        import soft_details
+        guide = [(0, -.07, .34), (.03, -.07, .33), (.06, -.05, .35)]
+        lock = soft_details.lock(guide, .02, strands=12)
+        self.assertEqual(len(lock), 12)
+        middle = np.array([p[len(p) // 2 - 5:len(p) // 2 + 5].mean(axis=0) for p, _, _ in lock])
+        gaps = np.linalg.norm(middle[:, None] - middle[None], axis=2)[np.triu_indices(12, 1)]
+        self.assertGreater(gaps.min(), .001)
+        self.assertLess(np.ptp(np.vstack([p for p, _, _ in lock])[:, 2]), .045)
+        for patches in (lock, soft_details.curls((0, 0, 0), (.06, .06, .06), 200, .014, lambda d: d[:, 2] > 0)):
+            for points, faces, _ in patches:
+                self.assertTrue(np.isfinite(points).all())
+                self.assertLess(faces.max(), len(points))
+        self.assertGreater(np.array([p.mean(axis=0)[2] for p, _, _ in patches]).min(), -.01)
+        with self.assertRaises(ValueError):
+            soft_details.curls((0, 0, 0), (1, 1, 1), 5, .1, lambda d: d[:, 2] > 2)
+
+    def test_qa_finds_which_way_a_sheet_turns_and_saves_closeups(self):
+        def view(k):
+            """A dark figure whose red nose shows on the side it faces, turned by k eighths."""
+            im = Image.new("RGB", (120, 160), "white")
+            d = ImageDraw.Draw(im)
+            d.rectangle((45, 30, 75, 140), fill=(40, 50, 90))
+            way = int(round(30 * np.sin(k * TAU_TEST / 8)))
+            d.polygon([(60, 40), (60 + way, 50), (60, 60)], fill=(200, 40, 30))
+            d.rectangle((52 + way // 2, 125, 68 + way // 2, 140), fill=(90, 60, 30))
+            return im
+        renders = [view(k) for k in range(8)]
+        self.assertEqual(multiview_qa.sheet_turn([view(k) for k in range(8)], renders), 1)
+        self.assertEqual(multiview_qa.sheet_turn([view(-k) for k in range(8)], renders), -1)
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "closeups.png"
+            multiview_qa.closeups([(f"v{k}", view(k), view(k)) for k in range(8)], out)
+            board = np.asarray(Image.open(out).convert("RGB")).astype(int)
+            np.testing.assert_allclose(board[25:315, 0:300], board[25:315, 300:600], atol=2)  # the same view twice
+            self.assertGreater((board[25:315, :300, 0] - board[25:315, :300, 2]).max(), 100)
 
     def test_guides_name_the_kit_folder_in_commands(self):
         # An assistant runs these from the user's project, where a bare script name does not exist.

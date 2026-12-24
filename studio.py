@@ -108,7 +108,7 @@ def measure():
             world = xyz @ matrix[:3, :3].T + matrix[:3, 3]
             points.extend([world.min(axis=0), world.max(axis=0)])
             if not is_fibers(obj):
-                solid.append(float(world[:, 2].min()))
+                solid.append((float(world[:, 2].min()), obj.name))
         parts.append(obj.name)
         ev.to_mesh_clear()
     if not triangles or not all(math.isfinite(x) for p in points for x in p):
@@ -117,7 +117,7 @@ def measure():
     materials = sorted({m.name for o in b.context.scene.objects if o.type == "MESH" for m in o.data.materials if m})
     heaviest = dict(sorted(heavy.items(), key=lambda item: -item[1])[:8])
     return dict(materials=materials, parts=sorted(parts), triangles=triangles, heaviest=heaviest,
-                floor=min(solid, default=low[2]), low=list(low), high=list(high))
+                floor=min(solid, default=(low[2], ""))[0], lowest=min(solid, default=(low[2], ""))[1], low=list(low), high=list(high))
 
 
 HEAVY_PART, HEAVY_MODEL = 250_000, 1_500_000
@@ -128,7 +128,8 @@ def advice(found):
     height, below = found["high"][2] - found["low"][2], -found["floor"]  # loose fibers may reach below
     notes = []
     if .002 * height < below < .10 * height:
-        notes.append(f"The lowest point is {1000 * below:.1f} mm below the floor (Z = 0): raise the model by that much.")
+        notes.append(f"The lowest point, in {found.get('lowest') or 'the model'}, is {1000 * below:.1f} mm below the floor "
+                     "(Z = 0): raise that part, or the whole model, by that much.")
     notes += [f"{name} has {count:,} triangles. " + (
                   "Use a lower fuzz." if ".fibers" in name else
                   "Give threads a larger stitch, other finishes a smaller part, and your own meshes fewer divisions.")
@@ -244,7 +245,8 @@ if source.suffix == ".py":
         )
         for m in b.data.materials if "expected_tint" in m and m.users
     }
-    b.ops.wm.save_as_mainfile(filepath=str(dest / "master.blend"))
+    if not draft:  # a draft is for looking at, and this file is as large as the model
+        b.ops.wm.save_as_mainfile(filepath=str(dest / "master.blend"), compress=True)
     path = str(dest / "model.glb")
     b.ops.export_scene.gltf(filepath=path, export_apply=True, export_format="GLB",
                             export_cameras=False, export_lights=False)

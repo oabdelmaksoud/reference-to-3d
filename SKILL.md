@@ -18,7 +18,7 @@ It finds Blender and prints the exact commands for this computer. Fix what it re
 ## 2. Understand the target
 
 - Look at every picture closely, and enlarge the parts that carry its character: hair, stitches, seams, metalwork. Note the views, use, size, closest viewing distance and deliverables. Assume a real size and say so if none is given; ask only when a part must fit something.
-- List every visible part with its material, color, count and position as a fraction of the height. Mark what the picture does not show as a guess.
+- List every visible part with its material, color, count, position as a fraction of the height, and what makes it unlike a plain version of itself: a tilt, a ragged edge, a dent, a twist. Those marks carry the likeness. Mark what the picture does not show as a guess.
 - Keep the original files unchanged and private. Do not send them to a service without permission.
 
 ## 3. Read what the job needs
@@ -45,7 +45,7 @@ Write `my_builder.py` in the user's project, not in the kit. Its `build()` creat
 blender -b --factory-startup --python-exit-code 1 -P KIT/studio.py -- my_builder.py out/v01 --match-view 0,0,50
 ```
 
-Arguments after the output folder go to `build()`, which can import the kit's modules. `--match-view` is the picture's camera: azimuth (0 front, 90 the model's +X side, 180 back), elevation (above 0 looks down) and lens. It renders `matched.png`. `--draft` renders only that picture (or `hero.png` without a view): use it while tuning shapes and colors, then do a full run, which also makes `hero.png`, `side.png` and `back.png`. Add `--turntable8` when there is a turnaround sheet. Use a new output folder for each run.
+Arguments after the output folder go to `build()`, which can import the kit's modules. `--match-view` is the picture's camera: azimuth (0 front, 90 the model's +X side, 180 back), elevation (above 0 looks down) and lens. It renders `matched.png`. `--draft` renders only that picture (or `hero.png` without a view): use it while tuning shapes and colors, then do a full run, which also makes `hero.png`, `side.png` and `back.png`. Add `--turntable8` when there is a turnaround sheet. Use a new output folder for each run. A full run of a soft character takes 100 to 300 MB, and an 8K one much more: check the free disk space, prefer `--draft`, and delete your own older runs.
 
 ## 5. Check against the reference
 
@@ -54,7 +54,15 @@ python3 KIT/multiview_qa.py reference.png out/v01/matched.png out/v01/audit.png 
 python3 KIT/multiview_qa.py --sheet sheet.jpg --grid 2x4 out/v01/ out/v01/audit.png --minimum 0.80
 ```
 
-Add `--ref-mask mask.png` when the background is busy. The numbers catch outline, color and plainness faults. They do not judge likeness, so read the `ADVICE` lines, open `hero.png`, `side.png`, `back.png` and the audit picture, name the biggest visible difference, fix it and run again. Stop when the gate passes and nothing obvious is left, or say what is.
+Add `--ref-mask mask.png` when the background is busy. A sheet that turns the other way round is matched up for you, with a `NOTE`.
+
+**Passing is where the work starts.** The numbers catch outline, color and plainness faults; a figure with slabs for hair and blocks for shoes passes. So after every run:
+
+1. Open the `_closeups.png` it saves beside the audit picture: reference and render side by side, enlarged.
+2. Go through every pair and write down the differences: shape, tilt, thickness, edges, pattern size, surface, wear, missing parts.
+3. Fix the worst five and run again. Use the kit's tool where one fits ([how each kind of thing is made](docs/DETAIL.md#soft-characters-without-a-base-mesh)); where none does, write that shape yourself instead of leaving it plain.
+
+Do at least three such rounds after the outline fits, and stop when what is left is small. Read the `ADVICE` lines too, and open `hero.png`, `side.png` and `back.png`. In the end say what still differs.
 
 ## 6. Finish
 

@@ -39,14 +39,19 @@ def unit(x):
 
 def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
              alpha=1.0, alpha_mode="OPAQUE", double_sided=False,
-             vertex_color=False):
+             vertex_color=False, coat=0.0, glow=0.0, transmission=0.0):
     """Use one tile set for multiple independently tintable materials.
 
     Supports opaque PBR wool/metal/leather/burlap, sheer translucent organza
     (pass alpha_mode='BLEND' or a folder containing alpha.png), and root-to-tip
     vertex color shading in both Cycles and glTF (vertex_color=True).
+    ``coat`` from 0 to 1 is a clear film on top: wet leather, varnish, enamel. ``glow`` is the strength of
+    light in the material's own color: about 2 for a lamp whose color still shows, more burns out to white.
+    ``transmission`` from 0 to 1 is clear glass or water. All three are kept in the GLB.
     """
     _require_bpy()
+    if min(coat, glow, transmission) < 0 or max(coat, transmission) > 1:
+        raise ValueError("coat and transmission go from 0 to 1, and glow from 0 up")
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     has_alpha_map = folder is not None and (Path(folder).resolve() / "alpha.png").exists()
@@ -71,6 +76,12 @@ def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
         warm = (0.95, 0.92, 0.88)
         sheen_rgb = tuple(sheen * (0.30 * v + 0.70 * w) for v, w in zip(tint[:3], warm))
         bs["Sheen Tint"].default_value = (*sheen_rgb, 1.0)
+    bs["Coat Weight"].default_value = coat
+    bs["Coat Roughness"].default_value = 0.08
+    bs["Transmission Weight"].default_value = transmission
+    if glow:
+        bs["Emission Color"].default_value = tint
+        bs["Emission Strength"].default_value = glow
     if effective_alpha_mode == "BLEND" and hasattr(mat, "blend_method"):
         mat.blend_method = "BLEND"
     mat["expected_tint"] = list(tint[:3])

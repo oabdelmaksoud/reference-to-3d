@@ -61,10 +61,26 @@ skin = SoftMaterial("Skin", "c98f63", "felt", tiles="tiles/doll")
 skin.part("Head", ball((0, 0, .40), (.08, .08, .09)))
 yarn.part("Arm_L", limb([(.05, 0, .30), (.10, 0, .26), (.13, -.03, .20)], [.025, .024, .020]), stitch=.010)
 yarn.part("Collar", ring((0, 0, .32), (0, 0, 1), .045, .012), stitch=.010)
-hair = detail.combine("Hair", [detail.yarn(path, .004, plies=3, turns=8) for path in locks], yarn.plain)
 ```
 
    Start from [examples_soft.py](../examples_soft.py), a whole small figure with a satchel. `ball(..., boxy=.8)` makes bags, boots and cushions. Any function `fn(u, v)` that returns points works too.
+   **Ask of every part how the real thing is made, and build it that way.** Bare tubes, cones and boxes are what make a model read as a toy sketch. The names in the last column are examples, not limits:
+
+| How it is made | Use | For example |
+| --- | --- | --- |
+| A sheet hanging from a line | `soft.part(name, drape(top, hem, folds, depth, ragged))`: folds that differ and deepen, an uneven edge, real thickness. Count the folds in the picture | cape, coat tail, skirt, curtain, flag, tablecloth, sail |
+| A bundle of strands along a line | `soft.strands(name, lock(guide, width, strands))`: separate strands, shaded gaps, loose fibers | moustache, ponytail, tassel, broom, frayed rope, straw |
+| Loops or tufts over a surface | `soft.strands(name, curls(...))`, `tufts(...)`, `fibers(...)` | curly hair, fleece, mane, moss, grass |
+| A band lying on something | `strap(shapes, points, width, thickness, closed)` lies on whatever it crosses; `.path` guides a `running_stitch()` | belt, bag strap, ribbon, label, tape, barrel hoop |
+| Something seated on a surface | `snap(shape, point)` gives the spot and its direction | button, rivet, eye, knob, badge |
+| Turned or round about an axis | `lathe()`, `torus()` | bowl, wheel, cork, lens ring |
+| A bent rod, pipe or cord | `sweep()`, `yarn()`, `chain()` | handle, frame, cable, twig |
+| A shell with a foot in it | `boot(...)`, `sole(..., lugs)` | boot, shoe, paw in a sock |
+| Wet, varnished or glazed | `coat=.6` on the material; `combine(name, drops(shape, count, size), water)` with `material("Water", "ffffff", rough=.02, transmission=1)` | wet leather, lacquer, glaze, dew |
+| Shining by itself | `glow=2` on the material. Much more burns its color out to white | lamp, ember, screen |
+
+   **No picture fits the table completely.** For a part that has no tool, write its `fn(u, v)`: `u` around, `v` along, returning points in metres. Take its outline from the picture at five or more heights, interpolate between them, then add what makes it that thing and no other: the crease, the rim, the seam, the dent, the uneven edge. Keep it in your own builder. Leaving the part simpler because no tool exists is the usual reason a model falls short; if you do, say so.
+   A hat or head that leans needs `up=(0, -.3, 1)` on `ball()`: read the angle in the side view.
    The helpers and their options (`yarn` and `sweep` return a patch for `combine`; the others build an object):
 
 ```python
@@ -72,9 +88,20 @@ hair = detail.combine("Hair", [detail.yarn(path, .004, plies=3, turns=8) for pat
 ball(center, radii, boxy=0.0, up=(0, 0, 1), turn=0.0)
 limb(points, radii, depth=1.0, round_ends=True)
 ring(center, axis, radius, thickness)
-SoftMaterial(name, color, kind, tiles=None, seed=1803, **material_options).part(name, shape, **soft_surface_options)
+SoftMaterial(name, color, kind, tiles=None, seed=1803, **material_options)
+    .part(name, shape, **soft_surface_options)
+    .strands(name, patches, fuzz=1.0, vary=0.22)
+# soft_details: shapes for part(), then patches for strands() and combine()
+drape(top, hem, folds=7, depth=0.01, ragged=0.0, thickness=0.002, bulge=0.0, seed=1803)
+boot(ankle, length, width, height, toe=0.46, shaft=0.72, wrinkles=0.02, turn=0.0, seed=1803)
+sole(ankle, length, width, thickness, lugs=0, turn=0.0, margin=0.06)
+strap(shapes, points, width, thickness, closed=False)
+snap(shapes, point)  # .point and .normal
+lock(guide, width, strands=12, depth=0.7, twist=0.6, tips=0.25, loose=0.25, plies=2, seed=1803)
+curls(center, radii, count, size, keep=None, turns=1.6, seed=1803)
+drops(shape, count, size, flow=(0, 0, -1), seed=1803)
 # detail
-material(name, rgb, folder=None, rough=0.5, metal=0, sheen=0, alpha=1.0, alpha_mode='OPAQUE', double_sided=False, vertex_color=False)
+material(name, rgb, folder=None, rough=0.5, metal=0, sheen=0, alpha=1.0, alpha_mode='OPAQUE', double_sided=False, vertex_color=False, coat=0.0, glow=0.0, transmission=0.0)
 soft_surface(name, fn, mat, kind, fiber_mat=None, repeat=(1, 1), seed=1803, scale=1.0, fuzz=1.0, flip=None, stitch=None, relief=1.0)
 soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0, stitch=None, relief=1.0)
 tufts(name, obj, mat, count, length, width, flow=(0.0, 0.0, -1.0), lift=0.35, seed=1803)
@@ -106,7 +133,7 @@ print(reference_paint.paint_from_reference(bpy.data.objects[:], views))
 ```
 
    A part keeps the color of its material. The sheet adds where it is darker, paler or stained, and only from pixels that resemble the part, so choose each color from the picture first. `coverage` tells how much of each part the views showed; the rest is filled in from its surroundings. If it cannot tell which way the sheet turns, pass `turn=1` when the second view shows the model's +X side, or `turn=-1`.
-5. **Render and run the QA gate** as below. The studio's light shows a material in about the color it was given, so a wrong color in the render is a wrong color in the builder.
+5. **Render and run the QA gate** as below, and open its `_closeups.png`. Go through every pair and write down what differs in shape, hair, folds, stitch size and fittings; fix the worst five and run again, until what is left is small. The studio's light shows a material in about the color it was given, so a wrong color in the render is a wrong color in the builder.
 6. **Render the finished pictures** with `--final-size=8192`. It adds `hero_final.png`, framed closely around the model, and `macro_final.png` if the builder returns a `focus`. They are rendered in pieces, on the graphics card if there is one, so 8K fits in ordinary memory. The small proofs stay as they are, because the QA limits fit them. The picture can only be as sharp as the maps: use 8192 tiles for an 8K close-up.
 
 ## Reproduce the benchmark tests
