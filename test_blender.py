@@ -8,6 +8,7 @@ Pillow and SciPy are hidden on purpose: official Blender builds ship neither.
 """
 from pathlib import Path
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ import numpy as np
 from mathutils import Vector
 
 import auto_rig
+import detail
 
 
 def add_ellipsoid(name="Body", location=(0.0, 0.0, 1.0), scale=(0.4, 0.3, 1.0)):
@@ -148,6 +150,55 @@ class MaterialExport(unittest.TestCase):
             bpy.ops.import_scene.gltf(filepath=path)
         self.assertLess(before, 0.1)
         self.assertAlmostEqual(strength(), before, places=3)
+
+
+class SoftFinish(BlenderCase):
+    def test_soft_finish_gives_a_smooth_part_relief_wear_and_fibers(self):
+        import detail
+
+        def ball(u, v):
+            a, h = 2 * np.pi * u, np.pi * (v - 0.5)
+            return np.stack((0.05 * np.cos(h) * np.cos(a), 0.05 * np.cos(h) * np.sin(a), 0.05 * np.sin(h)), -1)
+
+        cloth = detail.material("Burlap", "cfae82", vertex_color=True)
+        fuzz = detail.material("Burlap_Fuzz", "cfae82", vertex_color=True)
+        head = detail.surface("Head", ball, cloth, 420, 210, (3, 1.6))
+        before = np.array([v.co for v in head.data.vertices])
+        report = detail.soft_finish(head, "burlap", fiber_mat=fuzz, seed=4)
+        after = np.array([v.co for v in head.data.vertices])
+        moved = np.linalg.norm(after - before, axis=1)
+        self.assertGreater(moved.max(), 0.0003)
+        self.assertLess(moved.max(), 0.003)
+        shade = np.array([c.color[0] for c in head.data.color_attributes["Color"].data])
+        self.assertGreater(np.ptp(shade), 0.2)
+        fibers = bpy.data.objects["Head.fibers"]
+        self.assertIs(fibers.parent, head)
+        self.assertEqual(len(fibers.data.vertices), 7 * report["fibers"])
+        self.assertGreater(report["fibers"], 1000)
+        self.assertEqual(report["relief"], "weave")
+
+        # Creases darken, so the material is raised to match, once, however many parts share it.
+        given = np.array(detail.hex_to_linear_rgba("cfae82")[:3])
+        shown = colors_of(head).mean() * np.array(cloth["expected_tint"])
+        self.assertTrue((shown > .75 * given).all(), (shown, given))
+        self.assertTrue((shown < 1.25 * given).all(), (shown, given))
+
+        # A part that shares the material but has no wear of its own stays its full color, not black.
+        untouched = detail.surface("Untouched", ball, cloth, 16, 8)
+        self.assertEqual({tuple(c.color) for c in untouched.data.color_attributes["Color"].data}, {(1, 1, 1, 1)})
+
+        plain = detail.material("Plain", "cfae82")
+        bare = detail.surface("Bare", ball, plain, 420, 210)
+        with self.assertRaisesRegex(ValueError, "vertex_color=True"):
+            detail.soft_finish(bare, "burlap")
+        ready, done = detail.soft_surface("Ready", ball, cloth, "knit", fiber_mat=fuzz)
+        self.assertEqual(done["relief"], "knit")
+        self.assertGreater(len(ready.data.vertices), 20000)  # dense enough without being told
+        with self.assertRaisesRegex(ValueError, "split it into parts"):
+            detail.soft_surface("Huge", lambda u, v: 40 * ball(u, v), cloth, "burlap")
+        coarse = detail.surface("Coarse", ball, cloth, 32, 16)
+        with self.assertRaisesRegex(ValueError, "more divisions"):
+            detail.soft_finish(coarse, "burlap")
 
 
 class LimbSkinning(BlenderCase):
@@ -1176,6 +1227,260 @@ class WithoutPillow(BlenderCase):
             out = shader_dsl.render_swatch(shader_dsl.PRESETS["velvet_plush"], tmp, size=32, samples=1)
             strip = bpy.data.images.load(str(out["strip"]))
             self.assertEqual(tuple(strip.size), (96, 32))
+
+
+class ReferencePaint(unittest.TestCase):
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_painting_stains_the_part_and_its_fibers_and_leaves_the_rest_alone(self):
+        import detail
+        import reference_paint
+
+        def ball(u, v):
+            a, h = 2 * np.pi * u, np.pi * (np.clip(v, .02, .98) - .5)
+            return np.stack((.05 * np.cos(h) * np.cos(a), .05 * np.cos(h) * np.sin(a), .05 * np.sin(h)), -1)
+
+        cloth = detail.material("Cloth", "a04030", vertex_color=True)
+        fuzz = detail.material("Fuzz", "a04030", vertex_color=True)
+        obj, _ = detail.soft_surface("Ball", ball, cloth, "felt", fiber_mat=fuzz)
+        shared, _ = detail.soft_surface("Other", lambda u, v: ball(u, v) * .98, cloth, "felt", fiber_mat=fuzz)
+        shared.children[0].name = "Ball.fibers.001"
+        metal = detail.surface("Metal", lambda u, v: ball(u, v) * .5, detail.material("Metal", "808080", metal=1), 16, 8)
+        before = colors_of(obj)
+        tints = {m.name: list(m["expected_tint"]) for m in bpy.data.materials if "expected_tint" in m}
+
+        # The picture shows the same cloth, dark above and pale below, on a plain backdrop.
+        y, x = np.mgrid[0:240, 0:240]
+        image = np.full((240, 240, 3), .92)
+        inside = np.hypot(x - 119.5, y - 119.5) < 100
+        image[inside] = np.where((y < 120)[..., None], [.35, .14, .10], [.70, .28, .20])[inside]
+        report = reference_paint.paint_from_reference(bpy.data.objects[:], [image])
+
+        self.assertEqual(set(report["coverage"]), {"Ball", "Other"})  # neither fibers nor metal
+        front = np.array([v.co.y < -.02 for v in obj.data.vertices])
+        up = np.array([v.co.z > .01 for v in obj.data.vertices])
+        down = np.array([v.co.z < -.01 for v in obj.data.vertices])
+        after = colors_of(obj)
+        self.assertGreater(after[front & down].mean(), 2 * after[front & up].mean())
+        # Wear from the soft finish survives inside each half.
+        self.assertGreater(np.corrcoef(before[front & down, 0], after[front & down, 0])[0, 1], .5)
+        fibers = next(c for c in obj.children)
+        roots = np.array([v.co for v in fibers.data.vertices])[::7]
+        tips = colors_of(fibers)[::7]
+        facing = roots[:, 1] < -.02
+        self.assertGreater(tips[facing & (roots[:, 2] < -.01)].mean(), 1.5 * tips[facing & (roots[:, 2] > .01)].mean())
+        self.assertEqual(list(metal.active_material["expected_tint"]), tints["Metal"])
+        ratio = np.array(fuzz["expected_tint"]) / np.array(cloth["expected_tint"])
+        np.testing.assert_allclose(ratio, 1, atol=.02)  # shared by two parts, changed once
+        # The usual color of the part is still the one the material was given.
+        given = np.array(detail.hex_to_linear_rgba("a04030")[:3])
+        shown = after.mean(axis=0) * np.array(cloth["expected_tint"]) / given
+        self.assertTrue(((shown > .6) & (shown < 1.7)).all(), shown)
+
+        with self.assertRaisesRegex(ValueError, "Nothing to paint"):
+            reference_paint.paint_from_reference([metal], [image])
+
+    @staticmethod
+    def ball(size=.05):
+        def fn(u, v):
+            a, h = 2 * np.pi * u, np.pi * (np.clip(v, .02, .98) - .5)
+            return np.stack((np.cos(h) * np.cos(a), np.cos(h) * np.sin(a), np.sin(h)), -1) * size
+        return fn
+
+    @staticmethod
+    def picture(top, bottom):
+        y, x = np.mgrid[0:240, 0:240]
+        image = np.full((240, 240, 3), .92)
+        inside = np.hypot(x - 119.5, y - 119.5) < 100
+        image[inside] = np.where((y < 120)[..., None], top, bottom)[inside]
+        return image
+
+    def test_pale_and_shared_materials_keep_the_color_they_were_given(self):
+        import detail
+
+        def shown(obj, given):
+            tint = np.array(obj.active_material["expected_tint"])
+            return (colors_of(obj).mean(axis=0) * tint / np.array(detail.hex_to_linear_rgba(given)[:3]))
+
+        pale = detail.material("Pale", "f4efe6", vertex_color=True)
+        a, _ = detail.soft_surface("A", self.ball(), pale, "burlap")
+        self.assertGreater(shown(a, "f4efe6").min(), .82)
+        inside_out, _ = detail.soft_surface("Turned", lambda u, v: self.ball()(1 - u, v), detail.material(
+            "Turned", "8a5a3a", vertex_color=True), "wool", fiber_mat=pale)
+        tips = np.array([v.co for v in inside_out.children[0].data.vertices]).reshape(-1, 7, 3)
+        grown = np.linalg.norm(tips[:, -1], axis=1) - np.linalg.norm(tips[:, 0], axis=1)
+        self.assertGreater((grown > 0).mean(), .95)
+        both = detail.material("Both", "8a5a3a", vertex_color=True)
+        for name, kind in (("B", "linen"), ("C", "burlap")):
+            obj, _ = detail.soft_surface(name, self.ball(), both, kind)
+            np.testing.assert_allclose(shown(obj, "8a5a3a"), 1, atol=.15)
+        metal = detail.material("Metal", "808080", metal=1)
+        given = list(metal["expected_tint"])
+        d = detail.surface("D", self.ball(), both, 160, 120)
+        d.data.materials.append(metal)
+        detail.soft_finish(d, "felt")
+        self.assertEqual(list(metal["expected_tint"]), given)
+
+    def test_painting_follows_moved_parts_and_treats_shared_fibers_evenly(self):
+        import detail
+        import reference_paint
+        red, blue = (detail.material(n, c, vertex_color=True) for n, c in (("Red", "a04030"), ("Blue", "a04032")))
+        fuzz = detail.material("Fuzz", "a04030", vertex_color=True)
+        one, _ = detail.soft_surface("One", self.ball(), red, "felt", fiber_mat=red)
+        two, _ = detail.soft_surface("Two", self.ball(.049), blue, "felt", fiber_mat=fuzz)
+        for obj in (one, two):
+            obj.location = (3, 0, 1)  # not evaluated yet when painting starts
+        three = detail.surface("Three", self.ball(.048), blue, 64, 48)
+        three.location = (3, 0, 1)
+        detail.fibers(three, fuzz, 500, .003, .0002)
+        reference_paint.paint_from_reference([one, two, three], [self.picture([.35, .14, .10], [.70, .28, .20])])
+        points, shade = np.array([v.co for v in one.data.vertices]), colors_of(one).mean(axis=1)
+        front = points[:, 1] < -.02
+        self.assertGreater(shade[front & (points[:, 2] < -.01)].mean(), 2 * shade[front & (points[:, 2] > .01)].mean())
+        given = np.array(detail.hex_to_linear_rgba("a04030")[:3])
+        shown = colors_of(one).mean(axis=0) * np.array(red["expected_tint"]) / given
+        self.assertTrue(((shown > .6) & (shown < 1.7)).all(), shown)  # its own fibers did not raise it again
+        with self.assertRaisesRegex(ValueError, "already painted"):
+            reference_paint.paint_from_reference([one], [self.picture([.3] * 3, [.3] * 3)])
+
+    def test_a_16_bit_sheet_reads_like_an_8_bit_one(self):
+        import reference_paint
+        scene = bpy.context.scene
+        scene.view_settings.view_transform = "Standard"
+        image = bpy.data.images.new("Sheet", 4, 4, float_buffer=True)
+        image.pixels.foreach_set(np.tile(np.array([.35, .05, .03, 1], dtype=np.float32), 16))
+        seen = []
+        with tempfile.TemporaryDirectory() as folder:
+            for depth in ("8", "16"):
+                scene.render.image_settings.file_format = "PNG"
+                scene.render.image_settings.color_depth = depth
+                path = str(Path(folder) / f"sheet{depth}.png")
+                image.save_render(path)
+                seen.append(reference_paint.load_views(path)[0][2, 2])
+        np.testing.assert_allclose(seen[0], seen[1], atol=.01)
+        self.assertGreater(seen[0][0], .55)  # sRGB, not linear
+
+    def test_a_sheet_is_cut_into_views_from_the_top_left(self):
+        import reference_paint
+        sheet = bpy.data.images.new("Sheet", 8, 4)
+        pixels = np.zeros((4, 8, 4), dtype=np.float32)
+        pixels[..., 3] = 1
+        pixels[2:, :4, 0] = 1  # Blender stores the bottom row first, so this is the top left view
+        sheet.pixels.foreach_set(pixels.ravel())
+        with tempfile.TemporaryDirectory() as folder:
+            sheet.filepath_raw, sheet.file_format = str(Path(folder) / "sheet.png"), "PNG"
+            sheet.save()
+            views = reference_paint.load_views(sheet.filepath_raw, 2, 2)
+        self.assertEqual([v.shape for v in views], [(2, 4, 3)] * 4)
+        self.assertEqual([round(float(v[..., 0].mean())) for v in views], [1, 0, 0, 0])
+
+
+class StudioLight(unittest.TestCase):
+    def test_a_material_renders_in_about_the_color_it_was_given(self):
+        here = Path(__file__).resolve().parent
+        builder = f"import sys; sys.path.insert(0, {str(here)!r})" + """
+import numpy as np
+import detail
+def build(*_):
+    def ball(u, v):
+        a, h = 2 * np.pi * u, np.pi * (np.clip(v, .01, .99) - .5)
+        return np.stack((np.cos(h) * np.cos(a), np.cos(h) * np.sin(a), 1 + np.sin(h)), -1) * .05
+    detail.surface("Ball", ball, detail.material("Gray", "777777", rough=.92), 48, 32)
+    return dict(focus=(0, 0, .05), width=.05, match_view=dict(azimuth=0, elevation=0, ortho=True))
+"""
+        start = [bpy.app.binary_path, "-b", "--factory-startup", "-P"] if bpy.app.binary_path else [sys.executable]
+        with tempfile.TemporaryDirectory() as folder:
+            script, out = Path(folder) / "gray.py", Path(folder) / "out"
+            script.write_text(builder)
+            done = subprocess.run([*start, str(here / "studio.py"), "--", str(script), str(out), ""],
+                                  capture_output=True, text=True)
+            self.assertTrue((out / "matched.png").exists(), done.stdout[-800:] + done.stderr[-800:])
+            image = bpy.data.images.load(str(out / "matched.png"))
+            w, h = image.size
+            pixels = np.empty(w * h * 4, dtype=np.float32)
+            image.pixels.foreach_get(pixels)
+            middle = pixels.reshape(h, w, 4)[h // 2 - 8:h // 2 + 8, w // 2 - 8:w // 2 + 8, :3].mean() * 255
+        self.assertAlmostEqual(middle, 0x77, delta=14)
+
+
+def colors_of(obj):
+    data = obj.data.color_attributes["Color"].data
+    out = np.empty(4 * len(data), dtype=np.float32)
+    data.foreach_get("color", out)
+    return out.reshape(-1, 4)[:, :3].astype(float)
+
+
+class StiffParts(unittest.TestCase):
+    def test_a_metal_tool_on_a_coat_does_not_bend_when_the_character_runs(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+        def ball(name, at, size, mat):
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=20, location=at)
+            obj = bpy.context.object
+            obj.name, obj.scale = name, size
+            obj.data.materials.append(mat)
+            return obj
+
+        cloth, steel = detail.material("Cloth", "445566"), detail.material("Steel", "999999", metal=1.0)
+        parts = [ball("Torso", (0, 0, 1.15), (.2, .15, .35), cloth), ball("Head", (0, 0, 1.7), (.17, .17, .2), cloth)]
+        for name, sx in (("L", 1), ("R", -1)):
+            parts.append(ball(f"Leg_{name}", (.1 * sx, 0, .45), (.08, .08, .45), cloth))
+            parts.append(ball(f"Arm_{name}", (.36 * sx, 0, 1.1), (.06, .06, .35), cloth))
+        tool = ball("Ticket_Punch", (.1, -.17, .92), (.05, .02, .09), steel)
+        arm, _, clips = auto_rig.build_rig_and_animations_in_blender(parts + [tool], category="humanoid", clips=["run"])
+        self.assertLess(auto_rig.audit_rig_deformation(arm, [tool], clips)["max_p99_edge_stretch"], 1.02)
+
+    def test_a_hood_cut_from_the_body_shell_still_meets_it(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        cloth, a = detail.material("Cloth", "445566"), np.linspace(0, 2 * np.pi, 49)
+
+        def tube(name, low, high):
+            z = np.linspace(low, high, 25)[:, None]
+            grid = np.stack((.2 * np.cos(a) + 0 * z, .15 * np.sin(a) + 0 * z, 0 * a + z), -1)
+            i = np.arange(24 * 49).reshape(24, 49)[:, :-1].ravel()
+            return detail.mesh(name, grid.reshape(-1, 3), np.vstack((np.stack((i, i + 1, i + 50), 1), np.stack((i, i + 50, i + 49), 1))), cloth)
+
+        cut = 1.66
+        parts = [tube("Body", .7, cut), tube("Hood", cut, 1.9)]
+        for name, sx in (("L", 1), ("R", -1)):
+            for part, x, z, size in ((f"Leg_{name}", .1, .4, (.08, .08, .4)), (f"Arm_{name}", .36, 1.1, (.06, .06, .35))):
+                bpy.ops.mesh.primitive_uv_sphere_add(location=(x * sx, 0, z))
+                bpy.context.object.name, bpy.context.object.scale = part, size
+                parts.append(bpy.context.object)
+        auto_rig.build_rig_and_animations_in_blender(parts, category="humanoid", clips=["idle"])
+        seam = [{tuple(np.round(v.co, 4)): {o.vertex_groups[g.group].name: g.weight for g in v.groups}
+                 for v in o.data.vertices if abs(v.co.z - cut) < 1e-4} for o in parts[:2]]
+        self.assertGreaterEqual(len(seam[0]), 48)
+        for spot, weights in seam[0].items():
+            for bone in set(weights) | set(seam[1][spot]):
+                self.assertAlmostEqual(weights.get(bone, 0), seam[1][spot].get(bone, 0), places=3)
+
+
+class Tufts(unittest.TestCase):
+    def test_locks_face_outward_and_take_their_vertex_colors(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        fur = detail.material("Fur", "aa5533", vertex_color=True)
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=.05)
+        locks = detail.tufts("Locks", bpy.context.object, fur, 60, .02, .004)
+        points = np.array([v.co for v in locks.data.vertices]).reshape(60, detail.TUFT_RINGS, detail.TUFT_SIDES, 3)
+        lock = (2 * (detail.TUFT_RINGS - 1) - 1) * detail.TUFT_SIDES
+        self.assertEqual(len(locks.data.polygons), 60 * lock)
+        middle = points.mean(axis=2)
+        outward = [face.normal.dot(face.center - Vector(middle[face.index // lock][np.argmin(
+            np.linalg.norm(middle[face.index // lock] - np.array(face.center), axis=1))])) > 0
+            for face in locks.data.polygons]
+        self.assertGreater(np.mean(outward), .95)
+        self.assertIn("Color", locks.data.color_attributes)
+
+    def test_locks_stay_on_a_part_that_was_moved(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=.05, location=(0, .4, .6))
+        ball = bpy.context.object
+        locks = detail.tufts("Locks", ball, detail.material("Fur", "aa5533", vertex_color=True), 60, .02, .004)
+        bpy.context.view_layer.update()
+        middle = np.mean([locks.matrix_world @ v.co for v in locks.data.vertices], axis=0)
+        self.assertLess(np.linalg.norm(middle - [0, .4, .6]), .03)
 
 
 if __name__ == "__main__":

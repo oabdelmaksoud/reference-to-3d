@@ -1,7 +1,7 @@
 """Run in a fresh background Blender process. See README.md."""
 import bpy as b
 import numpy as np
-import colorsys, json, sys, runpy, math, struct
+import colorsys, json, re, sys, runpy, math, struct
 from pathlib import Path
 from mathutils import Vector
 
@@ -58,6 +58,15 @@ elif source.suffix == ".glb":
     b.ops.import_scene.gltf(filepath=str(source))
 else:
     raise ValueError("Expected a trusted builder.py or a GLB")
+
+
+# Set so that a material shows about the color it was given: middle gray 119 renders near 119.
+LAMP_LEVEL = 0.5
+AMBIENT = 0.25
+
+
+def is_fibers(obj):
+    return re.search(r"(\.fibers|_WoolFibers)(\.\d+)?$", obj.name) is not None  # Blender may add .001
 
 
 def measure():
@@ -147,7 +156,13 @@ def build_white_world():
     nt.nodes.clear()
     bg = nt.nodes.new("ShaderNodeBackground")
     bg.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-    bg.inputs["Strength"].default_value = 1.0
+    # White for the camera only. If it also lit the model, every color would come out pale.
+    ray = nt.nodes.new("ShaderNodeLightPath")
+    level = nt.nodes.new("ShaderNodeMapRange")
+    level.inputs["To Min"].default_value = AMBIENT
+    level.inputs["To Max"].default_value = 1.0
+    nt.links.new(ray.outputs["Is Camera Ray"], level.inputs["Value"])
+    nt.links.new(level.outputs["Result"], bg.inputs["Strength"])
     out = nt.nodes.new("ShaderNodeOutputWorld")
     nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
     return world
@@ -197,12 +212,20 @@ after = measure()
 delta = max(abs(a - c) for k in ("low", "high") for a, c in zip(before[k], after[k]))
 images = {im.name: list(im.size) for im in b.data.images if im.source == "FILE"}
 fiber_faces = sum(len(o.data.polygons) for o in b.context.scene.objects
-                  if o.type == "MESH" and (o.name.endswith(".fibers") or o.name.endswith("_WoolFibers")))
+                  if o.type == "MESH" and is_fibers(o))
 report = dict(input_meshes=before, reopened=after, bounds_change=delta,
               images=images, texture_indices=mapped, ribbon_triangles=fiber_faces)
 (dest / "report.json").write_text(json.dumps(report, indent=2))
 if before["materials"] != after["materials"] or before["triangles"] != after["triangles"] or before["parts"] != after["parts"] or delta > .0001:
-    raise ValueError("Materials, mesh names, triangles or bounds changed. Inspect report.json")
+    changed = [f"{k}: {len(before[k])} -> {len(after[k])}, now {sorted(set(after[k]) ^ set(before[k]))}"
+               for k in ("materials", "parts") if before[k] != after[k]]
+    if before["triangles"] != after["triangles"]:
+        changed.append(f"triangles: {before['triangles']} -> {after['triangles']}")
+    if delta > .0001:
+        changed.append(f"bounds moved by {delta:.5f}")
+    hint = (" A material used both with and without vertex colors is split on import: give shaded fibers "
+            "their own material(vertex_color=True)." if before["materials"] != after["materials"] else "")
+    raise ValueError("The exported file does not match the build. " + "; ".join(changed) + "." + hint)
 
 if "fibers" in spec and fiber_faces != spec["fibers"] * 5:
     raise ValueError("Unexpected ribbon triangle count")
@@ -262,7 +285,7 @@ for xyz, power, lsize, lcol in [
 ]:
     b.ops.object.light_add(type="AREA", location=center + Vector(xyz) * size)
     lamp = b.context.object
-    lamp.data.energy = power * size ** 2
+    lamp.data.energy = LAMP_LEVEL * power * size ** 2
     lamp.data.size = lsize * size
     lamp.data.color = lcol
     aim(lamp)
@@ -323,7 +346,7 @@ if render_light_sweep:
     b.ops.object.light_add(type="AREA", location=center)
     sweep_lamp = b.context.object
     sweep_lamp.data.size = 0.85 * size
-    sweep_lamp.data.energy = 155 * size ** 2
+    sweep_lamp.data.energy = LAMP_LEVEL * 155 * size ** 2
     scene.cycles.samples = 32
     for sname, sxyz in [("sweep_left", (-2.2, -0.5, 0.8)),
                         ("sweep_center", (0.0, -2.2, 1.4)),
@@ -391,7 +414,7 @@ if render_id_map:
     for obj in b.context.scene.objects:
         if obj.type != "MESH" or obj == floor:
             continue
-        if obj.name.endswith((".fibers", "_WoolFibers")):
+        if is_fibers(obj):
             obj.hide_render = True
             continue
         for slot in obj.material_slots:

@@ -38,6 +38,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import rig_utils
+import stiff_parts
 import surface_pieces
 
 CATEGORIES = ("humanoid", "biped_ears", "quadruped", "avian", "prop")
@@ -2225,6 +2226,8 @@ def build_rig_and_animations_in_blender(
     import bpy
     from mathutils import Vector
 
+    bpy.context.view_layer.update()  # a script may just have moved or scaled the parts
+
     meshes = [o for o in mesh_objs if o.type == "MESH"]
     if not meshes:
         raise ValueError("No mesh objects provided to auto-rig.")
@@ -2284,6 +2287,7 @@ def build_rig_and_animations_in_blender(
 
     # Apply transforms cleanly and bind every mesh (including fiber layers!) to the armature
     bpy.ops.object.select_all(action="DESELECT")
+    weighted: List[Tuple[Any, Any]] = []
     for o in meshes:
         if o.parent is not None:
             o.select_set(True)
@@ -2311,6 +2315,13 @@ def build_rig_and_animations_in_blender(
                 co, tri_idx, skel, part_hint=part_hint, hold=hold, places=places)
         else:
             w = compute_capsule_skin_weights(places, skel, part_hint=part_hint, hold=hold)
+        weighted.append((o, stiff_parts.RigPart(o.name, co, w, stiff_parts.is_metal(o), _is_fiber_object(o.name))))
+
+    # A layer of a reconstructed shell must keep the weights that match its neighbours along the seam.
+    settled = stiff_parts.settle([part for o, part in weighted if o.name not in shell_layers],
+                                 skel.bone_names, skel.heads, skel.tails)
+    for o, part in weighted:
+        w = settled.get(o.name, part.weights)
         mod = rig_utils.bind_skin_weights(o, arm_obj, w, skel.bone_names, max_influences=4)
         # Dual-Quaternion skinning eliminates candy-wrapper joint collapse & preserves plush volume!
         mod.use_deform_preserve_volume = True

@@ -158,6 +158,24 @@ def material(name, rgb, folder=None, rough=.5, metal=0, sheen=0,
     return mat
 
 
+def _set_tint(mat, tint):
+    """Change the color that a material() multiplies its texture and vertex colors by."""
+    old = np.asarray(mat["expected_tint"], dtype=float)
+    value = (*[float(v) for v in tint], 1.0)
+    nodes = mat.node_tree.nodes
+    sockets = [nodes.get("Principled BSDF").inputs["Base Color"]]
+    sockets += [n.inputs[k] for n in nodes if n.bl_idname == "ShaderNodeMix" for k in (6, 7)]
+    for socket in sockets:
+        if not socket.is_linked and np.allclose(socket.default_value[:3], old, atol=1e-4):
+            socket.default_value = value
+    mat["expected_tint"] = list(value[:3])
+
+
+def _shows_vertex_color(mat):
+    return bool(mat and mat.use_nodes and any(
+        node.bl_idname == "ShaderNodeVertexColor" for node in mat.node_tree.nodes))
+
+
 def mesh(name, points, faces, mat, uv=None, vcol=None):
     """Build a triangle mesh in bulk. UVs and optional vertex colors are per vertex."""
     _require_bpy()
@@ -177,6 +195,8 @@ def mesh(name, points, faces, mat, uv=None, vcol=None):
     if uv is not None:
         tex = np.asarray(uv, dtype='f').reshape(-1, 2)
         data.uv_layers.new().data.foreach_set("uv", tex[f].ravel())
+    if vcol is None and _shows_vertex_color(mat):
+        vcol = np.ones((len(p), 4), dtype='f')  # without colors, Blender would render the part black
     if vcol is not None:
         col = np.asarray(vcol, dtype='f').reshape(-1, 4)
         attr = data.color_attributes.new(name="Color", type="FLOAT_COLOR", domain="POINT")
@@ -802,6 +822,67 @@ def fibers(obj, mat, count, length, width, seed=1803, outward_bias=0.35,
     return fuzz
 
 
+def tuft_points(roots, normals, length, width, flow=(0.0, 0.0, -1.0), lift=0.35, seed=1803):
+    """Return points (count, TUFT_RINGS, TUFT_SIDES, 3) and shades for thick locks combed along ``flow``.
+
+    Each lock leaves its root, lies down along the surface in the direction of ``flow`` and ends in a
+    point. ``lift`` is how far its middle stands off the surface, as a share of its length.
+    """
+    root, normal = np.asarray(roots, dtype=float), unit(np.asarray(normals, dtype=float))
+    rng, count = np.random.default_rng(seed), len(root)
+    along = np.asarray(flow, dtype=float) + rng.normal(0, 0.22 * np.linalg.norm(flow), (count, 3))
+    along = along - (along * normal).sum(axis=1, keepdims=True) * normal
+    along = unit(along)
+    side = np.cross(normal, along)
+    size = length * rng.uniform(0.65, 1.25, count)
+    sway = rng.uniform(-0.22, 0.22, count)
+    t = np.linspace(0.0, 1.0, TUFT_RINGS)
+    path = (root[:, None]
+            + (size[:, None] * t)[..., None] * along[:, None]
+            + (size[:, None] * lift * (t - 0.75 * t * t) - 0.3 * width)[..., None] * normal[:, None]
+            + (size[:, None] * sway[:, None] * t * t)[..., None] * side[:, None])
+    thick = width * rng.uniform(0.75, 1.2, count)[:, None] * (0.55 + 0.9 * t) * np.sqrt(np.clip(1.0 - t ** 2.5, 0, 1))
+    a = np.arange(TUFT_SIDES) * TAU / TUFT_SIDES
+    ring = (np.cos(a)[:, None] * side[:, None, None] + 0.6 * np.sin(a)[:, None] * normal[:, None, None])
+    shade = (0.62 + 0.38 * t ** 0.6)[None, :] * rng.uniform(0.86, 1.0, count)[:, None]
+    shade = np.repeat(shade[..., None], TUFT_SIDES, axis=2) * (0.86 + 0.14 * np.sin(a))
+    return path[:, :, None] + thick[..., None, None] * ring, shade
+
+
+def tufts(name, obj, mat, count, length, width, flow=(0.0, 0.0, -1.0), lift=0.35, seed=1803):
+    """Cover a part with thick combed locks: a fluffy tail, a mane, a shaggy ruff.
+
+    ``length`` and ``width`` are in the part's units, ``flow`` is the way the locks are combed. The locks
+    are one ordinary part, so they can be painted from a reference and can grow fibers() of their own.
+    """
+    _require_bpy()
+    if count <= 0:
+        raise ValueError("tufts() needs a count above zero")
+    data = obj.data
+    data.calc_loop_triangles()
+    p, f = np.empty((len(data.vertices), 3)), np.empty((len(data.loop_triangles), 3), dtype=np.int32)
+    data.vertices.foreach_get("co", p.ravel())
+    data.loop_triangles.foreach_get("vertices", f.ravel())
+    cross = np.cross(p[f[:, 1]] - p[f[:, 0]], p[f[:, 2]] - p[f[:, 0]])
+    area = np.linalg.norm(cross, axis=1)
+    rng = np.random.default_rng(seed)
+    ids = rng.choice(len(f), count, p=area / area.sum())
+    roots = (p[f[ids]] * rng.dirichlet([1, 1, 1], count)[..., None]).sum(axis=1)
+    normals = _vertex_normals(p, f)[f[ids]].mean(axis=1)
+    points, shade = tuft_points(roots, normals, length, width, flow, lift, seed)
+    ring, turn = np.meshgrid(np.arange(TUFT_RINGS - 1), np.arange(TUFT_SIDES), indexing="ij")
+    here, after = ring * TUFT_SIDES + turn, ring * TUFT_SIDES + (turn + 1) % TUFT_SIDES
+    first = np.stack((here, after, after + TUFT_SIDES), -1)
+    second = np.stack((here, after + TUFT_SIDES, here + TUFT_SIDES), -1)[:-1]  # the last ring is a single point
+    faces = np.vstack((first.reshape(-1, 3), second.reshape(-1, 3)))
+    colors = np.ones((count, TUFT_RINGS * TUFT_SIDES, 4), dtype=np.float32)
+    colors[..., :3] = shade.reshape(count, -1, 1)
+    offsets = np.arange(count)[:, None, None] * TUFT_RINGS * TUFT_SIDES
+    locks = mesh(name, points.reshape(-1, 3), (offsets + faces).reshape(-1, 3), mat, vcol=colors.reshape(-1, 4))
+    locks.parent = obj
+    return locks
+
+
 def _vertex_normals(points, faces):
     """Compute smooth area-weighted per-vertex normals in pure NumPy."""
     p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
@@ -861,6 +942,181 @@ def knit_displace(points, faces, uv, rows=28, cols=44, depth=0.0028):
     rib = 0.5 + 0.5 * np.cos(u_ang)
     relief = (0.65 * (course * rib) + 0.35 * rib - 0.42) * float(depth)
     return (p + nrm * relief[:, None]).astype(np.float32)
+
+
+def weave_displace(points, faces, uv, cols=40, rows=40, depth=0.0015):
+    """Displace a subdivided mesh along its normals with a plain weave: threads passing over and under.
+
+    ``cols`` warp threads run along v and ``rows`` weft threads along u, per unit of ``uv``. The mesh
+    needs about four points per thread. Burlap, linen and canvas read as cloth only with this relief.
+    """
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    nrm = _vertex_normals(p, faces)
+    tex = np.asarray(uv, dtype=np.float64).reshape(-1, 2)
+    a, b = np.pi * float(cols) * tex[:, 0], np.pi * float(rows) * tex[:, 1]
+    column = np.where(np.floor(a / np.pi) % 2 == 0, 1.0, -1.0)
+    row = np.where(np.floor(b / np.pi) % 2 == 0, 1.0, -1.0)
+    # In every second cell the warp thread is on top, in the others the weft: a checkerboard of ridges
+    # that run along v and along u.
+    warp = np.abs(np.sin(a)) * (0.5 + 0.5 * column * np.sin(b))
+    weft = np.abs(np.sin(b)) * (0.5 - 0.5 * row * np.sin(a))
+    relief = (2.0 * np.maximum(warp, weft) - 1.0) * float(depth)
+    return (p + nrm * relief[:, None]).astype(np.float32)
+
+
+def stitch_displace(points, faces, uv, cols=30, rows=30, depth=0.0018):
+    """Displace a subdivided mesh along its normals with rows of knitted V stitches.
+
+    Each of the ``cols`` columns is a pair of slanted, overlapping yarn legs, repeated ``rows`` times per
+    unit of ``uv``. knit_displace() gives soft ribs instead.
+    """
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    nrm = _vertex_normals(p, faces)
+    tex = np.asarray(uv, dtype=np.float64).reshape(-1, 2)
+    side = np.abs(2.0 * ((tex[:, 0] * float(cols)) % 1.0) - 1.0)  # 0 in the middle of a V, 1 between columns
+    leg = np.sin(np.pi * np.clip(side, 0.0, 1.0)) ** 0.7
+    along = (tex[:, 1] * float(rows) - 0.75 * side) % 1.0          # the legs rise away from the middle
+    plump = np.sin(np.pi * along) ** 0.6
+    relief = (2.0 * leg * (0.35 + 0.65 * plump) - 1.0) * float(depth)
+    return (p + nrm * relief[:, None]).astype(np.float32)
+
+
+def wear_colors(points, faces, seed=1803, cavity=0.35, mottle=0.15, freq=45.0):
+    """Return per-vertex RGBA shading that makes cloth look used: dark valleys, pale ridges, uneven dye.
+
+    Multiply it into the base color (``material(vertex_color=True)``); it is neutral gray, so the part
+    stays tintable. ``cavity`` is the share of darkening in creases and between threads, ``mottle`` the
+    share of slow blotchy variation at ``freq`` waves per metre.
+    """
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    nrm = _vertex_normals(p, f)
+    total, count, reach = np.zeros_like(p), np.zeros(len(p)), np.zeros(len(p))
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        for a, b in ((f[:, i], f[:, j]), (f[:, j], f[:, i])):
+            np.add.at(total, a, p[b])
+            np.add.at(count, a, 1.0)
+            np.add.at(reach, a, np.linalg.norm(p[b] - p[a], axis=1))
+    count = np.maximum(count, 1.0)
+    # How far a point stands above the average of its neighbours, in edge lengths: ridge or valley.
+    height = np.sum((p - total / count[:, None]) * nrm, axis=1) / np.maximum(reach / count, 1e-12)
+    scale = float(np.percentile(np.abs(height), 95))
+    height = np.clip(height / scale, -1.0, 1.0) if scale > 1e-6 else np.zeros(len(p))
+    rng = np.random.default_rng(int(seed))
+    blotch, amp, f_cur = np.zeros(len(p)), 1.0, float(freq)
+    for _ in range(3):
+        dirs = rng.normal(size=(4, 3))
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        blotch += amp * np.mean(np.sin((p @ dirs.T) * f_cur + rng.uniform(0.0, TAU, size=4)[None, :]), axis=1)
+        amp *= 0.5
+        f_cur *= 2.3
+    shade = (1.0 - 0.5 * cavity - 0.5 * mottle) + 0.5 * cavity * height + 0.5 * mottle * np.clip(blotch, -1.0, 1.0)
+    out = np.ones((len(p), 4), dtype=np.float32)
+    out[:, :3] = np.clip(shade, 0.0, 1.0)[:, None]
+    return out
+
+
+def yarn(path, radius, plies=3, turns=8.0, sides=18, cap=True):
+    """Return a patch for a strand of plied yarn: a rope whose grooves wind ``turns`` times along it.
+
+    Hair, cords and tassels made of smooth tubes read as wire; plies read as spun wool.
+    """
+    if plies < 2:
+        raise ValueError("Yarn needs at least two plies")
+    points, faces, uv = sweep(path, radius, sides, cap=cap)
+    path = np.asarray(path, float)
+    cols, rings = sides + 1, len(path)
+    along = np.r_[0, np.linalg.norm(np.diff(path, axis=0), axis=1).cumsum()]
+    along = along / max(along[-1], 1e-12)
+    around = np.linspace(0, TAU, cols)
+    groove = 0.86 + 0.14 * np.cos(plies * around[None, :] - TAU * float(turns) * along[:, None])
+    ring_points = points[:rings * cols].reshape(rings, cols, 3)
+    centers = path[:, None, :]
+    points[:rings * cols] = (centers + (ring_points - centers) * groove[..., None]).reshape(-1, 3)
+    return points, faces, uv
+
+
+# What makes each soft material read as itself, at real size in metres. ``pitch`` is the distance between
+# threads or stitches and ``depth`` their relief; ``grain`` is fine surface noise (height, waves per metre);
+# ``wrinkle`` is slow creasing (height, waves per metre); ``cavity`` and ``mottle`` feed wear_colors();
+# ``fuzz`` is loose fibers per square metre and their length.
+SOFT_FINISHES = {
+    "burlap": dict(relief="weave", pitch=0.0024, depth=0.00055, wrinkle=(0.0012, 22.0), cavity=0.60, mottle=0.18,
+                   fuzz=(6.0e4, 0.0020)),
+    # Linen threads are too fine to model: its weave belongs in the normal map, its slubs and creases here.
+    "linen": dict(relief="grain", grain=(0.00028, 700.0), wrinkle=(0.0022, 26.0), cavity=0.50, mottle=0.35,
+                  fuzz=(4.0e4, 0.0014)),
+    "knit": dict(relief="knit", pitch=0.0050, depth=0.0011, wrinkle=(0.0015, 20.0), cavity=0.60, mottle=0.15,
+                 fuzz=(1.2e5, 0.0030)),
+    "felt": dict(relief="grain", grain=(0.00040, 900.0), wrinkle=(0.0024, 18.0), cavity=0.45, mottle=0.35,
+                 fuzz=(6.0e5, 0.0026)),
+    "leather": dict(relief="grain", grain=(0.00020, 1400.0), wrinkle=(0.0016, 30.0), cavity=0.55, mottle=0.40,
+                    fuzz=(0.0, 0.0)),
+    "wool": dict(relief="grain", grain=(0.00040, 1100.0), wrinkle=(0.0012, 30.0), cavity=0.50, mottle=0.30,
+                 fuzz=(6.0e5, 0.0034)),
+}
+POINTS_PER_THREAD = 3.0
+TUFT_RINGS, TUFT_SIDES = 9, 7  # points along and around one lock of tufts()
+SAME_POINT = 1e-5  # metres at scale 1; closer points belong to one spot of the surface
+
+
+def _metres_per_uv(points, faces, uv):
+    """Return how many metres one unit of u and of v covers on the surface (area-weighted medians)."""
+    p, tex = np.asarray(points, dtype=np.float64), np.asarray(uv, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    e1, e2 = p[f[:, 1]] - p[f[:, 0]], p[f[:, 2]] - p[f[:, 0]]
+    d1, d2 = tex[f[:, 1]] - tex[f[:, 0]], tex[f[:, 2]] - tex[f[:, 0]]
+    det = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    ok = np.abs(det) > 1e-14
+    if not ok.any():
+        raise ValueError("The mesh has no usable UV map")
+    along_u = (e1[ok] * d2[ok, 1:2] - e2[ok] * d1[ok, 1:2]) / det[ok, None]
+    along_v = (e2[ok] * d1[ok, 0:1] - e1[ok] * d2[ok, 0:1]) / det[ok, None]
+    return float(np.median(np.linalg.norm(along_u, axis=1))), float(np.median(np.linalg.norm(along_v, axis=1)))
+
+
+def finish_points(points, faces, uv, kind, seed=1803, scale=1.0):
+    """Give a smooth soft surface the relief and wear of ``kind``: one of :data:`SOFT_FINISHES`.
+
+    Returns the moved points, the wear_colors() to multiply into the base color, and a report. Sizes
+    are in metres at real size; pass ``scale`` for a character built larger or smaller than life. The
+    thread count follows the surface's size, not its UV repeat.
+    """
+    if kind not in SOFT_FINISHES:
+        raise ValueError(f"Unknown finish {kind!r}: use one of {sorted(SOFT_FINISHES)}")
+    spec = SOFT_FINISHES[kind]
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    f = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    start = p
+    report = dict(kind=kind, relief=spec["relief"])
+    strength, freq = spec["wrinkle"]
+    if strength:
+        p = organic_displace(p, f, strength=strength * scale, freq=freq / scale, seed=seed).astype(np.float64)
+    if spec["relief"] in ("weave", "knit"):
+        pitch = spec["pitch"] * scale
+        edge = float(np.median(np.linalg.norm(p[f[:, 1]] - p[f[:, 0]], axis=1)))
+        if edge * POINTS_PER_THREAD > pitch:
+            raise ValueError(
+                f"{kind} relief needs points no more than {1000 * pitch / POINTS_PER_THREAD:.2f} mm apart; "
+                f"this mesh has them {1000 * edge:.2f} mm apart. Build it with more divisions.")
+        metres_u, metres_v = _metres_per_uv(p, f, uv)
+        cols, rows = max(1, round(metres_u / pitch)), max(1, round(metres_v / pitch))
+        displace = weave_displace if spec["relief"] == "weave" else stitch_displace
+        p = displace(p, f, uv, cols=cols, rows=rows, depth=spec["depth"] * scale).astype(np.float64)
+        report.update(thread_pitch_m=pitch, threads_per_uv=(cols, rows))
+    else:
+        height, waves = spec["grain"]
+        p = organic_displace(p, f, strength=height * scale, freq=waves / scale, seed=seed + 1).astype(np.float64)
+    colors = wear_colors(p, f, seed=seed, cavity=spec["cavity"], mottle=spec["mottle"], freq=45.0 / scale)
+    # Where the two edges of a tube meet, each got its own relief. Bring them together or a slit opens.
+    _, group = np.unique(np.round(start / (SAME_POINT * scale)).astype(np.int64), axis=0, return_inverse=True)
+    group = group.ravel()
+    count = np.bincount(group)
+    if len(count) < len(p):
+        p = np.stack([np.bincount(group, p[:, k]) / count for k in range(3)], axis=1)[group]
+        shade = (np.bincount(group, colors[:, 0]) / count)[group]
+        colors[:, :3] = shade[:, None].astype(np.float32)
+    return p.astype(np.float32), colors, report
 
 
 def _running_stitch_patches(path, normal_hint=(0, -1, 0), pitch=0.009, dash_ratio=0.58,
@@ -989,3 +1245,110 @@ def displace_knit(obj, rows=28, cols=44, depth=0.0028):
     data.vertices.foreach_set("co", new_p.ravel())
     data.update()
     return obj
+
+
+def soft_finish(obj, kind, fiber_mat=None, seed=1803, scale=1.0, fuzz=1.0):
+    """Turn a smooth soft part into ``kind`` in place: relief, creases, wear shading and loose fibers.
+
+    ``kind`` is one of :data:`SOFT_FINISHES`. The part's material must come from
+    ``material(vertex_color=True)`` so the wear shading shows. Fibers are added as ``<part>.fibers``
+    when ``fiber_mat`` is given; ``fuzz`` scales how many. Returns a report of what was done.
+
+    Wear only darkens, so the material is raised once to keep the part at the color it was given. Give
+    parts without a finish a material of their own, or they come out too pale.
+    """
+    _require_bpy()
+    data = obj.data
+    if not data.uv_layers.active:
+        raise ValueError("soft_finish requires an active UV layer on " + obj.name)
+    if not any(_shows_vertex_color(slot.material) for slot in obj.material_slots):
+        raise ValueError(obj.name + " would not show its wear: create its material with vertex_color=True")
+    data.calc_loop_triangles()
+    p = np.empty((len(data.vertices), 3), dtype='f')
+    data.vertices.foreach_get("co", p.ravel())
+    f = np.empty((len(data.loop_triangles), 3), dtype='i')
+    data.loop_triangles.foreach_get("vertices", f.ravel())
+    loop_vertex = np.empty(len(data.loops), dtype='i')
+    data.loops.foreach_get("vertex_index", loop_vertex)
+    loop_uv = np.empty((len(data.loops), 2), dtype='f')
+    data.uv_layers.active.data.foreach_get("uv", loop_uv.ravel())
+    uv = np.zeros((len(p), 2), dtype='f')
+    uv[loop_vertex] = loop_uv
+    new_p, colors, report = finish_points(p, f, uv, kind, seed=seed, scale=scale)
+    data.vertices.foreach_set("co", new_p.ravel())
+    spec = SOFT_FINISHES[kind]
+    raise_by = 1.0 / (1.0 - 0.5 * spec["cavity"] - 0.5 * spec["mottle"])
+    for slot in obj.material_slots:
+        mat = slot.material
+        if not _shows_vertex_color(mat) or "expected_tint" not in mat:
+            continue
+        if "given_tint" not in mat:
+            mat["given_tint"] = list(mat["expected_tint"])
+            _set_tint(mat, np.minimum(np.asarray(mat["given_tint"]) * raise_by, 1.0))
+        # Near white, or with another finish on the same material, the tint cannot do it all: lighten the wear.
+        missing = np.asarray(mat["given_tint"]) * raise_by / np.maximum(np.asarray(mat["expected_tint"]), 1e-6)
+        if mat == obj.active_material:
+            colors[:, :3] = np.clip(colors[:, :3] * missing, 0.0, 1.0)
+    attr = data.color_attributes.get("Color")
+    if attr is not None and attr.domain != "POINT":
+        data.color_attributes.remove(attr)
+        attr = None
+    attr = attr or data.color_attributes.new(name="Color", type="FLOAT_COLOR", domain="POINT")
+    attr.data.foreach_set("color", colors.ravel())
+    data.update()
+    density, length = SOFT_FINISHES[kind]["fuzz"]
+    a, b, c = new_p[f[:, 0]], new_p[f[:, 1]], new_p[f[:, 2]]
+    area = 0.5 * float(np.linalg.norm(np.cross(b - a, c - a), axis=1).sum())
+    count = int(density * fuzz * area / (scale * scale)) if fiber_mat is not None else 0
+    if count:
+        if kind == "felt":
+            felt_fuzz(obj, fiber_mat, count, length=length * scale, width=0.00022 * scale, seed=seed)
+        else:
+            fibers(obj, fiber_mat, count, length * scale, 0.0002 * scale, seed=seed)
+    report.update(fibers=count, area_m2=area)
+    return report
+
+
+MAX_SURFACE_POINTS = 1_500_000
+
+
+def _faces_inward(grid):
+    """Return whether a grid of points, shaped (nv, nu, 3), has its front on the inside of its own curve.
+
+    Relief, fibers and paint all go on the front, so an inside-out part would come out bare.
+    """
+    p = np.asarray(grid, dtype=float)
+    area = np.cross(p[:-1, 1:] - p[:-1, :-1], p[1:, :-1] - p[:-1, :-1])
+    middle = (p[:-1, :-1] + p[1:, 1:]) / 2
+    outward = (area * (middle - middle.reshape(-1, 3).mean(axis=0))).sum(axis=-1)
+    return float(outward.sum()) < -1e-3 * float(np.abs(outward).sum())
+
+
+def soft_surface(name, fn, mat, kind, fiber_mat=None, repeat=(1, 1), seed=1803, scale=1.0, fuzz=1.0, flip=None):
+    """Build a parametric patch as soft material ``kind``, dense enough for its threads to show.
+
+    Like surface() followed by soft_finish(), with the divisions chosen from the part's real size. A
+    closed tube or ball that ``fn`` describes inside out is turned, so its finish ends up on the outside.
+    An open patch keeps the front it has, since either side may be meant: ``flip=True`` turns it.
+    """
+    _require_bpy()
+    if kind not in SOFT_FINISHES:
+        raise ValueError(f"Unknown finish {kind!r}: use one of {sorted(SOFT_FINISHES)}")
+    spec = SOFT_FINISHES[kind]
+    spacing = scale * (spec["pitch"] / (POINTS_PER_THREAD + 1.0) if "pitch" in spec else 2.0 / spec["grain"][1])
+    u, v = np.meshgrid(np.linspace(0, 1, 97), np.linspace(0, 1, 97))
+    p = np.asarray(fn(u, v), dtype=float)
+    across = np.linalg.norm(np.diff(p, axis=1), axis=2).sum(axis=1).max()
+    along = np.linalg.norm(np.diff(p, axis=0), axis=2).sum(axis=0).max()
+    nu, nv = max(8, int(np.ceil(across / spacing))), max(8, int(np.ceil(along / spacing)))
+    if (nu + 1) * (nv + 1) > MAX_SURFACE_POINTS:
+        raise ValueError(f"{name} would need {(nu + 1) * (nv + 1):,} points as {kind}: split it into parts, "
+                         "or pass a larger scale if it was built larger than life.")
+    if flip is None:
+        wraps = np.allclose(p[:, 0], p[:, -1], atol=1e-6 * max(across, along))
+        flip = wraps and _faces_inward(p)
+    if flip:
+        shape = fn
+        fn = lambda u, v: shape(1.0 - u, v)  # noqa: E731  (the same shape, wound the other way round)
+    obj = surface(name, fn, mat, nu, nv, repeat)
+    return obj, soft_finish(obj, kind, fiber_mat=fiber_mat, seed=seed, scale=scale, fuzz=fuzz)

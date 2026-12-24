@@ -291,6 +291,318 @@ class DetailTests(unittest.TestCase):
                 self.assertTrue(any("smooth_not_measured" in w for w in view["warnings"]), view["warnings"])
                 self.assertNotIn("Smooth area", result.stderr)
 
+    def test_weave_relief_wear_colors_and_yarn_break_up_a_plain_surface(self):
+        u, v = np.meshgrid(np.linspace(0, 1, 161), np.linspace(0, 1, 81))
+        flat = np.stack((0.2 * u, 0.1 * v, np.zeros_like(u)), -1)
+        p, f, uv = detail.grid(flat)
+
+        woven = detail.weave_displace(p, f, uv, cols=20, rows=10, depth=0.002)
+        self.assertEqual(woven.shape, p.shape)
+        np.testing.assert_allclose(woven[:, :2], p[:, :2], atol=1e-7)  # moves along the normal only
+        height = woven[:, 2].reshape(81, 161)
+        self.assertGreater(height.max() - height.min(), 0.0015)
+        self.assertLessEqual(np.abs(height).max(), 0.002 + 1e-6)
+        # Neighbouring cells show the warp and the weft on top in turn: the ridge along v, then along u.
+        for cell in range(6):
+            x = 4 + 8 * cell
+            across_u = height[4, x] - height[4, x + 3]
+            across_v = height[4, x] - height[7, x]
+            self.assertGreater(across_u if cell % 2 == 0 else across_v, across_v if cell % 2 == 0 else across_u)
+
+        knitted = detail.stitch_displace(p, f, uv, cols=10, rows=10, depth=0.002)
+        rows = knitted[:, 2].reshape(81, 161)
+        self.assertLessEqual(np.abs(rows).max(), 0.002 + 1e-6)
+        np.testing.assert_allclose(rows[:, :80], rows[:, 80:160], atol=1e-6)  # columns repeat
+        np.testing.assert_allclose(rows[:, 1:8], rows[:, 15:8:-1], atol=1e-6)  # each V is symmetric
+        self.assertGreater(abs(int(rows[:8, 3].argmax()) - int(rows[:8, 6].argmax())), 0)  # its legs slant
+
+        colors = detail.wear_colors(woven, f, seed=3, cavity=0.4, mottle=0.2)
+        self.assertEqual(colors.shape, (len(p), 4))
+        self.assertTrue(np.isfinite(colors).all())
+        self.assertGreaterEqual(colors[:, :3].min(), 0.0)
+        self.assertLessEqual(colors[:, :3].max(), 1.0)
+        np.testing.assert_allclose(colors[:, 3], 1.0)
+        shade = colors[:, 0]
+        inner = np.zeros((81, 161), dtype=bool)
+        inner[2:-2, 2:-2] = True
+        high = (woven[:, 2] > 0.0008) & inner.ravel()
+        low = (woven[:, 2] < -0.0008) & inner.ravel()
+        self.assertGreater(shade[high].mean(), shade[low].mean() + 0.05)  # valleys are darker than ridges
+        np.testing.assert_allclose(detail.wear_colors(woven, f, seed=3), detail.wear_colors(woven, f, seed=3))
+        plain = detail.wear_colors(p, f, seed=3, cavity=0.4, mottle=0.0)
+        self.assertLess(np.ptp(plain[inner.ravel(), 0]), 1e-6)  # a flat sheet has no valleys
+
+        path = np.stack((np.linspace(0, 0.1, 60), np.zeros(60), np.zeros(60)), -1)
+        yp, yf, yuv = detail.yarn(path, 0.003, plies=3, turns=6, sides=18)
+        self.assertEqual(len(yuv), len(yp))
+        self.assertTrue(yf.min() >= 0 and yf.max() < len(yp))
+        radius = np.hypot(yp[:, 1], yp[:, 2])[: 60 * 19].reshape(60, 19)
+        self.assertLess(radius.max(), 0.003 * 1.001)
+        self.assertGreater(np.ptp(radius[30]), 0.0005)  # plies make grooves around the strand
+        lobes = np.argmax(radius[:, :-1], axis=1)
+        self.assertGreater(len(set(lobes.tolist())), 4)  # and the grooves wind along it
+        with self.assertRaises(ValueError):
+            detail.yarn(path, 0.003, plies=1)
+
+    def test_soft_finish_sizes_relief_in_metres_whatever_the_uv_scale(self):
+        def sheet(repeat):
+            u, v = np.meshgrid(np.linspace(0, 1, 241), np.linspace(0, 1, 121))
+            return detail.grid(np.stack((0.12 * u, 0.06 * v, np.zeros_like(u)), -1), repeat)
+
+        for repeat in ((1, 1), (3, 1.6)):
+            p, f, uv = sheet(repeat)
+            finished, colors, report = detail.finish_points(p, f, uv, "burlap", seed=5)
+            self.assertEqual(finished.shape, p.shape)
+            self.assertEqual(colors.shape, (len(p), 4))
+            pitch = detail.SOFT_FINISHES["burlap"]["pitch"]
+            self.assertAlmostEqual(report["thread_pitch_m"], pitch)
+            # 0.12 m by 0.06 m of burlap carries the same number of threads whatever the UV repeat.
+            for size, cells, times in zip((0.12, 0.06), report["threads_per_uv"], repeat):
+                self.assertLess(abs(cells * times - size / pitch), 0.5 * times + 1e-6)
+
+        p, f, uv = sheet((1, 1))
+        _, _, doubled = detail.finish_points(p * 2.0, f, uv, "burlap", seed=5, scale=2.0)
+        self.assertAlmostEqual(doubled["thread_pitch_m"], 2.0 * detail.SOFT_FINISHES["burlap"]["pitch"])
+        for kind in detail.SOFT_FINISHES:
+            finished, colors, report = detail.finish_points(p, f, uv, kind, seed=5)
+            self.assertTrue(np.isfinite(finished).all() and np.isfinite(colors).all(), kind)
+            self.assertGreater(np.abs(finished - p).max(), 1e-5, kind)
+            self.assertGreater(np.ptp(colors[:, 0]), 0.05, kind)
+        with self.assertRaisesRegex(ValueError, "mm apart"):
+            u, v = np.meshgrid(np.linspace(0, 1, 13), np.linspace(0, 1, 7))
+            detail.finish_points(*detail.grid(np.stack((0.12 * u, 0.06 * v, np.zeros_like(u)), -1)), "burlap")
+        with self.assertRaisesRegex(ValueError, "Unknown finish"):
+            detail.finish_points(p, f, uv, "chainmail")
+
+    def _painted_ball_views(self, turn):
+        """Eight orthographic views of a ball: blotchy red all round, with a green patch on its +X side."""
+        import reference_paint
+        size, r = 200, 80
+        y, x = np.mgrid[0:size, 0:size]
+        right, up = (x - 100) / r, (100 - y) / r
+        inside = right ** 2 + up ** 2 < 1
+        toward = np.sqrt(np.clip(1 - right ** 2 - up ** 2, 0, 1))
+        views = []
+        for k in range(8):
+            across, out = reference_paint.view_axes(turn * k * 45.0)
+            world = right[..., None] * across + toward[..., None] * out + up[..., None] * np.array([0, 0, 1.0])
+            img = np.full((size, size, 3), 0.95)
+            red = np.array([0.6, 0.12, 0.10]) * (1 + 0.3 * np.sign(np.sin(9 * world[..., 2])))[..., None]
+            img[inside] = red[inside]
+            img[inside & (world[..., 0] > 0.9)] = (0.1, 0.5, 0.2)
+            views.append(img)
+        return views
+
+    def test_reference_paint_puts_the_picture_on_the_right_side_of_the_model(self):
+        import reference_paint
+        rng = np.random.default_rng(2)
+        ball = rng.normal(size=(6000, 3))
+        ball /= np.linalg.norm(ball, axis=1, keepdims=True)
+        on_patch = ball[:, 0] > 0.9
+        red = reference_paint.Part("ball", ball, ball, (0.6, 0.12, 0.10))
+        patch = reference_paint.Part("patch", ball[on_patch], ball[on_patch], (0.1, 0.5, 0.2))
+        for turn in (1, -1):  # sheets turn either way; the painter has to find out
+            views = self._painted_ball_views(turn)
+            result = reference_paint.paint_parts([red, patch], views, occluder=ball)
+            self.assertEqual(result.turn, turn)
+            colors = result.colors["ball"]
+            self.assertTrue(np.isfinite(colors).all())
+            bright = np.sin(9 * ball[:, 2]) > 0.4
+            dull = np.sin(9 * ball[:, 2]) < -0.4
+            self.assertGreater(colors[bright, 0].mean(), 1.4 * colors[dull, 0].mean())  # its blotches arrive
+            # The green patch is no red cloth: it belongs to the other part, so it is filled in, not copied.
+            self.assertLess((colors[:, 1] > colors[:, 0]).mean(), 0.01)
+            self.assertGreater(result.coverage["ball"], 0.6)
+            self.assertGreater(result.colors["patch"][:, 1].min(), result.colors["patch"][:, 0].max())
+            # One color all round looks the same either way, so there is nothing to tell the turn by.
+            with self.assertRaisesRegex(ValueError, "which way the views turn"):
+                reference_paint.paint_parts([red], views, occluder=ball)
+            self.assertEqual(reference_paint.paint_parts([red], views, occluder=ball, turn=turn).turn, turn)
+
+    def test_reference_paint_ignores_what_another_part_hides(self):
+        import reference_paint
+        u, v = np.meshgrid(np.linspace(-1, 1, 80), np.linspace(-1, 1, 80))
+        front = np.stack((u, np.full_like(u, -0.2), v), -1).reshape(-1, 3)
+        back = front + [0, 0.4, 0]
+        normals = np.tile([0.0, -1.0, 0.0], (len(front), 1))
+        image = np.full((120, 120, 3), 0.95)
+        image[10:110, 10:110] = (0.5, 0.2, 0.2)
+        parts = [reference_paint.Part("front", front, normals, (0.5, 0.2, 0.2)),
+                 reference_paint.Part("back", back, normals, (0.5, 0.2, 0.2))]
+        result = reference_paint.paint_parts(parts, [image], occluder=np.vstack((front, back)))
+        self.assertGreater(result.coverage["front"], 0.9)
+        self.assertLess(result.coverage["back"], 0.1)
+        np.testing.assert_allclose(result.colors["back"].mean(0), reference_paint.srgb_to_linear((0.5, 0.2, 0.2)), atol=0.02)
+
+    def test_reference_paint_uses_a_part_that_has_the_color_of_the_backdrop(self):
+        import reference_paint
+        ball = np.random.default_rng(3).normal(size=(9000, 3))
+        ball /= np.linalg.norm(ball, axis=1, keepdims=True)
+        y, x = np.mgrid[0:240, 0:240]
+        across, up = (x - 119.5) / 100, (119.5 - y) / 100
+        image = np.full((240, 240, 3), (0.76, 0.62, 0.44))
+        inside = across ** 2 + up ** 2 < 1
+        image[inside] = (0.45, 0.16, 0.08)
+        # The lower part is open to the backdrop and nearly its color: no outline closes around it.
+        image[inside & (up < -0.2)] = (0.80, 0.68, 0.52)
+        image[inside & (up < -0.9)] = (0.45, 0.16, 0.08)
+        low = ball[:, 2] < -0.25
+        cream = reference_paint.Part("cream", ball[low], ball[low], (0.80, 0.68, 0.52))
+        result = reference_paint.paint_parts([cream], [image], occluder=ball)
+        facing = ball[low, 1] < -0.4
+        self.assertGreater(facing.mean() * 0.8, 0.1)
+        self.assertGreater(result.coverage["cream"], 0.7 * facing.mean())
+
+    def test_metal_hats_and_tails_keep_their_shape_when_rigged(self):
+        import stiff_parts
+        bones = ("hips", "head", "ear_L", "thigh_L", "tail")
+        heads = np.array([[0, 0, .4], [0, 0, .7], [.1, 0, .9], [.1, 0, .4], [0, .1, .4]])
+        tails = np.array([[0, 0, .7], [0, 0, 1], [.1, 0, 1], [.1, 0, 0], [0, .15, .2]])
+        rng = np.random.default_rng(1)
+
+        def part(name, low, high, weights, **kind):
+            points = rng.uniform(low, high, (400, 3))
+            return stiff_parts.RigPart(name, points, np.tile(np.asarray(weights, float), (400, 1)), **kind)
+
+        bent = rng.dirichlet(np.ones(5), 400)
+        coat = part("Coat", (-.2, -.1, .3), (.2, .1, .6), (.9, 0, 0, .1, 0))
+        body = part("Body", (-.1, -.1, 0), (.1, .1, .3), (0, 0, 0, 1, 0))
+        tool = part("Punch_Plate", (.1, -.13, .35), (.16, -.105, .45), (.2, 0, 0, .8, 0), is_metal=True)._replace(weights=bent)
+        holes = part("Punch_Holes", (.11, -.131, .37), (.15, -.12, .43), (0, 0, 0, 1, 0))
+        sword = part("Blade_Arm", (-.3, -.1, .2), (-.25, -.05, .7), (1, 0, 0, 0, 0), is_metal=True)._replace(weights=bent)
+        hat = part("Hat_Crown", (-.1, -.1, .85), (.1, .1, 1), (0, .6, .4, 0, 0))
+        badge = part("Badge", (-.02, -.12, .9), (.02, -.101, .94), (1, 0, 0, 0, 0), is_metal=True)
+        toe = part("Boot_Toe_Cap", (0, -.1, 0), (.1, 0, .05), (0, 0, 0, 1, 0))
+        tail = part("Tail_Tip", (-.05, .1, .1), (.05, .2, .4), (.1, 0, 0, .5, .4))
+        braid = part("Ponytail", (-.05, .1, .6), (.05, .2, .9), (0, .5, .5, 0, 0))
+        got = stiff_parts.settle([coat, body, tool, holes, sword, hat, badge, toe, tail, braid], bones, heads, tails)
+        for name in ("Punch_Plate", "Punch_Holes"):  # one stiff piece that hangs on the coat
+            np.testing.assert_allclose(got[name], np.tile([.9, 0, 0, .1, 0], (400, 1)), atol=1e-6)
+        np.testing.assert_allclose(got["Hat_Crown"], np.tile([0, 1, 0, 0, 0], (400, 1)))
+        np.testing.assert_allclose(got["Badge"], np.tile([0, 1, 0, 0, 0], (400, 1)))  # sits on the hat
+        np.testing.assert_allclose(got["Tail_Tip"], np.tile([.1, 0, 0, 0, .9], (400, 1)), atol=1e-6)
+        for name in ("Coat", "Body", "Blade_Arm", "Boot_Toe_Cap", "Ponytail"):
+            self.assertNotIn(name, got)
+        self.assertEqual(stiff_parts.settle([], bones, heads, tails), {})
+
+    def test_stiff_parts_leave_limbs_hoods_and_hair_alone(self):
+        import stiff_parts
+        bones = ("hips", "neck", "head", "shin_L", "foot_L", "ear_L", "tail_01", "tail_02")
+        heads = np.array([[0, 0, .4], [0, 0, .7], [0, 0, .75], [.1, 0, .25], [.1, 0, .05], [.1, 0, .9], [0, .1, .4], [0, .2, .3]])
+        tails = np.array([[0, 0, .7], [0, 0, .75], [0, 0, 1], [.1, 0, .05], [.1, -.1, .02], [.1, 0, 1], [0, .2, .3], [0, .3, .1]])
+        rng = np.random.default_rng(2)
+
+        def part(name, low, high, bone, **kind):
+            return stiff_parts.RigPart(name, rng.uniform(low, high, (300, 3)), np.tile(np.eye(8)[bones.index(bone)], (300, 1)), **kind)
+
+        settle = lambda *parts: stiff_parts.settle(parts, bones, heads, tails)  # noqa: E731
+        coat = part("Coat", (-.2, -.1, .3), (.2, .1, .7), "hips")
+        boot = part("Boot_L", (.05, -.12, 0), (.15, .05, .1), "foot_L", is_metal=True)
+        shin = part("Greave_L", (.05, -.05, .1), (.15, .05, .24), "shin_L", is_metal=True)
+        plates = [part(f"Plate_{k}", (.3, -.02, .1 * k), (.34, .02, .1 * k + .099), "shin_L", is_metal=True) for k in range(7)]
+        self.assertEqual(settle(coat, boot, shin), {})
+        self.assertEqual(settle(coat, *plates), {})
+        self.assertEqual(settle(coat, part("Hood", (-.2, -.1, .6), (.2, .1, 1), "neck")), {})
+        self.assertEqual(settle(coat, part("Pony_Tail", (-.03, .1, .4), (.03, .15, .9), "head")), {})
+        self.assertEqual(settle(coat, part("Tail_Of_Hair", (-.03, .02, .8), (.03, .06, .95), "head")), {})
+        tip = settle(coat, part("Tail_Tip", (-.02, .28, .08), (.02, .32, .12), "foot_L"))["Tail_Tip"]
+        np.testing.assert_allclose(tip, np.tile(np.eye(8)[7], (300, 1)))
+        ear = part("Ear_L", (.08, -.02, .9), (.12, .02, 1), "ear_L")
+        crown = part("Crown", (-.1, -.1, .9), (.1, .1, .97), "ear_L", is_metal=True)
+        np.testing.assert_allclose(settle(coat, ear, crown)["Crown"], np.tile(np.eye(8)[2], (300, 1)))
+        buckle = part("Clasp", (-.03, -.13, .4), (.03, -.1, .46), "shin_L", is_metal=True)
+        inlay = part("Inlay", (-.02, -.125, .41), (.02, -.11, .45), "shin_L")
+        fuzz = part("Inlay.fibers", (-.02, -.13, .41), (.02, -.11, .45), "shin_L", is_fiber=True)
+        plate = part("Tool_Plate", (.1, -.13, .35), (.16, -.105, .47), "shin_L", is_metal=True)
+        lever = part("Tool_Lever", (.12, -.13, .465), (.14, -.11, .58), "foot_L", is_metal=True)
+        whole = settle(coat, part("Head", (-.1, -.1, .7), (.1, .1, 1), "head"), boot, plate, lever)
+        np.testing.assert_allclose(whole["Tool_Plate"], whole["Tool_Lever"])
+        got = settle(coat, buckle, inlay, fuzz)
+        for name in ("Clasp", "Inlay", "Inlay.fibers"):
+            np.testing.assert_allclose(got[name], np.tile(np.eye(8)[0], (300, 1)))
+
+    def test_a_thin_leg_in_the_color_of_the_backdrop_still_counts_as_figure(self):
+        import reference_paint
+        rng = np.random.default_rng(5)
+        a, z = rng.uniform(0, 2 * np.pi, 60000), rng.uniform(0, 1, 60000)
+        leg = np.stack((.07 * np.cos(a), .07 * np.sin(a), z), -1)
+        picture = np.full((440, 300, 3), (.75, .6, .45))
+        picture[20:50, 122:178] = picture[390:420, 122:178] = (.1, .1, .3)  # only its two ends stand out
+        view = reference_paint._View(picture, 0.0, leg)
+        middle = view.solid[200:240, :, 0].sum(axis=1).mean()
+        self.assertGreater(middle, 36)  # the leg is 56 pixels wide
+        self.assertLess(middle, 56)
+
+    def test_too_pale_paint_keeps_its_hue(self):
+        import reference_paint
+        fitted = reference_paint._within_white(np.array([[1.4, 1.2, .7], [.5, .4, .3], [-.1, .2, .1]]))
+        np.testing.assert_allclose(fitted, [[1, 1.2 / 1.4, .5], [.5, .4, .3], [0, .2, .1]])
+
+    def test_only_holes_inside_the_outline_count_as_figure(self):
+        import reference_paint
+        free = np.ones((40, 60), bool)
+        free[5:35, 10:50] = False
+        free[12:15, 20:23] = True   # a hole that the samples missed
+        free[20:35, 30:33] = True   # the strip between two legs
+        reached = reference_paint._reached_from_edge(free)
+        self.assertFalse(reached[12:15, 20:23].any())
+        self.assertTrue(reached[20:35, 30:33].all() and reached[0].all())
+
+    def test_tufts_lie_along_the_flow_and_stay_outside(self):
+        rng = np.random.default_rng(3)
+        normal = detail.unit(rng.normal(size=(500, 3)))
+        points, shade = detail.tuft_points(normal * .05, normal, .02, .003, flow=(0, 0, -1), lift=.3)
+        middle = points.mean(axis=2)
+        away = np.abs(normal[:, 2]) < .8  # at the very top and bottom the flow has no direction on the surface
+        self.assertGreater((middle[away, -1, 2] < middle[away, 0, 2]).mean(), .97)
+        self.assertGreater(np.linalg.norm(middle[:, 1:], axis=-1).min(), .049)
+        np.testing.assert_allclose(points[:, -1], middle[:, -1:].repeat(detail.TUFT_SIDES, 1), atol=1e-9)
+        self.assertLess(shade[:, 0].mean(), shade[:, -1].mean())
+        self.assertTrue((shade <= 1).all() and (shade > .3).all())
+
+    def test_a_finished_tube_stays_closed_where_its_edges_meet(self):
+        nu, nv = 240, 60
+        u, v = np.meshgrid(np.linspace(0, 1, nu + 1), np.linspace(0, 1, nv + 1))
+        points = np.stack((0.04 * np.cos(2 * np.pi * u), 0.04 * np.sin(2 * np.pi * u), 0.06 * v), -1).reshape(-1, 3)
+        i = np.arange((nu + 1) * nv).reshape(nv, nu + 1)[:, :-1].ravel()
+        faces = np.vstack((np.stack((i, i + 1, i + nu + 2), 1), np.stack((i, i + nu + 2, i + nu + 1), 1)))
+        for kind in ("knit", "burlap", "felt"):
+            moved, colors, _ = detail.finish_points(points, faces, np.stack((u, v), -1).reshape(-1, 2), kind, scale=2)
+            grid, shade = moved.reshape(nv + 1, nu + 1, 3), colors.reshape(nv + 1, nu + 1, 4)
+            self.assertGreater(np.linalg.norm(moved - points, axis=1).max(), 1e-4)
+            np.testing.assert_allclose(grid[:, 0], grid[:, -1], atol=1e-6)
+            np.testing.assert_allclose(shade[:, 0], shade[:, -1], atol=1e-6)
+
+    def test_soft_surfaces_know_when_a_shape_is_inside_out(self):
+        u, v = np.meshgrid(np.linspace(0, 1, 60), np.linspace(0, 1, 60))
+        a, h = 2 * np.pi * u, np.pi * (v - 0.5)
+        ball = np.stack((np.cos(h) * np.cos(a), np.cos(h) * np.sin(a), np.sin(h)), -1) + [5, 0, 0]
+        panel = np.stack((u, -0.2 * np.sin(np.pi * u), v), -1)
+        self.assertFalse(detail._faces_inward(ball))
+        self.assertTrue(detail._faces_inward(ball[:, ::-1]))
+        self.assertNotEqual(detail._faces_inward(panel), detail._faces_inward(panel[:, ::-1]))
+        self.assertFalse(detail._faces_inward(np.stack((u, 0 * u, v), -1)))  # flat: either side will do
+
+    def test_reference_paint_stains_keep_lightness_and_damp_odd_hues(self):
+        import reference_paint
+        usual = np.array([0.4, 0.2, 0.1])
+        np.testing.assert_allclose(reference_paint._stain(np.array([usual, usual / 2, usual * 100]), usual),
+                                   [[1] * 3, [0.5] * 3, [reference_paint.MAX_STAIN] * 3], atol=1e-6)
+        odd = reference_paint._stain(np.array([[0.4, 0.2, 0.4]]), usual)[0]
+        self.assertGreater(odd[2], odd[0])
+        self.assertLess(odd[2] / odd[0], 2.0)  # four times bluer in the picture
+
+    def test_reference_paint_finds_the_figure_on_a_shaded_backdrop(self):
+        import reference_paint
+        y, x = np.mgrid[0:300, 0:200]
+        backdrop = np.stack([0.75 - 0.2 * np.abs(x / 200 - 0.5) + 0.05 * y / 300] * 3, -1) * [1.0, 0.8, 0.6]
+        backdrop[60:260, 70:140] = (0.3, 0.05, 0.05)
+        backdrop[100:140, 90:120] = (0.70, 0.56, 0.42)  # a face in the color of the backdrop
+        self.assertEqual(reference_paint.find_figure(backdrop), (70, 60, 140, 260))
+        self.assertTrue(reference_paint.figure_mask(backdrop)[60:260, 70:140].all())
+        with self.assertRaisesRegex(ValueError, "No figure"):
+            reference_paint.find_figure(np.full((50, 50, 3), 0.5))
+
     def test_multiview_qa_sheet_autocrop_cli(self):
         """multiview_qa.py --sheet must auto-crop a 2x2 sheet and score against renders."""
         ref, ren = self._make_sample_pair(200, 240)

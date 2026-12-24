@@ -45,6 +45,36 @@ Write a new builder that exports build() and imports the helpers as shown in [st
 - **Rig alignment, skin-weight hygiene & persistent Blender worker (`rig_utils.py`).** Align rigs or props across scales via `umeyama_similarity()` / `pca_similarity()`, enforce glTF top-4 bone weights via `normalize_skin_weights()`, bind armatures with `build_armature()` + `bind_skin_weights()`, and keep Blender warm across rapid QA iterations with `BlenderWorkerServer` / `BlenderWorkerClient`.
 - **Close-ups.** Return a dictionary from build(), for example dict(focus=(0,-.04,.02), width=.035, direction=(1,-2,1), maps=8192, fibers=0). The focus is world XYZ, width is the macro frame width in metres and direction points from the target toward the camera. Set maps to the required color resolution for the standard tile set and fibers to the expected ribbon count. Omit irrelevant keys.
 
+## Soft characters without a base mesh
+
+Use this when no sculpted or reconstructed mesh is available. It needs no 3D generator and no GPU.
+
+1. **Get a turnaround.** Painting needs eight views at 45-degree steps in two rows of four, front first, on a plain backdrop, with the figure upright, in the same pose and at the same size in every view. If the user has one picture, an image model can draw the sheet from it. Compare it with the picture before using it: invented backs are common. Without a sheet, skip step 4.
+2. **Build the shapes in real size.** Threads are sized in metres, so a 0.5 m doll must be 0.5 m tall. Pass `scale=10` for a model built ten times life size.
+3. **Make each soft part from its material.** One call adds threads or grain, creases, wear and loose fibers:
+
+```python
+import detail
+
+face = detail.material("Face", "c9a878", rough=.92, vertex_color=True)
+fuzz = detail.material("Face_Fuzz", "c9a878", rough=.95, vertex_color=True)
+head, report = detail.soft_surface("Head", head_shape, face, "burlap", fiber_mat=fuzz)
+hair = detail.combine("Hair", [detail.yarn(path, .004, plies=3, turns=8) for path in locks], hair_mat)
+```
+
+   The finishes are `burlap`, `linen`, `knit`, `felt`, `leather` and `wool`. `soft_finish(obj, kind)` does the same to a mesh that already has UVs and enough points; it says so if there are too few. Give metal, eyes and other parts without a finish a material of their own.
+   For a fluffy tail, a mane or a shaggy ruff, cover the finished part with `tufts(name, obj, mat, count, length, width, flow=(0, 0, -1))`. `flow` is the way the locks are combed. They stand off the surface, so make the part under them thinner by about a lock's width.
+4. **Paint the wear from the sheet**, as the last step of `build()`:
+
+```python
+import bpy, reference_paint
+views = reference_paint.load_views("sheet.png", rows=2, cols=4)
+print(reference_paint.paint_from_reference(bpy.data.objects[:], views))
+```
+
+   A part keeps the color of its material. The sheet adds where it is darker, paler or stained, and only from pixels that resemble the part, so choose each color from the picture first. `coverage` tells how much of each part the views showed; the rest is filled in from its surroundings. If it cannot tell which way the sheet turns, pass `turn=1` when the second view shows the model's +X side, or `turn=-1`.
+5. **Render and run the QA gate** as below. The studio's light shows a material in about the color it was given, so a wrong color in the render is a wrong color in the builder.
+
 ## Reproduce the benchmark tests
 
 Run a proof first. Replace 8192 with 1024 and master with proof in a fresh folder for faster iteration. The proof bird uses 5,000 ribbons and fewer loop segments.
@@ -85,7 +115,7 @@ python multiview_qa.py reference.jpg out/v01/matched.png out/v01/audit_1view.png
 python multiview_qa.py desk_photo.jpg out/v01/matched.png out/v01/audit_1view.png --ref-mask mask.png --minimum 0.82
 # Full turnaround sheet auto-crop QA (e.g. 2x4 = 8 views):
 python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80 --min-texture-ratio 0.62 --report out/review/qa.json
-# Every run also fails a view that is plainer than its reference (smooth_area_excess above 0.05; --max-smooth-excess).
+# Every run also fails a view that is plainer than its reference (smooth_area_excess above 0.015; --max-smooth-excess).
 # Figures under 256 px tall are reported as smooth_not_measured instead.
 # Pre-sliced reference folder QA:
 python multiview_qa.py refs/ out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json

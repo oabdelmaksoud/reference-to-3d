@@ -37,8 +37,9 @@ SMOOTH_FIGURE_HEIGHT = 512
 SMOOTH_MIN_HEIGHT = 256  # below this, fine cloth and a plain surface look alike
 # Largest share of the figure that may be plain in the render beyond what is plain in the reference.
 # Wool, knit and burlap models measured 0.00-0.01 over their references (0.03 when darkened to 15%);
-# one built from bare shapes measured 0.07-0.12.
-MAX_SMOOTH_EXCESS = 0.05
+# one built from bare shapes measured 0.07-0.12 in the overexposed studio light used before, and 0.024 in the
+# light that shows true colors.
+MAX_SMOOTH_EXCESS = 0.015
 
 
 def _largest_component(mask):
