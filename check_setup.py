@@ -26,9 +26,19 @@ USUAL_PLACES = (
 )
 
 
+def on_path(name: str) -> Optional[str]:
+    """Find a program in the absolute folders of PATH, never in the current folder, which Windows also searches."""
+    folders = [f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f)]
+    found = shutil.which(name, path=os.pathsep.join(folders)) if folders else None
+    if not found or not os.path.isabs(found):
+        return None
+    listed = {os.path.normcase(os.path.realpath(f)) for f in folders}
+    return found if os.path.normcase(os.path.realpath(os.path.dirname(found))) in listed else None
+
+
 def find_blender() -> List[str]:
     """Return the Blender programs on this computer, the one to prefer first."""
-    found = [os.environ.get("BLENDER"), shutil.which("blender")]
+    found = [os.environ.get("BLENDER"), on_path("blender")]
     for pattern in USUAL_PLACES:
         root = Path(Path(pattern).anchor)
         if root.exists():
@@ -38,9 +48,11 @@ def find_blender() -> List[str]:
 
 def command(*parts: str, windows: bool = os.name == "nt") -> str:
     """Return a command line to paste: into PowerShell on Windows, into any shell elsewhere."""
+    if any(ord(c) < 32 for p in parts for c in p):
+        raise ValueError("A path with a line break or control character cannot be pasted safely")
     if not windows:
         return " ".join(shlex.quote(p) for p in parts)
-    return "& " + " ".join(p if re.fullmatch(r"[\w\-.,:/\\=]+", p) and "," not in p else "'" + p.replace("'", "''") + "'"
+    return "& " + " ".join(p if re.fullmatch(r"[\w\-.,:/\\=]+", p) and "," not in p else "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", p) + "'"
                            for p in parts)
 
 

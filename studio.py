@@ -66,7 +66,8 @@ if source.suffix == ".py":
     # The builder may live anywhere: let it import the kit and the files beside it, and leave no caches behind.
     sys.dont_write_bytecode = True
     kit = Path(__file__).resolve().parent
-    sys.path[:0] = [str(kit), str(source.parent)]
+    sys.path.insert(0, str(kit))
+    sys.path.append(str(source.parent))  # last, so that a file there cannot replace a module of Python or Blender
     hidden = sorted(p.name for p in source.parent.glob("*.py") if source.parent != kit and p != source and (kit / p.name).exists())
     if hidden:
         print("ADVICE:", ", ".join(hidden), "beside the builder has the name of a kit module, and the kit's is imported. Rename yours.")

@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -624,6 +625,23 @@ class DetailTests(unittest.TestCase):
         self.assertEqual(check_setup.command("/x/my blender", "-b", windows=False), "'/x/my blender' -b")
         self.assertEqual(check_setup.command(r"C:\Program Files\B's\blender.exe", "-b", "a,b", windows=True),
                          r"& 'C:\Program Files\B''s\blender.exe' -b 'a,b'")
+        self.assertEqual(check_setup.command("C:/B\u2019; calc", windows=True), "& 'C:/B\u2019\u2019; calc'")  # also a quote to PowerShell
+        with self.assertRaises(ValueError):
+            check_setup.command("a\nb")
+        with tempfile.TemporaryDirectory() as folder:
+            name = "blender.exe" if os.name == "nt" else "blender"
+            program = Path(folder) / name
+            program.write_text("")
+            program.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": folder}):
+                self.assertEqual(Path(check_setup.on_path("blender")).name.lower(), name)
+            here = os.getcwd()
+            try:
+                os.chdir(folder)
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([".", ""])}):
+                    self.assertIsNone(check_setup.on_path("blender"))
+            finally:
+                os.chdir(here)
 
     def test_skill_and_guides_link_to_things_that_exist(self):
         import re
