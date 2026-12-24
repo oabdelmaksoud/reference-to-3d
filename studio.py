@@ -1,16 +1,18 @@
 """Run in a fresh background Blender process. See README.md."""
 import bpy as b
 import numpy as np
-import colorsys, json, re, sys, runpy, math, struct
+import colorsys, json, re, shutil, sys, runpy, math, struct
 from pathlib import Path
 from mathutils import Vector
 
+LOW_DISK_GB = 2.0
 raw_args = sys.argv[sys.argv.index("--") + 1:]
 render_id_map = False
 render_turntable8 = False
 render_light_sweep = False
 match_view_arg = None
-draft = False  # only one picture, for tuning shapes and colors
+draft = False  # only the pictures asked for and no model, for tuning shapes and colors
+keep_blend = False  # also save master.blend, which is as large as the model
 final_size = 0  # longest side in pixels of the finished pictures; 0 keeps the quick proofs only
 auto_rig_category = None
 auto_rig_clips = None
@@ -39,6 +41,8 @@ while i < len(raw_args):
         auto_rig_category = tok.split("=", 1)[1]
     elif tok == "--draft":
         draft = True
+    elif tok == "--blend":
+        keep_blend = True
     elif tok.startswith("--final-size"):
         if "=" not in tok:
             i += 1  # also accept "--final-size 8192"
@@ -54,12 +58,15 @@ while i < len(raw_args):
         pos_args.append(tok)
     i += 1
 
-if draft and final_size:
-    raise ValueError("--draft makes no finished pictures: use --final-size in a full run")
+if draft and (final_size or keep_blend):
+    raise ValueError("--draft makes no finished pictures and keeps no model: use --final-size and --blend in a full run")
 source, dest = map(lambda s: Path(s).resolve(), pos_args[:2])
 if not b.app.background:
     raise RuntimeError("Use a new background Blender process")
 dest.mkdir(parents=True, exist_ok=False)
+free_gb = shutil.disk_usage(dest).free / 1e9
+if free_gb < LOW_DISK_GB:
+    print(f"ADVICE: only {free_gb:.1f} GB of disk is free. Use --draft, and delete older runs or ask the user to make room.")
 b.ops.wm.read_factory_settings(use_empty=True)
 spec = {}
 if source.suffix == ".py":
@@ -245,7 +252,7 @@ if source.suffix == ".py":
         )
         for m in b.data.materials if "expected_tint" in m and m.users
     }
-    if not draft:  # a draft is for looking at, and this file is as large as the model
+    if keep_blend:
         b.ops.wm.save_as_mainfile(filepath=str(dest / "master.blend"), compress=True)
     path = str(dest / "model.glb")
     b.ops.export_scene.gltf(filepath=path, export_apply=True, export_format="GLB", export_extras=True,
@@ -556,3 +563,6 @@ if auto_rig_category is not None:
         pose_samples=32,
         reel_samples=12,
     )
+
+if draft and source.suffix == ".py" and auto_rig_category is None:
+    (dest / "model.glb").unlink()  # a draft is for looking at, and ten of them would fill a disk

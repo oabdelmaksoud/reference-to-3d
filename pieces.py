@@ -31,6 +31,7 @@ import numpy as np
 PACKED = {"KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_meshopt_compression"}
 TAG, OVER = "piece", "piece_over"
 HOLE_SHARE = 0.03  # share of what a removed piece uncovers that may look into an open shell
+STANDS = 0.03  # a core may end this share of the model's size above the lowest piece, as a foot does over its sole
 POKE_SHARE = 0.06  # share of a piece through which its core may show, for its cut-outs and thin edges
 POKE_DEPTH = 0.012  # how far out the core comes there at most, as a share of the model's size
 TOUCHING = 0.012  # parts nearer to each other than this share of the model's size hold together
@@ -140,6 +141,11 @@ def check_pieces(objects: Sequence[Any], rays: int = 40) -> Tuple[Dict[str, Any]
             notes.append(f"Without the piece {name} there is a hole: the inside of {worst} shows. "
                          "Make what lies under it complete and closed.")
 
+    core_low = min((p[:, 2].min() for p, n in zip(points, owners) if n in found and not found[n]["over"]), default=low[2])
+    if core_low - low[2] > STANDS * size:
+        feet = owners[int(np.argmin([p[:, 2].min() for p in points]))]
+        notes.append(f"The core ends {1000 * (core_low - low[2]):.0f} mm above the floor. Without {feet} the model hangs "
+                     "in the air: carry the core on down, for a figure with feet inside the boots.")
     for (name, under), (seen, through) in poked.items():
         if through > max(3, POKE_SHARE * (seen + through)):
             notes.append(f"{under} shows through the piece {name}. Build {name} with cover() from soft_details.py, "

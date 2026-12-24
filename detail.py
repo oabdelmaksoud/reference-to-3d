@@ -196,13 +196,37 @@ def _shows_vertex_color(mat):
         node.bl_idname == "ShaderNodeVertexColor" for node in mat.node_tree.nodes))
 
 
-def mesh(name, points, faces, mat, uv=None, vcol=None):
-    """Build a triangle mesh in bulk. UVs and optional vertex colors are per vertex."""
+def _joined(points, faces):
+    """Return (kept, joined): the points to keep, and the faces through them, with points at one place made one.
+
+    A round part starts and ends its turn at the same place and has a whole ring of points at each pole. While
+    those are separate, shading breaks there: a hard line down the side and what looks like a hole in the middle.
+    """
+    p = np.asarray(points, dtype=float).reshape(-1, 3)
+    step = max(float(np.ptp(p, axis=0).max()), 1e-12) * 1e-6
+    _, kept, new = np.unique(np.round((p - p.min(axis=0)) / step + 0.318).astype(np.int64), axis=0,
+                             return_index=True, return_inverse=True)
+    joined = new.reshape(-1)[np.asarray(faces, dtype=int).reshape(-1, 3)]
+    return kept, joined
+
+
+def mesh(name, points, faces, mat, uv=None, vcol=None, join=False):
+    """Build a triangle mesh in bulk. UVs and optional vertex colors are per vertex.
+
+    ``join`` makes points at the same place one, so that shading runs on across the seam of a round part.
+    """
     _require_bpy()
     p = np.asarray(points, dtype='f').reshape(-1, 3)
     f = np.asarray(faces, dtype='i').reshape(-1, 3)
     if not np.isfinite(p).all() or f.min() < 0 or f.max() >= len(p):
         raise ValueError("Invalid surface")
+    corners = f  # texture places stay with the points as given, since a seam has two
+    if join:
+        kept, joined = _joined(points, f)
+        real = (joined != np.roll(joined, 1, axis=1)).all(axis=1)  # at a pole every second triangle has no area
+        if real.any():
+            p, f, corners = p[kept], joined[real].astype('i'), f[real]
+            vcol = None if vcol is None else np.asarray(vcol).reshape(-1, 4)[kept]
     data = bpy.data.meshes.new(name)
     data.vertices.add(len(p))
     data.vertices.foreach_set("co", p.ravel())
@@ -214,7 +238,7 @@ def mesh(name, points, faces, mat, uv=None, vcol=None):
     data.update()
     if uv is not None:
         tex = np.asarray(uv, dtype='f').reshape(-1, 2)
-        data.uv_layers.new().data.foreach_set("uv", tex[f].ravel())
+        data.uv_layers.new().data.foreach_set("uv", tex[corners].ravel())
     if vcol is None and _shows_vertex_color(mat):
         vcol = np.ones((len(p), 4), dtype='f')  # without colors, Blender would render the part black
     if vcol is not None:
@@ -237,11 +261,11 @@ def grid(p, repeat=(1, 1)):
     return p.reshape(-1, 3), f.reshape(-1, 3), uv.reshape(-1, 2)
 
 
-def surface(name, fn, mat, nu=128, nv=64, repeat=(1, 1)):
-    """Sample any vectorized parametric patch fn(u,v) -> (...,3)."""
+def surface(name, fn, mat, nu=128, nv=64, repeat=(1, 1), join=True):
+    """Sample any vectorized parametric patch fn(u,v) -> (...,3). ``join`` closes the seam of a round one."""
     u, v = np.meshgrid(np.linspace(0, 1, nu + 1), np.linspace(0, 1, nv + 1))
     p, f, tex = grid(fn(u, v), repeat)
-    return mesh(name, p, f, mat, tex)
+    return mesh(name, p, f, mat, tex, join=join)
 
 
 def sweep(path, radius, sides=12, closed=False, cap=False):
@@ -303,7 +327,7 @@ def merge_patches(patches):
 
 def combine(name, patches, mat):
     p, f, uv = merge_patches(patches)
-    return mesh(name, p, f, mat, uv)
+    return mesh(name, p, f, mat, uv, join=True)
 
 
 def _sphere_patch(center, radius, nu=20, nv=12):
@@ -402,13 +426,13 @@ def _pin_patches(base, direction, length=0.045, shaft_r=0.0011, head_r=0.0048):
 def lathe(name, origin, axis, profile_rz, mat, nu=36):
     """Build a watertight revolved solid from (radius, distance_along_axis) pairs."""
     p, f, uv = _lathe_patch(origin, axis, profile_rz, nu=nu)
-    return mesh(name, p, f, mat, uv)
+    return mesh(name, p, f, mat, uv, join=True)
 
 
 def torus(name, center, normal_axis, major_r, minor_r, mat, nu=36, nv=14, oval_aspect=1.0, major_dir=None):
     """Build a watertight circular or oval torus (key bows, eyelet rings, chain links)."""
     p, f, uv = _torus_patch(center, normal_axis, major_r, minor_r, nu, nv, oval_aspect, major_dir)
-    return mesh(name, p, f, mat, uv)
+    return mesh(name, p, f, mat, uv, join=True)
 
 
 def gear(name, center, normal_axis, outer_r, mat, teeth=14, spokes=6, thickness=0.0036):
@@ -1557,6 +1581,6 @@ def soft_surface(name, fn, mat, kind, fiber_mat=None, repeat=(1, 1), seed=1803, 
     if flip:
         shape = fn
         fn = lambda u, v: shape(1.0 - u, v)  # noqa: E731  (the same shape, wound the other way round)
-    obj = surface(name, fn, mat, nu, nv, repeat)
+    obj = surface(name, fn, mat, nu, nv, repeat, join=False)  # the finish sets its own shading across the seam
     return obj, soft_finish(obj, kind, fiber_mat=fiber_mat, seed=seed, scale=scale, fuzz=fuzz,
                             stitch=stitch, relief=relief)

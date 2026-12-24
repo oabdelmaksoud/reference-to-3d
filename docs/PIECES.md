@@ -42,7 +42,7 @@ with piece("Coat", over="Body"):
 - `cover(shapes, shape, clearance)` keeps a piece outside what it covers, so nothing pokes through. End sleeves, trousers and gloves open (`round_ends=False`): a rounded end inside a boot would be pushed out over it. Creases, stitches and felt stand 1 to 2 mm proud or deep, so give two rough materials at least 3 mm on a figure 40 cm tall, and more if it will be animated.
 - What another piece covers must be finished but may be light: pass `fuzz=.08` to `part()` there. Loose fibers are most of the triangles, and under a coat they only poke through.
 - Your own Blender materials need `use_backface_culling = True`, except on a real single sheet such as a leaf: that is how the check tells an open shell from a sheet.
-- Make each piece complete too, with thickness at its edges: it may be looked at alone.
+- Make each piece complete too, with thickness at its edges: it may be looked at alone. Close the coat at the shoulders under the cape: its sleeves start inside the body of the coat, not beside it. Look at the model with each outer piece removed.
 - `examples_soft.py` is a whole figure built this way.
 
 `studio.py` checks each piece by taking it away. `ADVICE` tells you if that shows a hole, leaves a hand in the air, or if a part belongs to no piece. Fix all of these.

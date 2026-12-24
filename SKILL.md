@@ -46,7 +46,7 @@ Write `my_builder.py` in the user's project, not in the kit. Its `build()` creat
 blender -b --factory-startup --python-exit-code 1 -P KIT/studio.py -- my_builder.py out/v01 --match-view 0,0,50
 ```
 
-Arguments after the output folder go to `build()`, which can import the kit's modules. `--match-view` is the picture's camera: azimuth (0 front, 90 the model's +X side, 180 back), elevation (above 0 looks down) and lens. It renders `matched.png`. `--draft` renders only that picture (or `hero.png` without a view): use it while tuning shapes and colors, then do a full run, which also makes `hero.png`, `side.png` and `back.png`. Add `--turntable8` when there is a turnaround sheet. Use a new output folder for each run. A full run of a soft character takes 100 to 300 MB, and an 8K one much more: check the free disk space, prefer `--draft`, and delete your own older runs.
+Arguments after the output folder go to `build()`, which can import the kit's modules. `--match-view` is the picture's camera: azimuth (0 front, 90 the model's +X side, 180 back), elevation (above 0 looks down) and lens. It renders `matched.png`. `--draft` renders only that picture (or `hero.png` without a view), plus the eight views with `--turntable8`, and keeps no model: use it for every round of comparing and fixing. Do a full run at the end, which keeps `model.glb` and also makes `hero.png`, `side.png` and `back.png`. Add `--turntable8` when there is a turnaround sheet. Use a new output folder for each run. `--blend` also saves `master.blend`, as large as the model: add it to the last run only. A full run of a soft character takes 100 to 300 MB and an 8K one much more, so keep a few GB of disk free.
 
 ## 5. Check against the reference
 
@@ -70,7 +70,7 @@ Do at least three such rounds after the outline fits, and stop when what is left
 - For 8K, remake the tiles with `--size 8192` and add `--final-size=8192`. Run one 8K job at a time; it needs several GB of free disk.
 - Rig if asked, then look at the pose sheet, not only the report.
 - Take off the outermost pieces with `pieces.py remove` and look at what is under them.
-- Deliver the GLB, `master.blend`, the pictures, the plan and the builder. List the pieces and how to change them. State the assumed size, what was guessed, what differs from the reference and what was not tested.
+- Deliver the GLB of a run made with the final builder, `master.blend` (`--blend`), the pictures, the plan and the builder. List the pieces and how to change them. State the assumed size, what was guessed, what differs from the reference and what was not tested.
 
 ## Rules
 

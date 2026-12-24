@@ -1606,6 +1606,19 @@ class SoftExample(unittest.TestCase):
         self.assertEqual(sleeve.children[0].name, "Arm_L.fibers")
 
 
+class RoundParts(unittest.TestCase):
+    def test_a_button_has_no_hole_in_its_shading(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        button = detail.lathe("Button", (0, 0, 0), (0, 0, 1), [(0, 0), (.008, 0), (.006, .003), (0, .005)],
+                              detail.material("Brass", "c08a35", metal=1))
+        top = [v for v in button.data.vertices if v.co.z > .0049]
+        self.assertEqual(len(top), 1)
+        self.assertGreater(top[0].normal.z, .99)
+        self.assertGreater(min(p.area for p in button.data.polygons), 0)
+        us = [c.uv.x for c in button.data.uv_layers[0].data]
+        self.assertAlmostEqual(max(us) - min(us), 2, places=4)  # the texture still runs all the way round
+
+
 class Pieces(unittest.TestCase):
     """A piece can be taken off: nothing under it may be missing or left in the air."""
 
@@ -1647,6 +1660,18 @@ class Pieces(unittest.TestCase):
         _, notes = self._check(True, (1.3, 0, 1))
         self.assertTrue(any("hole" in n and "Torso" in n for n in notes), notes)
         self.assertTrue(any("Hand hangs in the air" in n for n in notes), notes)
+
+    def test_a_body_without_feet_in_its_boots_is_reported(self):
+        import pieces
+        for low, wrong in ((.55, True), (.04, False)):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            with pieces.piece("Body"):
+                self._ball("Torso", (0, 0, 1 + low / 2), (.4, .4, 1 - low / 2))
+            with pieces.piece("Boots", over="Body"):
+                self._ball("Boot", (0, 0, .4), (.5, .5, .4))
+            bpy.context.view_layer.update()
+            _, notes = pieces.check_pieces(list(bpy.context.scene.objects))
+            self.assertEqual(any("above the floor" in n for n in notes), wrong, notes)
 
     def test_a_body_that_shows_through_its_coat_is_reported(self):
         import pieces

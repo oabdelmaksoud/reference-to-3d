@@ -870,6 +870,14 @@ class DetailTests(unittest.TestCase):
         self.assertEqual(by_name["Material"]["emissiveFactor"], [0, 0, 1])
         self.assertNotIn("pbrMetallicRoughness", by_name["Material.001"])
 
+    def test_round_parts_join_at_their_seam_and_poles(self):
+        points, faces, _ = detail._lathe_patch((1, 2, 3), (0, -1, 0), [(0, 0), (.008, 0), (.006, .003), (0, .005)], nu=24)
+        kept, joined = detail._joined(points, faces)
+        self.assertEqual(len(kept), 2 + 2 * 24)
+        np.testing.assert_allclose(points[kept][joined], points[faces], atol=1e-7)
+        cube = np.array(np.meshgrid([0, 1], [0, 1], [0, 1])).reshape(3, -1).T.astype(float)
+        self.assertEqual(len(detail._joined(cube, [[0, 1, 2]])[0]), 8)
+
     def test_drops_spread_evenly_over_a_ball(self):
         import soft_details
         from soft_shapes import ball
