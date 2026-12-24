@@ -655,6 +655,16 @@ class DetailTests(unittest.TestCase):
                     names = [re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in heads]
                     self.assertIn(anchor, names, f"{page.name} links to {link}#{anchor}")
 
+    def test_guides_name_the_kit_folder_in_commands(self):
+        # An assistant runs these from the user's project, where a bare script name does not exist.
+        import re
+        kit = Path(__file__).resolve().parent
+        for page in [kit / "SKILL.md", *sorted((kit / "docs").glob("*.md"))]:
+            text = page.read_text(encoding="utf-8")
+            bare = re.findall(r"(?:python3? |-P )(?!KIT/)[a-z_]+\.py.*", text)
+            bare += [m for m in re.findall(r"studio\.py -- (\S+\.py)", text) if not m.startswith(("KIT/", "my_"))]
+            self.assertEqual(bare, [], page.name)
+
     def test_plugin_files_agree_with_the_skill(self):
         import re
         kit = Path(__file__).resolve().parent

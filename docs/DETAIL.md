@@ -1,12 +1,12 @@
 # Building a detailed master from a new reference
 
-Start in the repository root directory. These examples support Blender 4.2–5.3 and a Python 3.11+ environment with `requirements.txt` (`numpy` and `pillow`). Blender includes its own NumPy. Review Python files before execution. Use fresh output paths. Allow several GB of free disk space for master builds.
+`KIT` below is the kit's own folder, the one that holds `SKILL.md`. Work in your project's folder, so that the environment, tiles and output stay there; a plugin update can replace the kit's folder. These examples support Blender 4.2–5.3 and a Python 3.11+ environment with `requirements.txt` (`numpy` and `pillow`). Blender includes its own NumPy. Review Python files before execution. Use fresh output paths. Allow several GB of free disk space for master builds.
 
 ~~~sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements.txt
-python -m unittest -v test_detail
+python -m pip install -r KIT/requirements.txt
+python -m unittest discover -s KIT -p test_detail.py
 ~~~
 
 ## Measure the part
@@ -20,10 +20,10 @@ For example, a sleeve with 32 stitches around a 90 mm diameter has a pitch near 
 3. Run a small texture trial. Replace the CSV, hexadecimal tint and pitch with your own. Switch from knit to smooth for an undecorated skin. For a finished textile rerun with a new tile directory and size 8192.
 
 ~~~sh
-python surfaces.py tiles/sample wool --size 1024
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- sections.py out/sleeve sleeve.csv tiles/sample knit a52b24 .009
+python KIT/surfaces.py tiles/sample wool --size 1024
+blender -b --factory-startup --python-exit-code 1 -P KIT/studio.py -- KIT/sections.py out/sleeve KIT/sleeve.csv tiles/sample knit a52b24 .009
 # Single-view CSV (z,left,right) with explicit depth_ratio=0.85 and matched camera pass:
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- sections.py out/sleeve_1v front_only.csv tiles/sample knit a52b24 .009 0.85 --match-view 0,0,50
+blender -b --factory-startup --python-exit-code 1 -P KIT/studio.py -- KIT/sections.py out/sleeve_1v front_only.csv tiles/sample knit a52b24 .009 0.85 --match-view 0,0,50
 ~~~
 
 ## Handle other shapes
@@ -37,10 +37,10 @@ Write a new builder that exports build() and imports the helpers as shown in [st
 - **Organic plush deformation, 3D knit relief, hand-stitching & needle-felt fuzz.** Never leave plush hats, mittens, sleeves, aprons or boots as smooth geometric primitives. Apply `organic_displace()` / `displace_mesh(obj, strength, freq, slump)` to add soft multi-octave puff and gravity slump, `knit_displace()` / `displace_knit(obj, rows, cols, depth)` to push real 3D chunky knit ribs into the silhouette, `running_stitch(name, path, mat, ...)` for physical 3D arched dashed thread seams on aprons/pockets/boots, and `felt_fuzz(obj, mat, count, length, width, curl)` on needle-felted heads and ears for a genuine backlit fur halo.
 - **Non-overlapping UV atlases.** For folded, overhanging or sculpted meshes that need clean baked maps or seam-free grain, call `pack_uv_atlas(points, faces, size=2048, pad=4)` in `detail.py` to split the mesh into separating-axis overlap-free charts and shelf-pack them at uniform texel density inside `[0, 1]^2`.
 - **Woven detail & fibers.** Use `knit(name, fn, mat, rows, pitch, radius)` on a smooth surface periodic in `u`. Start around `0.26 * pitch` for yarn radius. Use `fibers(obj, mat, count, length, width, seed, outward_bias=0.35, vertex_gradient=True)` on selected wool meshes with applied scale, and pass `vertex_color=True` to `detail.material()` so the neutral root-to-tip gradient (`COLOR_0`) renders identically in Cycles and glTF while keeping full recolorability. Use visible tactile widths (`0.0003–0.0005 m` at figure scale) so strands survive Cycles denoising at 48 macro samples.
-- **Surface tile library, 16-bit PBR & custom swatch packer.** Generate seamless resolution-invariant PBR tiles with `surfaces.py` across all eleven kinds (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `ceramic`, `stone`, `leather`, `wood`) — pass `--bit-depth 16 --height --tangent` for 16-bit RGB `normal.png`, 16-bit grayscale `height.png`, and anisotropic `tangent.png` flow maps — or turn any custom 2×2 height/normal/roughness/AO swatch atlas into a seamless `color.jpg` + `normal.png` + `orm.png` tile folder with `python pack_swatch.py swatch_2x2.png tiles/custom --size 2048`. Use `felt` (never a rectangular weave!) on needle-felted animal fur, `oatmeal_linen` on speckled canvas/aprons/mitts and `aged_leather` on worn plush boots. Pass `alpha_mode="BLEND", double_sided=True` to `detail.material()` for translucent organza/tulle over a modeled opaque inner lining.
+- **Surface tile library, 16-bit PBR & custom swatch packer.** Generate seamless resolution-invariant PBR tiles with `surfaces.py` across all eleven kinds (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `ceramic`, `stone`, `leather`, `wood`) — pass `--bit-depth 16 --height --tangent` for 16-bit RGB `normal.png`, 16-bit grayscale `height.png`, and anisotropic `tangent.png` flow maps — or turn any custom 2×2 height/normal/roughness/AO swatch atlas into a seamless `color.jpg` + `normal.png` + `orm.png` tile folder with `python KIT/pack_swatch.py swatch_2x2.png tiles/custom --size 2048`. Use `felt` (never a rectangular weave!) on needle-felted animal fur, `oatmeal_linen` on speckled canvas/aprons/mitts and `aged_leather` on worn plush boots. Pass `alpha_mode="BLEND", double_sided=True` to `detail.material()` for translucent organza/tulle over a modeled opaque inner lining.
 - **Editable procedural Blender shaders (`shader_dsl.py`).** Author validated, resolution-independent Blender node graphs (`ShaderGraph.from_dsl()`, `validate_dsl()`, `to_bpy()`) or start from built-in presets (`porcelain_glaze`, `patinated_brass`, `translucent_jade`, `frosted_glass`, `velvet_plush`, `weathered_copper`), and inspect materials before full scene assembly via `shader_dsl.render_swatch()` (canonical `plane`, `bright_ball`, `dark_ball` Cycles strip).
 - **Multi-view 2D-to-3D modular part splitting & contact surgery (`segment_parts.py`).** Render RGB + exact linear Z-depth + camera matrices with `render_multiview_depth()`, project 2D garment/part masks onto mesh faces with `backproject_2d_masks_to_faces()`, clean islands and fill occluded creases across UV-seam-welded 3D adjacency (`weld_eps=1e-4`) with `complete_face_labels(..., locked_labels=...)`, run multi-modal RGB + roughness + metallic + dihedral crease Potts-MRF refinement (`refine_labels_multimodal_mrf()`), remove stitch-valley freckles via `refine_labels_spatial_knn()`, enforce `audit_label_cleanliness()`, sever fused rest-pose contact bridges with watertight boundary loop capping (`sever_contact_and_recess()`, `separate_contacts_in_blender()`), and separate into named Blender sub-objects with `separate_mesh_by_labels()`.
-- **Quad retopology, multi-res baking & WebP realtime GLB delivery (`retopo_bake.py`).** Remesh sculpted masters into clean quad cages with Cycles Normal/AO/Diffuse bakes via `quad_retopo_and_bake()`, inspect embedded GLB texture/triangle budgets with `python3 retopo_bake.py inspect model.glb`, and shrink realtime GLBs via `python3 retopo_bake.py optimize in.glb out.glb --max-dim 2048 --format webp` (`EXT_texture_webp` + compact 4-byte BIN repack + optional `--draco`).
+- **Quad retopology, multi-res baking & WebP realtime GLB delivery (`retopo_bake.py`).** Remesh sculpted masters into clean quad cages with Cycles Normal/AO/Diffuse bakes via `quad_retopo_and_bake()`, inspect embedded GLB texture/triangle budgets with `python3 KIT/retopo_bake.py inspect model.glb`, and shrink realtime GLBs via `python3 KIT/retopo_bake.py optimize in.glb out.glb --max-dim 2048 --format webp` (`EXT_texture_webp` + compact 4-byte BIN repack + optional `--draco`).
 - **Rig alignment, skin-weight hygiene & persistent Blender worker (`rig_utils.py`).** Align rigs or props across scales via `umeyama_similarity()` / `pca_similarity()`, enforce glTF top-4 bone weights via `normalize_skin_weights()`, bind armatures with `build_armature()` + `bind_skin_weights()`, and keep Blender warm across rapid QA iterations with `BlenderWorkerServer` / `BlenderWorkerClient`.
 - **Close-ups.** Return a dictionary from build(), for example dict(focus=(0,-.04,.02), width=.035, direction=(1,-2,1), maps=8192, fibers=0). The focus is world XYZ, width is the macro frame width in metres and direction points from the target toward the camera. Set maps to the required color resolution for the standard tile set and fibers to the expected ribbon count. Omit irrelevant keys.
 
@@ -93,7 +93,7 @@ chain(name, start, end, mat, links=10, minor_r=0.0015)
    **For 8K output, give each finish its fiber-level maps.** The mesh carries the threads; the maps carry what is too fine to model: single fibers, the twist of a yarn, leather pores.
 
 ```sh
-python soft_tiles.py tiles/fox knit leather linen --size 8192   # use --size 1024 while you iterate
+python KIT/soft_tiles.py tiles/fox knit leather linen --size 8192   # use --size 1024 while you iterate
 ```
 
    Pass the folder above them as `tiles` to `SoftMaterial`, or the folder of the same finish to `detail.material("Coat", "2b2429", "tiles/fox/knit", vertex_color=True)`. `soft_surface()` then lays the tile at its real size with its fibers along the modeled threads, and keeps the color you gave. Locks made by `tufts()` and loose fibers have no UVs: give them a plain material. Each 8K finish adds about 30 to 50 MB to the GLB.
@@ -114,15 +114,15 @@ print(reference_paint.paint_from_reference(bpy.data.objects[:], views))
 Run a proof first. Replace 8192 with 1024 and master with proof in a fresh folder for faster iteration. The proof bird uses 5,000 ribbons and fewer loop segments.
 
 ~~~sh
-python surfaces.py tiles/wool wool --size 8192
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- studies.py out/bird bird tiles/wool master
-python surfaces.py tiles/brass brushed --size 8192
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- studies.py out/dial dial tiles/brass master
+python KIT/surfaces.py tiles/wool wool --size 8192
+blender -b --factory-startup --python-exit-code 1 -P KIT/studio.py -- KIT/studies.py out/bird bird tiles/wool master
+python KIT/surfaces.py tiles/brass brushed --size 8192
+blender -b --factory-startup --python-exit-code 1 -P KIT/studio.py -- KIT/studies.py out/dial dial tiles/brass master
 # v2 Hybrid Precision study (burlap + translucent organza BLEND + brass gear/key/chain + pin):
-python surfaces.py tiles/charm/burlap burlap --size 4096
-python surfaces.py tiles/charm/organza organza --size 4096
-python surfaces.py tiles/charm/brass brushed --size 4096
-blender -b --factory-startup --python-exit-code 1 -P studio.py -- studies.py out/charm charm tiles/charm master --id-map
+python KIT/surfaces.py tiles/charm/burlap burlap --size 4096
+python KIT/surfaces.py tiles/charm/organza organza --size 4096
+python KIT/surfaces.py tiles/charm/brass brushed --size 4096
+blender -b --factory-startup --python-exit-code 1 -P KIT/studio.py -- KIT/studies.py out/charm charm tiles/charm master --id-map
 ~~~
 
 The penguin reuses the proportions of the smooth example. It adds separate stitch courses, surface fibers and glossy eyes. The dial uses crossed machined ridges, individual inlays, beveled rims and brushed brass. Both produce master.blend, model.glb, report.json, four views and macro.png.
@@ -142,17 +142,17 @@ Read `report.json`. The studio checks round-trip geometry, material names and, f
 For a single matched binary mask pair, run `compare_masks.py`. For **single-view references** (1 photo/sketch) or **full 4- or 8-angle turnaround sheets** (including uneven studio or vignetted backgrounds with floor contact shadows), render with `--match-view` or `--turntable8` and run `multiview_qa.py`—which trims floor contact shadows, registers reference and render crown-to-baseline, and reports signed proportion `diagnostics` (e.g. `lower width +4.8% (wide)`):
 
 ~~~sh
-python compare_masks.py reference-mask.png render-mask.png difference.png --minimum 0.95
+python KIT/compare_masks.py reference-mask.png render-mask.png difference.png --minimum 0.95
 # 1-view reference photo/sketch QA:
-python multiview_qa.py reference.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82 --report out/v01/qa.json
+python KIT/multiview_qa.py reference.jpg out/v01/matched.png out/v01/audit_1view.png --minimum 0.82 --report out/v01/qa.json
 # Cluttered real-world 1-view photo with explicit foreground mask (or pass a transparent RGBA PNG):
-python multiview_qa.py desk_photo.jpg out/v01/matched.png out/v01/audit_1view.png --ref-mask mask.png --minimum 0.82
+python KIT/multiview_qa.py desk_photo.jpg out/v01/matched.png out/v01/audit_1view.png --ref-mask mask.png --minimum 0.82
 # Full turnaround sheet auto-crop QA (e.g. 2x4 = 8 views):
-python multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80 --min-texture-ratio 0.62 --report out/review/qa.json
+python KIT/multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80 --min-texture-ratio 0.62 --report out/review/qa.json
 # Every run also fails a view that is plainer than its reference (smooth_area_excess above 0.015; --max-smooth-excess).
 # Figures under 256 px tall are reported as smooth_not_measured instead.
 # Pre-sliced reference folder QA:
-python multiview_qa.py refs/ out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
+python KIT/multiview_qa.py refs/ out/review/ out/review/audit_8view.png --minimum 0.80 --report out/review/qa.json
 ~~~
 
 The overlay marks missing areas in orange and excess in cyan, while gray shows overlap and `dRGB` flags washed-out palettes or lost tints. The command fails when any single view is below the `--minimum` IoU, or when the mean subject color of any view differs by more than 100 RGB units (change it with `--max-color-delta`). Check interior landmarks, small features, highlights and hidden surfaces separately. Inspect the 50 mm perspective `hero.png` and 48-sample 85 mm `macro.png` under a second light direction. Record visible discrepancies and which views were inferred.
