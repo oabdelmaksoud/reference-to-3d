@@ -143,9 +143,11 @@ def check_pieces(objects: Sequence[Any], rays: int = 40) -> Tuple[Dict[str, Any]
 
     core_low = min((p[:, 2].min() for p, n in zip(points, owners) if n in found and not found[n]["over"]), default=low[2])
     if core_low - low[2] > STANDS * size:
-        feet = owners[int(np.argmin([p[:, 2].min() for p in points]))]
+        lowest = int(np.argmin([p[:, 2].min() for p in points]))
+        feet = owners[lowest] or solid[lowest].name
         notes.append(f"The core ends {1000 * (core_low - low[2]):.0f} mm above the floor. Without {feet} the model hangs "
-                     "in the air: carry the core on down, for a figure with feet inside the boots.")
+                     "in the air. If it is a figure, or stands on its core, carry the core on down: feet inside the "
+                     "boots. Wheels, tassels and other parts that belong below the core can stay as they are.")
     for (name, under), (seen, through) in poked.items():
         if through > max(3, POKE_SHARE * (seen + through)):
             notes.append(f"{under} shows through the piece {name}. Build {name} with cover() from soft_details.py, "
@@ -422,14 +424,14 @@ def _array(model: Glb, index: int) -> Optional[np.ndarray]:
     return np.ndarray((accessor["count"], width), kind, model.data, start, (step, kind.itemsize))
 
 
-def _area(model: Glb, prim: Dict[str, Any]) -> float:
-    """Return how much surface a primitive has, so that a dense little knob does not pass for the main part."""
+def _area(model: Glb, prim: Dict[str, Any], world: np.ndarray) -> float:
+    """Return how much surface a primitive has at its size in the scene, so that a dense little knob does not pass for the main part."""
     points = _array(model, prim["attributes"]["POSITION"])
     order = _array(model, prim["indices"]) if "indices" in prim else None
     if points is None or prim.get("mode", 4) != 4 or ("indices" in prim and order is None):
         return 0.0
     order = np.arange(len(points)) if order is None else order.ravel()
-    corners = points.astype(float)[order[: len(order) // 3 * 3]].reshape(-1, 3, 3)
+    corners = (points.astype(float) @ world[:3, :3].T)[order[: len(order) // 3 * 3]].reshape(-1, 3, 3)
     return float(np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1).sum() / 2)
 
 
@@ -449,12 +451,14 @@ def recolor(model: Glb, name: str, color: str, material: Optional[str] = None) -
     names = {i: doc["materials"][i].get("name", str(i)) for i in entry["materials"]}
     if material is None:
         weight: Dict[int, float] = {}
+        parents = _parents(doc)
         for i in entry["nodes"]:
             if FIBERS.search(doc["nodes"][i].get("name", "")):
                 continue
+            world = _world(doc, i, parents)
             for prim in doc["meshes"][doc["nodes"][i]["mesh"]]["primitives"]:
                 if "material" in prim:
-                    weight[prim["material"]] = weight.get(prim["material"], 0) + _area(model, prim)
+                    weight[prim["material"]] = weight.get(prim["material"], 0) + _area(model, prim, world)
         chosen = max(weight, key=weight.get) if weight else entry["materials"][0]
     else:
         chosen = next((i for i, n in names.items() if n == material), None)
@@ -495,6 +499,19 @@ def _matrix(node: Dict[str, Any]) -> np.ndarray:
     return out
 
 
+def _parents(doc: Dict[str, Any]) -> Dict[int, int]:
+    return {c: i for i, n in enumerate(doc["nodes"]) for c in n.get("children", [])}
+
+
+def _world(doc: Dict[str, Any], at: int, parents: Dict[int, int]) -> np.ndarray:
+    """Return where a node stands in the scene, with everything it hangs from."""
+    world = _matrix(doc["nodes"][at])
+    while at in parents:
+        at = parents[at]
+        world = _matrix(doc["nodes"][at]) @ world
+    return world
+
+
 def replace(model: Glb, name: str, donor: Glb, donor_name: str) -> Glb:
     """Return the model with a piece swapped for one from another model, at the place it has there.
 
@@ -506,13 +523,9 @@ def replace(model: Glb, name: str, donor: Glb, donor_name: str) -> Glb:
     others = [n for n in list_pieces(model) if n != name]
     if donor_name in others:
         raise ValueError(f"the model already has a piece {donor_name}")
-    parents = {c: i for i, n in enumerate(donor.doc["nodes"]) for c in n.get("children", [])}
-    placed = []
+    parents, placed = _parents(donor.doc), []
     for i in new["nodes"]:
-        world, at = _matrix(donor.doc["nodes"][i]), i
-        while at in parents:
-            at = parents[at]
-            world = _matrix(donor.doc["nodes"][at]) @ world
+        world = _world(donor.doc, i, parents)
         node = {k: copy.deepcopy(v) for k, v in donor.doc["nodes"][i].items()
                 if k not in ("children", "matrix", "translation", "rotation", "scale")}
         if not np.allclose(world, np.eye(4)):
@@ -525,6 +538,10 @@ def replace(model: Glb, name: str, donor: Glb, donor_name: str) -> Glb:
     part = _compact(Glb(part, donor.data))
     base = remove(model, name)
     doc = base.doc
+    for node in doc["nodes"]:  # what lay over the old piece lies over the new one
+        extras = node.get("extras") or {}
+        if name in str(extras.get(OVER, "")).split(","):
+            extras[OVER] = ",".join(donor_name if n == name else n for n in extras[OVER].split(","))
     pad = -len(base.data) % 4
     shift = {kind: len(doc.get(kind, [])) for kind in
              ("meshes", "materials", "textures", "samplers", "images", "accessors", "bufferViews")}

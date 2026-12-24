@@ -423,10 +423,47 @@ def _pin_patches(base, direction, length=0.045, shaft_r=0.0011, head_r=0.0048):
     return shaft_patches, head_patches
 
 
-def lathe(name, origin, axis, profile_rz, mat, nu=36):
-    """Build a watertight revolved solid from (radius, distance_along_axis) pairs."""
+def lathe(name, origin, axis, profile_rz, mat, nu=36, tile=None):
+    """Build a watertight revolved solid from (radius, distance_along_axis) pairs.
+
+    ``tile`` is the real size of the material's texture in metres. The texture then runs round the part, so
+    ``brushed`` gives the fine rings of spun metal. For marks that lie any way, see lay_texture().
+    """
     p, f, uv = _lathe_patch(origin, axis, profile_rz, nu=nu)
+    if tile is not None:
+        if tile <= 0:
+            raise ValueError("tile is the size of the texture in metres")
+        prof = np.asarray(profile_rz, float)
+        along = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(prof, axis=0), axis=1))])
+        around = np.linspace(0, max(1, round(TAU * prof[:, 0].max() / tile)), nu + 1)
+        uv = np.stack(np.meshgrid(around, along / tile), -1).reshape(-1, 2)
     return mesh(name, p, f, mat, uv, join=True)
+
+
+def lay_texture(obj, tile):
+    """Lay the texture on a hard part at its real size, ``tile`` metres, from the side each face looks to.
+
+    It neither stretches nor crowds at a pole or on a flat end, which suits marks without a direction:
+    ``hammered``, ``aged_metal``, ``stone``. Give the part back.
+    """
+    if tile <= 0:
+        raise ValueError("tile is the size of the texture in metres")
+    data = obj.data
+    points = np.empty(len(data.vertices) * 3, dtype='f')
+    data.vertices.foreach_get("co", points)
+    order = np.empty(len(data.loops), dtype='i')
+    data.loops.foreach_get("vertex_index", order)
+    normals = np.empty(len(data.polygons) * 3, dtype='f')
+    data.polygons.foreach_get("normal", normals)
+    counts = np.empty(len(data.polygons), dtype='i')
+    data.polygons.foreach_get("loop_total", counts)
+    side = np.repeat(np.abs(normals.reshape(-1, 3)).argmax(axis=1), counts)
+    spots = points.reshape(-1, 3)[order] / tile
+    pairs = np.array([(1, 2), (0, 2), (0, 1)])[side]  # the two directions across the one each face looks to
+    layer = data.uv_layers.active or data.uv_layers.new()
+    layer.data.foreach_set("uv", np.take_along_axis(spots, pairs, axis=1).astype('f').ravel())
+    data.update()
+    return obj
 
 
 def torus(name, center, normal_axis, major_r, minor_r, mat, nu=36, nv=14, oval_aspect=1.0, major_dir=None):

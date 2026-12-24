@@ -55,7 +55,7 @@ python3 KIT/multiview_qa.py reference.png out/v01/matched.png out/v01/audit.png 
 python3 KIT/multiview_qa.py --sheet sheet.jpg --grid 2x4 out/v01/ out/v01/audit.png --minimum 0.80 --plan plan.json
 ```
 
-Add `--ref-mask mask.png` when the background is busy. A sheet that turns the other way round is matched up for you, with a `NOTE`.
+Add `--ref-mask mask.png` when the background is busy, and `--ref-cut top` (or another side) when the picture cuts the object off there. A sheet that turns the other way round is matched up for you, with a `NOTE`.
 
 **Passing is where the work starts.** The numbers catch outline, color and plainness faults; a figure with slabs for hair and blocks for shoes passes. So after every run:
 

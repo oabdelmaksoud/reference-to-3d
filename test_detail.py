@@ -114,7 +114,7 @@ class DetailTests(unittest.TestCase):
                     self.assertLess(abs(np.linalg.norm(n, axis=2) - 1).max(), .012)
                 with Image.open(folder / "orm.png") as im:
                     orm = np.asarray(im)
-                    self.assertTrue((orm[:, :, 2] == (255 if kind == "brushed" else 0)).all())
+                    self.assertTrue((orm[:, :, 2] == (255 if kind in ("brushed", "hammered", "aged_metal") else 0)).all())
                 with Image.open(folder / "color.jpg") as im:
                     self.assertEqual(im.size, (512, 512))
                     self.assertGreater(np.asarray(im).std(), 0)
@@ -827,6 +827,11 @@ class DetailTests(unittest.TestCase):
         self.assertEqual(new.doc["nodes"][names.index("Shell.fibers")]["matrix"][12:15], [0, 1, 2])
         view = new.doc["bufferViews"][new.doc["images"][0]["bufferView"]]
         self.assertEqual(new.data[view["byteOffset"]:][:5], b"IMAGE")
+        worn = self._dressed_glb()
+        worn.doc["nodes"][2]["extras"] = {"piece": "Satchel", "piece_over": "Body,Coat"}
+        after = pieces.replace(worn, "Coat", self._dressed_glb(("Doll", "Raincoat")), "Raincoat")
+        self.assertEqual(sorted(pieces.list_pieces(after)["Satchel"]["over"]), ["Body", "Raincoat"])
+        self.assertEqual(pieces.list_pieces(worn)["Satchel"]["over"], ["Body", "Coat"])
         rigged = self._dressed_glb()
         rigged.doc["skins"] = [{"joints": [0]}]
         with self.assertRaisesRegex(ValueError, "rigged"):
@@ -869,6 +874,47 @@ class DetailTests(unittest.TestCase):
         by_name = {m["name"]: m for m in blue["materials"]}
         self.assertEqual(by_name["Material"]["emissiveFactor"], [0, 0, 1])
         self.assertNotIn("pbrMetallicRoughness", by_name["Material.001"])
+        spots[3:] *= 200  # the knob is drawn large and made small by the node it hangs from
+        doc["nodes"][1].pop("extras")
+        doc["nodes"][1] = {"name": "Holder", "scale": [.005] * 3, "children": [2]}
+        doc["nodes"].append({"name": "Knob", "mesh": 1, "extras": {"piece": "Lamp"}})
+        scaled = {m["name"]: m for m in pieces.recolor(pieces.Glb(doc, spots.tobytes()), "Lamp", "0000ff").doc["materials"]}
+        self.assertIn("pbrMetallicRoughness", scaled["Material"])
+        self.assertNotIn("pbrMetallicRoughness", scaled["Material.001"])
+
+    def test_metal_tiles_are_metal_seamless_and_not_plain(self):
+        line = np.linspace(0, 1, 257)[:, None], np.linspace(0, 1, 257)[None, :]
+        for kind in ("hammered", "aged_metal"):
+            height, color, rough, metal = surfaces.field(kind, line[1], line[0], 5)
+            self.assertEqual(metal, 1)
+            for part in (height, color, rough):
+                np.testing.assert_allclose(part[:, 0], part[:, -1], atol=1e-4)
+                np.testing.assert_allclose(part[0], part[-1], atol=1e-4)
+            self.assertGreater(np.std(color), .03)
+            self.assertTrue(.05 < rough.min() and rough.max() < .8)
+
+    def test_qa_compares_only_as_far_as_a_cut_off_reference_shows(self):
+        def lamp(cord, size=(200, 400)):
+            im = Image.new("RGB", size, "white")
+            d = ImageDraw.Draw(im)
+            d.rectangle((60, size[1] - 110, 140, size[1] - 30), fill=(170, 90, 40))
+            d.rectangle((95, size[1] - 110 - cord, 105, size[1] - 110), fill=(170, 90, 40))
+            return im
+        ref, ren = lamp(60).crop((0, 230, 200, 400)), lamp(250)
+        plain = multiview_qa.compare_pair(ref, ren)[0]
+        cut = multiview_qa.compare_pair(ref, multiview_qa.cut_like_reference(ref, ren, "top"))[0]
+        self.assertLess(plain, .6)
+        self.assertGreater(cut, .95)
+        figure = Image.new("RGB", (400, 600), "white")
+        d = ImageDraw.Draw(figure)
+        d.ellipse((160, 60, 240, 140), fill=(90, 40, 40))
+        d.rectangle((140, 140, 260, 340), fill=(90, 40, 40))
+        d.polygon([(140, 340), (260, 340), (390, 540), (10, 540)], fill=(90, 40, 40))  # widest where the picture ends
+        waist_up = figure.crop((0, 0, 400, 320))
+        cut = multiview_qa.cut_like_reference(waist_up, figure, "bottom")
+        self.assertGreater(multiview_qa.compare_pair(waist_up, cut)[0], .95)
+        turned = multiview_qa.cut_like_reference(ref.transpose(Image.ROTATE_90), ren.transpose(Image.ROTATE_90), "left")
+        self.assertGreater(multiview_qa.compare_pair(ref.transpose(Image.ROTATE_90), turned)[0], .95)
 
     def test_round_parts_join_at_their_seam_and_poles(self):
         points, faces, _ = detail._lathe_patch((1, 2, 3), (0, -1, 0), [(0, 0), (.008, 0), (.006, .003), (0, .005)], nu=24)

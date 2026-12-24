@@ -455,6 +455,40 @@ def compare_pair(ref_img, ren_img, size=256, ref_mask=None):
     return iou, color_delta, Image.fromarray(diff)
 
 
+CUT_SIDES = ("top", "bottom", "left", "right")
+
+
+def cut_like_reference(ref_img, ren_img, side, ref_mask=None):
+    """Return the render without what the reference picture cuts off at ``side``.
+
+    A chain that runs out of the picture has no end to line up with. The render is cut where what is left has the
+    proportions of the reference; where several cuts do, the one whose outline fits best is taken.
+    """
+    if side not in CUT_SIDES:
+        raise ValueError(f"the cut side must be one of {', '.join(CUT_SIDES)}")
+    ref, ren = _open_preserve_alpha(ref_img), _open_preserve_alpha(ren_img)
+    m_ref = load_binary_mask(ref_mask, target_size=ref.size) if ref_mask is not None else extract_foreground_mask(ref)
+    m_ren = extract_foreground_mask(ren)
+    if not m_ref.any() or not m_ren.any():
+        return ren
+    turn = {"top": 0, "right": 1, "bottom": 2, "left": 3}[side]  # quarter turns that bring the cut side up
+    a, b = np.rot90(m_ref, turn), np.rot90(m_ren, turn).copy()
+    (ya, xa), rows = np.where(a), np.flatnonzero(b.any(axis=1))[::-1]  # from the far end towards the cut
+    left = np.minimum.accumulate(b[rows].argmax(axis=1))
+    right = np.maximum.accumulate(b.shape[1] - b[rows][:, ::-1].argmax(axis=1))
+    shape = (rows[0] + 1 - rows) / (right - left)
+    off = np.abs(np.log(shape * (np.ptp(xa) + 1) / (np.ptp(ya) + 1)))
+    near = np.flatnonzero(off <= off.min() + 0.03)
+    goal = bbox_align_mask(a, 128, 4)
+
+    def fit(cut):
+        part = bbox_align_mask(b[cut:], 128, 4)
+        return (part & goal).sum() / max((part | goal).sum(), 1)
+    b[:max((int(rows[k]) for k in near[::max(1, len(near) // 40)]), key=fit)] = False
+    keep = np.rot90(b, -turn)
+    return Image.fromarray(np.dstack([np.asarray(ren.convert("RGB")), (keep * 255).astype(np.uint8)]), "RGBA")
+
+
 def _figure_crop(img, mask, size):
     """Return the figure cut out at its bounding box as an RGB array of (width, height) ``size`` and its mask."""
     ys, xs = np.where(mask)
@@ -790,6 +824,8 @@ if __name__ == "__main__":
     cli.add_argument("--max-smooth-excess", type=float, default=MAX_SMOOTH_EXCESS,
                      help="Largest share of the figure that may be plain in any view beyond what is plain "
                           "in the reference (default: %(default)s)")
+    cli.add_argument("--ref-cut", choices=CUT_SIDES, default=None,
+                     help="Side at which the reference picture cuts the object off: the render is compared only as far")
     cli.add_argument("--plan", type=Path, default=None,
                      help="Plan of the pieces (docs/PIECES.md): saves a picture of every piece beside its reference, "
                           "and fails if one is missing from report.json beside the renders")
@@ -829,6 +865,8 @@ if __name__ == "__main__":
                     raise SystemExit(f"Expected matching view counts (found {len(refs)} refs vs {len(rens)} renders)")
                 pairs = [(f"v{i}_{r.stem}", r, n) for i, (r, n) in enumerate(zip(refs, rens))]
 
+    if args.ref_cut:
+        pairs = [(p[0], p[1], cut_like_reference(p[1], p[2], args.ref_cut, p[3] if len(p) > 3 else None), *p[3:]) for p in pairs]
     summary = audit_views(pairs, args.output, args.report)
     print(json.dumps(summary, indent=2))
     close = args.output.with_name(f"{args.output.stem}_closeups.png")

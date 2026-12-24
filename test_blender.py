@@ -1619,6 +1619,24 @@ class RoundParts(unittest.TestCase):
         self.assertAlmostEqual(max(us) - min(us), 2, places=4)  # the texture still runs all the way round
 
 
+class HardTextures(unittest.TestCase):
+    def test_texture_keeps_its_real_size_on_every_side(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        metal = detail.material("Iron", "888888", metal=1)
+        pot = detail.lathe("Pot", (0, 0, 0), (0, 0, 1), [(0, 0), (.1, 0), (.1, .08), (0, .08)], metal, nu=48, tile=.05)
+        other = pot.copy()
+        other.data = pot.data.copy()
+        for obj in (pot, detail.lay_texture(other, .05)):
+            uv = np.array([c.uv for c in obj.data.uv_layers[0].data]).reshape(-1, 3, 2)
+            at = np.array([[obj.data.vertices[k].co for k in p.vertices] for p in obj.data.polygons])
+            side = np.array([abs(p.normal.z) < .1 for p in obj.data.polygons])
+            for faces in (side, ~side) if obj is not pot else (side,):
+                a, b = uv[faces], at[faces]
+                area = np.abs(np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])).sum()
+                real = np.linalg.norm(np.cross(b[:, 1] - b[:, 0], b[:, 2] - b[:, 0]), axis=1).sum() / .05 ** 2
+                self.assertTrue(.75 < area / real < 1.1, area / real)
+
+
 class Pieces(unittest.TestCase):
     """A piece can be taken off: nothing under it may be missing or left in the air."""
 

@@ -7,7 +7,9 @@ import numpy as np
 from PIL import Image
 
 KINDS = ("wool", "felt", "oatmeal_linen", "aged_leather",
-         "brushed", "wood", "stone", "leather", "ceramic", "burlap", "organza")
+         "brushed", "wood", "stone", "leather", "ceramic", "burlap", "organza",
+         "hammered", "aged_metal")
+DENTS = 9  # hammer marks along each side of a tile
 
 # Fixed physical-frequency noise tile (512x512) sampled bilinearly so continuous
 # grain and normal relief remain resolution-invariant from 512 up to 8192.
@@ -35,6 +37,27 @@ def _periodic_grain(u, v, seed, base_res=512):
     c01 = grid[v1, u0]
     c11 = grid[v1, u1]
     return (c00 * (1 - du) + c10 * du) * (1 - dv) + (c01 * (1 - du) + c11 * du) * dv
+
+
+def _tarnish(u, v, seed):
+    """Return soft uneven patches, about -1..1, at several sizes."""
+    return sum(w * _periodic_grain(u, v, seed + k, base_res=n) for k, (n, w) in enumerate(((5, .5), (13, .3), (37, .2))))
+
+
+def _hammer_marks(u, v, seed):
+    """Return overlapping shallow dents with soft ridges between them: 0 in the middle of a dent, 1 on a ridge."""
+    rng = np.random.default_rng(int(seed) + 11)
+    shift, weight = rng.uniform(.15, .85, (DENTS, DENTS, 2)), rng.uniform(0, .25, (DENTS, DENTS))
+    x, y = np.broadcast_arrays(np.asarray(u, dtype=np.float32) % 1.0 * DENTS, np.asarray(v, dtype=np.float32) % 1.0 * DENTS)
+    i, j = np.floor(x).astype(int), np.floor(y).astype(int)
+    first = second = np.full(x.shape, 9.0, dtype=np.float32)
+    for di in (-1, 0, 1):
+        for dj in (-1, 0, 1):
+            a, b = i + di, j + dj
+            at = shift[b % DENTS, a % DENTS]
+            far = np.hypot(a + at[..., 0] - x, b + at[..., 1] - y) + weight[b % DENTS, a % DENTS]
+            first, second = np.minimum(first, far), np.minimum(second, np.maximum(first, far))
+    return 1.0 - np.clip((second - first) / .55, 0, 1) ** .8
 
 
 def field(kind, u, v, seed):
@@ -92,6 +115,15 @@ def field(kind, u, v, seed):
     if kind == "brushed":
         lines = np.sin(301 * b + .3 * wave) + .55 * np.cos(173 * b + wave)
         return .08 * lines + .018 * grain, .92 + .023 * lines, .33 + .065 * lines + .025 * grain, 1
+    if kind == "hammered":
+        ridge, old = _hammer_marks(u, v, seed), _tarnish(u, v, seed + 300)
+        return (.55 * ridge - .3 + .01 * grain, .84 + .08 * ridge + .10 * old - .05 * np.maximum(old, 0) ** 2,
+                .30 - .07 * ridge - .07 * old + .02 * grain, 1)
+    if kind == "aged_metal":
+        old = _tarnish(u, v, seed + 300)
+        way = _periodic_grain(u, v, seed + 77, base_res=64)
+        scratch = np.maximum(0, np.sin(211 * a + 47 * b + 2 * way)) ** 24 + np.maximum(0, np.sin(61 * a - 197 * b + 2 * way)) ** 24
+        return (.03 * old - .05 * scratch + .012 * grain, .84 + .13 * old + .05 * scratch, .34 - .10 * old - .06 * scratch + .02 * grain, 1)
     if kind == "wood":
         rings = np.sin(19 * a + 3 * wave + np.cos(2 * b))
         pores = np.maximum(0, np.sin(129 * a + wave + 2 * b)) ** 8

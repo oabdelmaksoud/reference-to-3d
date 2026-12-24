@@ -90,7 +90,7 @@ python3 -m pip install -r .agents/skills/reference-to-3d/requirements.txt
 cd .agents/skills/reference-to-3d
 python3 check_setup.py   # finds Blender and says what is missing
 
-# 2. Build & QA a baseline example (exports GLB, .blend, renders, report.json)
+# 2. Build & QA a baseline example (exports GLB, renders, report.json; add --blend for the .blend)
 blender -b --factory-startup --python-exit-code 1 -P studio.py -- examples.py out/radio radio
 
 # 3. Generate PBR tiles and run the v2 hybrid study (burlap + organza BLEND + brass CAD props)
@@ -141,12 +141,12 @@ flowchart LR
 | Stage | Modules | Capabilities & Automated Gates |
 | --- | --- | --- |
 | **Geometry & Modularity** | [sections.py](sections.py), [detail.py](detail.py), [segment_parts.py](segment_parts.py), [sleeve.csv](sleeve.csv) | Front/side or single-view (`depth_ratio`) measured cross-sections; watertight `gear`, `chain`, `lathe`, `pin`, `bow`, `pleated_surface`, `curl_lock`, `organic_displace`, `knit_displace`, `running_stitch`, `felt_fuzz`, `pack_uv_atlas`; depth-buffered 2D-to-3D part splitting with UV-seam welding (`weld_eps=1e-4`), `locked_labels`, multi-modal RGB + roughness + metallic + normal Potts-MRF (`refine_labels_multimodal_mrf`), 3D k-NN speckle QA (`audit_label_cleanliness`), and fused-contact severing + watertight loop capping (`sever_contact_and_recess`, `separate_contacts_in_blender`) |
-| **PBR, Shaders & Retopo** | [surfaces.py](surfaces.py), [pack_swatch.py](pack_swatch.py), [shader_dsl.py](shader_dsl.py), [retopo_bake.py](retopo_bake.py) | 11 resolution-invariant procedural PBR tiles (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `wood`, `stone`, `leather`, `ceramic`) with 8- or 16-bit normal/height PNG export (`--bit-depth 16 --height`) and anisotropic `--tangent` flow maps; 2×2 periodic swatch seam sealing; ShaderAgent-compatible DSL; QuadriFlow quad retopology + Cycles Normal/AO/Diffuse baking (`quad_retopo_and_bake`) and WebP/Draco GLB optimization (`optimize_glb_realtime`) |
+| **PBR, Shaders & Retopo** | [surfaces.py](surfaces.py), [pack_swatch.py](pack_swatch.py), [shader_dsl.py](shader_dsl.py), [retopo_bake.py](retopo_bake.py) | 13 resolution-invariant procedural PBR tiles (`wool`, `felt`, `oatmeal_linen`, `aged_leather`, `burlap`, `organza`, `brushed`, `hammered`, `aged_metal`, `wood`, `stone`, `leather`, `ceramic`) with 8- or 16-bit normal/height PNG export (`--bit-depth 16 --height`) and anisotropic `--tangent` flow maps; 2×2 periodic swatch seam sealing; ShaderAgent-compatible DSL; QuadriFlow quad retopology + Cycles Normal/AO/Diffuse baking (`quad_retopo_and_bake`) and WebP/Draco GLB optimization (`optimize_glb_realtime`) |
 | **Removable Pieces** | [pieces.py](pieces.py), [docs/PIECES.md](docs/PIECES.md) | Models are built as named pieces over a complete core. List, remove, recolor or replace a coat, hat or lid in the finished GLB, without Blender. |
 | **Soft Materials & Painting** | [detail.py](detail.py), [soft_shapes.py](soft_shapes.py), [soft_details.py](soft_details.py), [soft_tiles.py](soft_tiles.py), [reference_paint.py](reference_paint.py) | `soft_surface()` builds a part as burlap, linen, knit, felt, leather or wool in one call, with threads, creases, wear and loose fibers in real sizes; `soft_tiles.py` adds matching 8K maps of single fibers, yarn twist and leather pores; `tufts()` adds thick combed locks for tails and manes; `yarn()` makes plied strands; `paint_from_reference()` puts the wear and stains of a turnaround sheet on the model |
 | **Studio & QA** | [studio.py](studio.py), [reference_view.py](reference_view.py), [multiview_qa.py](multiview_qa.py), [compare_masks.py](compare_masks.py) | Headless Cycles renderer (`--id-map`, `--light-sweep`, `--match-view`, `--turntable8`, `--auto-rig`, `--final-size=8192` for 8K pictures); GLB round-trip parity (`< 0.1 mm` bound drift, linear tint, ORM, `BLEND` checks); 1-view / sheet Silhouette IoU (RGBA alpha, studio white, or `--ref-mask`), shadow trimming, signed proportion diagnostics, and tactile texture-energy grading |
 | **Rigging & Worker** | [auto_rig.py](auto_rig.py), [surface_pieces.py](surface_pieces.py), [stiff_parts.py](stiff_parts.py), [rig_utils.py](rig_utils.py) | 5 parametric skeletons, part-bounds seam fitting, Dual-Quaternion continuous 3D Gaussian or surface Laplacian heat-diffusion skinning (`--skinning capsule\|heat`), 2-bone sagittal leg IK foot grounding, damped-spring secondary physics (ears/tails), Umeyama alignment, $C^0$ soft top-4 glTF weights, deformation & physics QA (`audit_rig_deformation`, `audit_pose_physics`), AgX lookdev, and stdlib HTTP Blender worker |
-| **Examples, Tests & Guides** | [examples.py](examples.py), [examples_soft.py](examples_soft.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 79 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](docs/PRECISION.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
+| **Examples, Tests & Guides** | [examples.py](examples.py), [examples_soft.py](examples_soft.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 96 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](docs/PRECISION.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
 
 ---
 
@@ -186,7 +186,7 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 
 ## Testing & CI
 
-Run the 94 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
+Run the 96 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
 
 ```sh
 python3 -m pip install -r requirements.txt
