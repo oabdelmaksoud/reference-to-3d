@@ -655,6 +655,20 @@ class DetailTests(unittest.TestCase):
                     names = [re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in heads]
                     self.assertIn(anchor, names, f"{page.name} links to {link}#{anchor}")
 
+    def test_plugin_files_agree_with_the_skill(self):
+        import re
+        kit = Path(__file__).resolve().parent
+        plugin = json.loads((kit / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        market = json.loads((kit / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+        skill = re.search(r"^name: (.+)$", (kit / "SKILL.md").read_text(encoding="utf-8"), re.M).group(1)
+        self.assertEqual([entry["name"] for entry in market["plugins"]], [skill])
+        self.assertEqual(plugin["name"], skill)
+        self.assertEqual(market["plugins"][0]["source"], "./")
+        self.assertRegex(plugin["version"], r"^\d+\.\d+\.\d+$")
+        # Either of these would stop the SKILL.md beside this file from loading as the plugin's skill.
+        self.assertNotIn("skills", plugin)
+        self.assertFalse((kit / "skills").exists())
+
     def test_soft_shapes_have_their_size_and_face_outward(self):
         import soft_shapes
         u, v = np.meshgrid(np.linspace(0, 1, 121), np.linspace(0, 1, 121))

@@ -1,0 +1,12 @@
+{
+  "name": "reference-to-3d-kit",
+  "description": "The Reference to 3D kit for Blender",
+  "owner": { "name": "Omar Abdelmaksoud" },
+  "plugins": [
+    {
+      "name": "reference-to-3d",
+      "source": "./",
+      "description": "Turn a picture or a text brief into a finished 3D model in Blender"
+    }
+  ]
+}

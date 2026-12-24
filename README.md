@@ -72,6 +72,16 @@
 
 **Requirements**: Blender 4.2–5.3, Python 3.11+, `numpy`, and `pillow`. Optional: `ffmpeg` (for H.264 MP4 animation reels) and `scipy` (accelerates `cKDTree` queries; pure-NumPy fallback is built in). `requirements.txt` installs into your system Python; scripts run inside Blender do not need Pillow, except `--optimize-realtime`. Without Pillow in Blender's own Python, that flag leaves the realtime GLB unchanged and says so in the report; run step 7 on the file instead.
 
+**As a plugin.** In Claude Code, run this in a session, then start a new one:
+
+```text
+/plugin install reference-to-3d --marketplace oabdelmaksoud/reference-to-3d
+```
+
+Then ask for a 3D model and attach the picture. A local clone works too: give its path in place of `oabdelmaksoud/reference-to-3d`. The plugin does not install Blender or the Python packages; the skill's first step checks for them.
+
+**As a skill folder, for Codex and other assistants, or on its own.** Codex does not load this plugin's skill, so clone the kit into its skills folder instead: `.agents/skills` in a project, or `~/.agents/skills` for every project.
+
 ```sh
 # 1. Install as a coding-agent skill (or clone standalone)
 git clone https://github.com/oabdelmaksoud/reference-to-3d.git .agents/skills/reference-to-3d
@@ -175,7 +185,7 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 
 ## Testing & CI
 
-Run the 77 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
+Run the 78 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
 
 ```sh
 python3 -m pip install -r requirements.txt
