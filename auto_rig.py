@@ -137,7 +137,7 @@ def _body_x_extent(v: np.ndarray, z_lo: float, z_hi: float) -> Tuple[float, floa
     widths = [float(np.ptp(g)) for g in groups]
     kept = [g for g, w in zip(groups, widths) if w >= 0.35 * max(widths)]
     if len(kept) < len(groups) - 1:  # several thin groups are the corners of a coarse body, not a staff
-        kept = groups
+        return math.nan, math.nan
     low, high = np.percentile(np.concatenate(kept), [3.0, 97.0])
     return float(low), float(high)
 
@@ -162,12 +162,29 @@ def _body_center_x(v: np.ndarray, part_bounds: Optional[PartBounds]) -> float:
     if len(centers) < 3:
         # Measure the feet and the head from the points instead, where there are enough of them.
         # Without named parts, measure every height: a raised arm shifts only the bands it crosses.
-        bands = [(0.0, 0.10), (0.80, 1.0)] if core else [(0.1 * i, 0.1 * (i + 1)) for i in range(10)]
+        ends = [(0.0, 0.10), (0.80, 1.0)]
+        bands = ends if core else [(0.1 * i, 0.1 * (i + 1)) for i in range(10)]
         slices = [_body_x_extent(v, z_lo, z_hi) for z_lo, z_hi in bands]
-        centers += [0.5 * (low + high) for low, high in slices if not math.isnan(low)]
+        measured = [0.5 * (low + high) for low, high in slices if not math.isnan(low)]
+        if len(measured) <= len(bands) // 2:  # too coarse to tell the body from what it holds
+            slices = [_slice_x_extent(v, z_lo, z_hi, math.nan) for z_lo, z_hi in ends]
+            measured = [0.5 * (low + high) for low, high in slices if not math.isnan(low)]
+            if not core:
+                measured.append(0.5 * float(v[:, 0].min() + v[:, 0].max()))
+        centers += measured
     if not centers:
         centers.append(0.5 * float(v[:, 0].min() + v[:, 0].max()))
     return float(np.median(centers))
+
+
+def _outer_arm_ends(v: np.ndarray, cx: float, z_lo: float, z_hi: float) -> Tuple[float, float]:
+    """Return how far the hands reach sideways and their height, from the outermost points in a height range."""
+    band = v[(v[:, 2] > z_lo) & (v[:, 2] < z_hi)]
+    if len(band) < 12:
+        return 0.28 * float(np.ptp(v[:, 0])), 0.5 * (z_lo + z_hi)
+    reach = np.abs(band[:, 0] - cx)
+    arm_x = float(np.percentile(reach, 99.0))
+    return arm_x, float(np.median(band[reach >= 0.92 * arm_x, 2]))
 
 
 def detect_category(
@@ -326,6 +343,18 @@ def fit_skeleton(
             elif b_head is not None:
                 z_neck = float(b_head[0][2])
                 z_head = z_neck + hz * 0.04
+
+            if b_head and b_torso and not (b_sleeve or b_hand) and z_sh > float(b_torso[1][2]):
+                # The head of a big-headed figure takes the height where the arms usually are. Compare with
+                # the body, not the neck: long hair or a hood also brings the neck down.
+                z_sh = z_chest
+                arm_x, z_ha = _outer_arm_ends(v, cx, z_hips, z_neck)
+                z_ha = min(z_ha, z_sh - 0.05 * hz)
+                z_el, z_wr = z_sh + 0.45 * (z_ha - z_sh), z_sh + 0.85 * (z_ha - z_sh)
+                sh_x = 0.42 * arm_x
+                el_x_l, el_x_r = cx - 0.68 * arm_x, cx + 0.68 * arm_x
+                wr_x_l, wr_x_r = cx - 0.90 * arm_x, cx + 0.90 * arm_x
+                hand_x_l, hand_x_r = cx - 0.99 * arm_x, cx + 0.99 * arm_x
 
             b_leg = _match_bounds({n: b for n, b in part_bounds.items() if _names_part(n, LEG_PARTS)}, LEG_PARTS)
             if b_leg is not None and float(b_leg[1][2]) > z0 + LEG_TOP_MIN * hz:
@@ -527,12 +556,21 @@ SKIRT_DROP = 0.04
 # A band up to BELT_HEIGHT tall is a belt and has to move with the body under it.
 BELOW_SHOULDER = 0.08
 BELT_HEIGHT = 0.12
+# How far below the shoulders, in skeleton sizes, a sleeveless top still blends with separate arms.
+ARM_SEAM = 0.12
+# How far below the hips, in skeleton sizes, legs must still be joined to blend into each other, and the
+# height over which that ends below the join.
+JOINED_LEGS = (0.06, 0.12)
+JOIN_FADE = 0.20
+# How quickly a skirt passes from one leg to the other. Cloth in front of a leg mostly follows that leg.
+SKIRT_SPLIT = 1.4
 # Heights relative to the hips, in skeleton sizes, at which an arm whose hand is fused to the body is
 # looked for, and the thickness of each slice.
 FUSED_ARM_LEVELS = tuple(np.linspace(-0.12, 0.24, 13))
 FUSED_ARM_SLICE = 0.03
 # An arm that still has a loose end this long, in skeleton sizes, only touches the body with its elbow.
 FREE_ARM_END = 0.02
+HAND_END = 0.05
 # How close, in skeleton sizes, a patch or panel must be to a surface to move with it.
 HOST_REACH = 0.004
 # How close a pocket or holster must be to the body to move with it instead of the nearest limb.
@@ -584,13 +622,14 @@ def choose_piece_limbs(
     -1 for right and 0 for neither. The third is 1 on a skirt or coat hem around both legs, and the
     fourth is the share (0 to 1) of such a point that follows the left leg. The fifth grows from 0 at
     the shoulder to 1 at the hand along an arm whose hand is fused to the body, which holds it still,
-    and is 1 on trousers and skirts, which contain no arm.
+    and is 1 on trousers, skirts and sleeveless tops, which contain no arm. The sixth is 1 where the
+    legs are joined well below the hips, and fades away from the join, so that one leg blends into the other across the join.
 
     A piece off the midline (mitt, cuff, pouch, boot) moves with one limb, because blending from
     leg to arm inside it would tear it. A piece that reaches the midline spans several limbs, but
     below the hips its sleeves and legs are separate branches, and each branch moves with its own limb.
     """
-    hold = np.zeros((len(points), 5))
+    hold = np.zeros((len(points), 6))
     if skel.category not in ("humanoid", "biped_ears") or not len(points):
         return hold
     scale = _skeleton_scale(skel)
@@ -601,11 +640,17 @@ def choose_piece_limbs(
     z_hip = float(skel.heads[skel.bone_names.index("hips"), 2])
     elbow_x = min(abs(float(skel.heads[skel.bone_names.index(bone), 0] - skel.heads[0, 0]))
                   for bone in ("forearm_L", "forearm_R"))
+    arm_length = float(np.linalg.norm(
+        skel.heads[skel.bone_names.index("hand_L")] - skel.heads[skel.bone_names.index("upper_arm_L")]))
     may_be_trousers: List[np.ndarray] = []
+    may_be_tops: List[np.ndarray] = []
+    separate_arms: Set[float] = set()
     for idx in surface_pieces.members_by_piece(pieces).values():
         one_sided = vx[idx].min() > 0.0 or vx[idx].max() < 0.0
         if one_sided and np.abs(vx[idx]).min() > MIDLINE_BLEND * scale:
-            hold[idx] = (1.0 if np.median(nearness[idx]) > 0.5 else -1.0, np.sign(vx[idx[0]]), 0.0, 0.0, 0.0)
+            if np.median(nearness[idx]) > 0.5 and np.linalg.norm(np.ptp(points[idx], axis=0)) > 0.5 * arm_length:
+                separate_arms.add(float(np.sign(vx[idx[0]])))
+            hold[idx] = (1.0 if np.median(nearness[idx]) > 0.5 else -1.0, np.sign(vx[idx[0]]), 0.0, 0.0, 0.0, 0.0)
         else:
             spans_limbs[idx] = True
             low, high = points[idx, 2].min(), points[idx, 2].max()
@@ -613,13 +658,22 @@ def choose_piece_limbs(
             is_narrow = np.abs(vx[idx]).max() < elbow_x
             if high < z_shoulder - BELOW_SHOULDER * scale and low < z_hip and is_tall and is_narrow:
                 may_be_trousers.append(idx)
+            elif is_narrow:
+                may_be_tops.append(idx)
     if welded is None or edges is None:
         return hold
 
     for idx in may_be_trousers:
         if not _has_side_branches(idx, points, vx, welded, edges, scale):
             hold[idx, 4] = 1.0
+    if separate_arms == {1.0, -1.0}:
+        # A top without sleeves meets the arms at the shoulders, but lower down they only hang beside it.
+        z_free = z_shoulder - ARM_SEAM * scale
+        for idx in may_be_tops:
+            if not _has_side_branches(idx, points, vx, welded, edges, scale):
+                hold[idx, 4] = 1.0 - _smoothstep(z_free, z_free + 0.5 * ARM_SEAM * scale, points[idx, 2])
     all_edges = edges
+    joined: List[np.ndarray] = []
     for level in BRANCH_LEVELS:
         top = z_hip + level * scale
         below = spans_limbs & (points[:, 2] < top)
@@ -635,6 +689,8 @@ def choose_piece_limbs(
             if min(left, right) > MIDLINE_OVERLAP * (left + right):
                 if level == BRANCH_LEVELS[0]:
                     _hold_skirt(hold, idx, points, vx, all_edges, skel, top, scale)
+                    if not hold[idx, 2].any():
+                        joined.append(idx)
                 continue
             limb = 1.0 if np.median(nearness[idx]) > 0.5 else -1.0
             firmness = 1.0 - _smoothstep(top - BRANCH_BLEND * scale, top, points[idx, 2])
@@ -642,6 +698,7 @@ def choose_piece_limbs(
             firmer = (firmness > np.abs(hold[idx, 0])) & (hold[idx, 2] == 0.0)
             hold[idx[firmer], 0] = limb * firmness[firmer]
             hold[idx[firmer], 1] = 1.0 if left > right else -1.0
+    _blend_joined_legs(hold, joined, points, vx, all_edges, z_hip, scale)
     _hold_fused_arms(hold, points, vx, nearness, welded, all_edges, spans_limbs, skel, scale)
     return hold
 
@@ -684,7 +741,7 @@ def _has_side_branches(
 
 def _has_loose_end(
     points: np.ndarray, off_midline: np.ndarray, welded: np.ndarray, edges: np.ndarray,
-    may_be_arm: np.ndarray, tube: np.ndarray, scale: float,
+    may_be_arm: np.ndarray, tube: np.ndarray, loose_length: float, scale: float,
 ) -> bool:
     """Tell whether an arm joined to the body lower down still ends in a free forearm or hand.
 
@@ -694,39 +751,48 @@ def _has_loose_end(
     cut = np.zeros(len(points), dtype=bool)
     cut[tube] = True
     walk = may_be_arm & ~cut
-    used = edges[walk[edges].all(axis=1)]
-    lengths = np.linalg.norm(points[used[:, 0]] - points[used[:, 1]], axis=1)
-    neighbours: Dict[int, List[Tuple[int, float]]] = {}
-    for a, b, length in zip(welded[used[:, 0]].tolist(), welded[used[:, 1]].tolist(), lengths.tolist()):
-        neighbours.setdefault(a, []).append((b, length))
-        neighbours.setdefault(b, []).append((a, length))
-    distance = np.full(int(welded.max()) + 1, np.inf)
-    near_body = np.unique(welded[walk & (off_midline < MIDLINE_BLEND * scale)])
-    distance[near_body] = 0.0
-    queue = [(0.0, place) for place in near_body.tolist()]
-    while queue:
-        so_far, place = heapq.heappop(queue)
-        if so_far > distance[place]:
-            continue
-        for other, length in neighbours.get(place, ()):
-            if so_far + length < distance[other]:
-                distance[other] = so_far + length
-                heapq.heappush(queue, (so_far + length, other))
-    walked = distance[welded]
-    reached = walk & np.isfinite(walked)
-    if not reached.any():
-        return False
     beside_cut = np.zeros(len(points), dtype=bool)
     beside_cut[edges[cut[edges].any(axis=1)].ravel()] = True
-    # Look at the arm alone: every level would otherwise search the whole mesh again.
-    arm = np.flatnonzero(reached)
+    arm = np.flatnonzero(walk)
+    if not len(arm):
+        return False
     local = np.zeros(len(points), dtype=np.int64)
     local[arm] = np.arange(len(arm))
-    edges = local[edges[reached[edges].all(axis=1)]]
-    walked, welded, beside_cut = walked[arm], welded[arm], beside_cut[arm]
-    for level in np.arange(0.0, float(walked.max()), 0.5 * FREE_ARM_END * scale):
-        for branch in _connected_within(walked > level, welded, edges):
-            if not beside_cut[branch].any() and walked[branch].max() - level > FREE_ARM_END * scale:
+    edges = local[edges[walk[edges].all(axis=1)]]
+    # Join points that touch within a small cell. A dense arm becomes a small graph of the same shape.
+    cell = np.unique(np.floor(points[arm] / (0.25 * loose_length)).astype(np.int64), axis=0, return_inverse=True)[1].ravel()
+    same_place = np.unique(welded[arm], return_inverse=True)[1].ravel()
+    in_cell = edges[cell[edges[:, 0]] == cell[edges[:, 1]]]
+    node = np.unique(surface_pieces.connected_pieces(same_place, in_cell), return_inverse=True)[1].ravel()
+    count = np.bincount(node)
+    center = np.column_stack([np.bincount(node, points[arm, axis]) / count for axis in range(3)])
+    at_cut = np.bincount(node, beside_cut[arm]) > 0
+    at_body = np.bincount(node, off_midline[arm] < MIDLINE_BLEND * scale) > 0
+    links = np.unique(np.sort(node[edges], axis=1), axis=0)
+    links = links[links[:, 0] != links[:, 1]]
+    lengths = np.linalg.norm(center[links[:, 0]] - center[links[:, 1]], axis=1)
+    neighbours: Dict[int, List[Tuple[int, float]]] = {}
+    for a, b, length in zip(links[:, 0].tolist(), links[:, 1].tolist(), lengths.tolist()):
+        neighbours.setdefault(a, []).append((b, length))
+        neighbours.setdefault(b, []).append((a, length))
+    walked = np.full(len(center), np.inf)
+    walked[at_body] = 0.0
+    queue = [(0.0, place) for place in np.flatnonzero(at_body).tolist()]
+    while queue:
+        so_far, place = heapq.heappop(queue)
+        if so_far > walked[place]:
+            continue
+        for other, length in neighbours.get(place, ()):
+            if so_far + length < walked[other]:
+                walked[other] = so_far + length
+                heapq.heappush(queue, (so_far + length, other))
+    reached = np.isfinite(walked)
+    if not reached.any():
+        return False
+    nodes = np.arange(len(center))
+    for level in np.arange(0.0, float(walked[reached].max()) - loose_length, 0.5 * loose_length):
+        for branch in _connected_within(reached & (walked > level), nodes, links):
+            if not at_cut[branch].any() and walked[branch].max() - level > loose_length:
                 return True
     return False
 
@@ -771,7 +837,9 @@ def _hold_fused_arms(
         on_side = whole[vx[whole] * side > 0.0]
         may_be_arm = np.zeros(len(points), dtype=bool)
         may_be_arm[on_side] = (nearness[on_side] > 0.5) & (z[on_side] < z_shoulder)
-        if _has_loose_end(points, np.abs(vx), welded, edges, may_be_arm, tube, scale):
+        # No elbow reaches down to a thigh, so what touches there is a hand and its fingers may stick out.
+        loose = HAND_END if low < z_hip - FUSED_ARM_SLICE * scale else FREE_ARM_END
+        if _has_loose_end(points, np.abs(vx), welded, edges, may_be_arm, tube, loose * scale, scale):
             continue
         hold[on_side, 4] = 1.0 - _smoothstep(low, z_shoulder, z[on_side])
 
@@ -805,6 +873,30 @@ def _is_pinched(points: np.ndarray, vx: np.ndarray, edges: np.ndarray, height: f
     return bool(falls_in) and all(falls_in)
 
 
+def _blend_joined_legs(
+    hold: np.ndarray, joined: Sequence[np.ndarray], points: np.ndarray, vx: np.ndarray, edges: np.ndarray,
+    z_hip: float, scale: float,
+) -> None:
+    """Mark the ``joined`` pieces in ``hold`` near the heights where a surface joins the left and right leg.
+
+    They share these heights, so a belt moves with the trousers or body under it.
+    """
+    inside = np.zeros(len(points), dtype=bool)
+    for idx in joined:
+        inside[idx] = True
+    own = edges[inside[edges].all(axis=1)]
+    joins = own[(vx[own[:, 0]] < 0.0) != (vx[own[:, 1]] < 0.0)]
+    if not len(joins):
+        return
+    lowest = float(points[joins, 2].min())
+    is_deep = float(_smoothstep(*JOINED_LEGS, np.array([(z_hip - lowest) / scale]))[0])
+    heights = np.unique(points[joins, 2])
+    z = points[inside, 2]
+    after = np.searchsorted(heights, z)
+    gap = np.minimum(np.abs(z - heights[np.maximum(after - 1, 0)]), np.abs(z - heights[np.minimum(after, len(heights) - 1)]))
+    hold[inside, 5] = is_deep * (1.0 - _smoothstep(0.0, JOIN_FADE * scale, gap))
+
+
 def _hold_skirt(
     hold: np.ndarray, idx: np.ndarray, points: np.ndarray, vx: np.ndarray, edges: np.ndarray,
     skel: SkeletonSpec, top: float, scale: float,
@@ -826,7 +918,7 @@ def _hold_skirt(
         own_edges = edges[inside[edges].all(axis=1)]
         if any(_is_pinched(points, vx, own_edges, height) for height in np.linspace(bottom, top, 8)[1:-1]):
             return
-        left_share = 0.5 + 0.5 * np.clip(vx[idx] / max(left, right), -1.0, 1.0)
+        left_share = 0.5 + 0.5 * np.clip(SKIRT_SPLIT * vx[idx] / max(left, right), -1.0, 1.0)
     hold[idx, 2] = 1.0 - _smoothstep(top - 3.0 * BRANCH_BLEND * scale, top, points[idx, 2])
     hold[idx, 3] = left_share
 
@@ -895,12 +987,14 @@ def compute_capsule_skin_weights(
     # A held piece keeps the limb on its own side right up to x=cx, and in any sliver that crosses it.
     mid_blend = MIDLINE_BLEND * scale
     if hold is None:
-        hold = np.zeros((n_v, 5))
+        hold = np.zeros((n_v, 6))
     held = np.abs(hold[:, 0])
     for bi, reg in enumerate(skel.regions):
         sgn = 1.0 if reg.endswith("_L") or reg in ("leg_FL", "leg_BL") else -1.0
         if sgn > 0.0 or reg.endswith("_R") or reg in ("leg_FR", "leg_BR"):
             by_position = _smoothstep(0.0, mid_blend, sgn * vx)
+            if reg.startswith("leg_"):
+                by_position = np.maximum(by_position, hold[:, 5])
             raw[:, bi] *= (by_position * (1.0 - held) + held * (hold[:, 1] == sgn)).astype(np.float32)
 
     # Purely spatial continuous gates (function ONLY of (x, y, z) -> 100% seam-continuous!)

@@ -848,6 +848,13 @@ link x.Color -> out.Surface
             skel = auto_rig.fit_skeleton(points, category="humanoid", part_bounds=box)
             self.assertAlmostEqual(float(skel.heads[0, 0]), 0.0, delta=0.01)
 
+    def test_long_hair_in_the_head_part_keeps_the_shoulders_up(self):
+        points = np.random.default_rng(0).uniform((-0.45, -0.1, 0.0), (0.45, 0.1, 1.5), (4000, 3))
+        hair = np.random.default_rng(1).uniform((-0.15, -0.1, 0.9), (0.15, 0.1, 1.86), (2000, 3))
+        parts = {name: (p.min(axis=0), p.max(axis=0)) for name, p in (("Body", points), ("Head", hair))}
+        skel = auto_rig.fit_skeleton(np.vstack([points, hair]), category="humanoid", part_bounds=parts)
+        self.assertGreater(float(skel.heads[skel.bone_names.index("upper_arm_L"), 2]), 1.25)
+
     def test_skeleton_of_a_coarse_figure_is_not_centered_on_a_dense_accessory(self):
         rng = np.random.default_rng(0)
         ball = rng.normal(size=(400, 3))
@@ -857,7 +864,7 @@ link x.Color -> out.Surface
         for lean in (0.0, 0.01):  # corners exactly in columns, and corners in narrow groups
             body = np.array([(x + lean * i, y, z) for x in (-0.2, 0.2) for i, y in enumerate((-0.1, 0.1))
                              for z in np.linspace(0, 1.8, 40)])
-            for prop in (ball, staff):
+            for prop in (ball, staff, staff[(staff[:, 2] > 0.6) & (staff[:, 2] < 1.6)]):
                 points = np.vstack([body, prop])
                 lone_ends = [np.percentile(points[:, 0], q) for q in (3.0, 97.0)]
                 skel = auto_rig.fit_skeleton(points, category="humanoid")

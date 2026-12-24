@@ -511,6 +511,41 @@ class LimbSkinning(BlenderCase):
                 near_hand = [(v.co - Vector(hand)).length < 0.08 for v in body.data.vertices]
                 self.assertGreater(self.limb_weights(body, skel, "arm_")[near_hand].min(), 0.8)
 
+    def test_hands_resting_on_the_thighs_do_not_tear(self):
+        body = self.one_piece([
+            [(0.20 * s, 0, 1.40), (0.31 * s, 0, 1.00), (0.19 * s, -0.04, 0.66)] for s in (1, -1)])
+        clips = ["walk", "run", "wave"]
+        arm, _ = self.rig("humanoid", clips, [body])[:2]
+        self.assertLess(auto_rig.audit_rig_deformation(arm, [body], clips)["max_p99_edge_stretch"], 2.2)
+
+    def test_joined_legs_do_not_rip_along_the_join(self):
+        body = self.one_piece([[(0.20 * s, 0, 1.40), (0.36 * s, 0, 0.82)] for s in (1, -1)], leg_x=0.09)
+        arm = self.rig("humanoid", ["run"], [body])[0]
+        ends = np.array([e.vertices[:] for e in body.data.edges])
+        rest = np.array([v.co[:] for v in body.data.vertices])
+        lengths = np.linalg.norm(rest[ends[:, 0]] - rest[ends[:, 1]], axis=1)
+        for track in arm.animation_data.nla_tracks:
+            track.mute = True
+        arm.animation_data.action = bpy.data.actions["run"]
+        for frame in range(0, 25, 4):
+            bpy.context.scene.frame_set(frame)
+            posed = body.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            moved = np.array([v.co[:] for v in posed.vertices])
+            longest = np.linalg.norm(moved[ends[:, 0]] - moved[ends[:, 1]], axis=1)
+            # A hard cut between the legs stretches single edges hundreds of times.
+            self.assertLess((longest / np.maximum(lengths, 1e-6)).max(), 20.0)
+
+    def test_sleeveless_top_ignores_the_arms_beside_it(self):
+        parts = self.body()
+        parts["Sweater"] = sweater = self.cylinder(0.0, 0.78, 1.30, 0.26)
+        sweater.name = "Sweater"
+        clips = ["walk", "run", "wave"]
+        arm, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+            list(parts.values()), category="humanoid", clips=clips)
+        low = [v.co.z < 1.0 for v in sweater.data.vertices]
+        self.assertLess(self.limb_weights(sweater, skel, "arm_")[low].max(), 0.05)
+        self.assertLess(auto_rig.audit_rig_deformation(arm, [sweater], clips)["max_p99_edge_stretch"], 2.2)
+
     def test_big_headed_figure_keeps_its_arms(self):
         # The body, arms and legs are one mesh whose top lies below the shoulders the rig expects.
         for hand in ((0.42, 0, 0.42), (0.52, 0, 0.72)):
@@ -526,8 +561,11 @@ class LimbSkinning(BlenderCase):
                 body = self.fuse(parts)
                 body.name = "Body"
                 head = add_ellipsoid("Head", (0, 0, 1.25), (0.42, 0.40, 0.42))
-                _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
-                    [body, head], category="humanoid", clips=["wave"])
+                clips = ["walk", "wave"]
+                arm, skel, _ = auto_rig.build_rig_and_animations_in_blender(
+                    [body, head], category="humanoid", clips=clips)
+                self.assertLess(skel.heads[skel.bone_names.index("upper_arm_L"), 2], 0.88)  # on the body
+                self.assertLess(auto_rig.audit_rig_deformation(arm, [body], clips)["max_p99_edge_stretch"], 2.5)
                 # The lowest fingertips hang beside the hips and follow the leg, so look at mid-arm.
                 middle = (Vector((0.16, 0, 0.74)) + Vector(hand)) / 2
                 near_elbow = [(v.co - middle).length < 0.09 for v in body.data.vertices]
@@ -650,7 +688,7 @@ class LimbSkinning(BlenderCase):
     def test_stitches_and_patch_move_with_the_torso_under_them(self):
         parts = self.body(arm_x=0.31)
         torso = parts["Torso"]
-        points, faces = [], []
+        points, faces, under = [], [], []
         for poly in torso.data.polygons:
             c = torso.matrix_world @ poly.center
             if not (c.x > 0.15 and c.z < 1.15):
@@ -659,17 +697,19 @@ class LimbSkinning(BlenderCase):
             for shrink in (1.0, 0.3):  # one unwelded patch per polygon, and a small stitch on it
                 faces.append(tuple(range(len(points), len(points) + len(corners))))
                 points += [tuple(c + (p - c) * shrink * 0.98 + c.normalized() * 0.0015) for p in corners]
+                under += [(list(poly.vertices), i, shrink * 0.98) for i in poly.vertices]
         mesh = bpy.data.meshes.new("Stitches")
         mesh.from_pydata(points, [], faces)
         stitches = bpy.data.objects.new("Stitches", mesh)
         bpy.context.collection.objects.link(stitches)
         _, skel, _ = auto_rig.build_rig_and_animations_in_blender(
             [*parts.values(), stitches], category="humanoid", clips=["walk"])
-        at = np.array([v.co for v in stitches.data.vertices])
         for limb in ("leg_", "arm_"):
-            region = np.array([r.startswith(limb) for r in skel.regions])
-            surface = auto_rig.compute_capsule_skin_weights(at, skel)[:, region].sum(axis=1)
-            self.assertLess(np.abs(self.limb_weights(stitches, skel, limb) - surface).max(), 0.01)
+            on_torso = self.limb_weights(torso, skel, limb)
+            surface = np.array([on_torso[face].mean() * (1 - part) + on_torso[corner] * part
+                                for face, corner, part in under])
+            # The torso is coarse, so the stitch takes the nearest corner's weight: up to 0.15 off here.
+            self.assertLess(np.abs(self.limb_weights(stitches, skel, limb) - surface).max(), 0.2)
 
     def test_fibers_follow_the_mitt_they_grow_from(self):
         parts = self.body()
