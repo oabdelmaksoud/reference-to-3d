@@ -6,7 +6,7 @@ Looking at a picture and adjusting numbers by eye stops at some point: sizes and
 
 | Given | Do | What to expect |
 | --- | --- | --- |
-| The real object | About 150 overlapping photos from above, around and below, [a scan](PHOTO_MATCH.md) with `--detail full`, then `scan_pieces.py` | By far the most exact. With ideal computer-made photos: 100% of the surface right for a pot with a chain (its tiniest links came out partly closed), 99% for a figure with loose hair, 94% for one with deep folds and linings that few photos can see into. Real photos do somewhat worse |
+| The real object | 150 to 230 sharp, overlapping photos from above, around and below, [a scan](PHOTO_MATCH.md) with `--detail full`, then `scan_pieces.py` | By far the most exact. With ideal computer-made photos: 100% of the surface right for a pot with a chain (its tiniest links came out partly closed), 99.6% for a figure with loose hair, 94.5% for one with linings and deep folds. Cut into pieces: 100, 98.5 and 95%. Expect less from real photos |
 | A turnaround sheet, or pictures from two or more sides | `shape_fit.py` | Surface right rose from 38 to 55%, 57 to 66% and 90 to 96% on three objects whose true shape was known, from eight outlines each |
 | One picture | Nothing to calculate but the camera: depth stays a guess. Ask for a side view | Almost no gain |
 
@@ -64,6 +64,10 @@ python3 KIT/shape_error.py model.glb truth.glb --minimum 80
 ```
 
 It lays one over the other at the best size, direction and place, and says how much of the surface is right. Both must stand upright and face the same way; otherwise pass `--turn 90`, or `--turn find` for things that are not round.
+
+## When 100% is out of reach
+
+No photo shows an arm inside a sleeve or the inner side of a lining, but the measure counts what lies closely below the outside. A scan without any error would reach 99.1% on the figure with linings. What helped, in this order: photos from below as well, 12 megapixels instead of 4, then the close-ups that `scan_plan.py` asks for. Cutting costs up to about a point, because what a piece covers is the model's guess.
 
 ## What it cannot do
 
