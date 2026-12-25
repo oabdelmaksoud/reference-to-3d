@@ -1281,6 +1281,179 @@ class DetailTests(unittest.TestCase):
     DOTS = ('"""Dots."""\nimport numpy as np\ndef surface_field(u, v, seed):\n'
             '    return .5 * np.sin(8 * np.pi * u) * np.sin(8 * np.pi * v), .9, .5, 0\n')
 
+    def _table_marks(self):
+        """A table and a cupboard seen from a known place. Only the cupboard's size is known."""
+        import scene_view
+        camera = dict(location=[.2, -.6, 1.3], azimuth=4.0, elevation=21.0, roll=1.0, lens=17.0, picture=[2000, 1125])
+        a = np.radians(7.0)
+        turn = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+        table = [(0, 0, .46), (1.1, 0, .46), (1.1, .7, .46), (0, .7, .46), (1.1, 0, 0), (0, 0, 0)]
+        shelf = [(x, 0, z) for x in (0, 1.8) for z in (0, .4)] + [(.6, 0, 0), (1.2, 0, .4)]
+        real = np.concatenate([np.array(table) @ turn.T + (-.4, .9, 0), np.array(shelf) + (-.7, 3.4, 0)])
+        px = scene_view.to_pixels(camera, real)
+        names = {0: 0, 1.1: "w", .7: "d", .46: "h"}
+        marks = [dict(thing="table", xyz=[names[c] for c in p], pixel=list(q)) for p, q in zip(table, px)]
+        marks += [dict(thing="shelf", xyz=list(p), pixel=list(q)) for p, q in zip(shelf, px[len(table):])]
+        given = dict(guess=dict(w=.8, d=.5, h=.6), things=dict(table=dict(at=[0, 1.2]), shelf=dict(at=[-.7, 3.4], fixed=True)), stand=[0, 0, 1.1], marks=marks)
+        return camera, given
+
+    def test_unknown_sizes_are_found_with_the_camera(self):
+        import scene_fit
+        camera, given = self._table_marks()
+        done = scene_fit.fit(given, camera["picture"])
+        self.assertLess(done["miss_px"], .5)
+        np.testing.assert_allclose(done["location"], camera["location"], atol=.02)
+        self.assertAlmostEqual(done["lens"], camera["lens"], delta=.2)
+        for name, size in dict(w=1.1, d=.7, h=.46, **{"table.x": -.4, "table.y": .9, "table.turn": 7.0}).items():
+            self.assertAlmostEqual(done["found"][name], size, delta=.1 if "turn" in name else .02, msg=name)
+        self.assertEqual(done["warnings"], [])
+
+    def test_one_wrong_mark_is_named_and_bends_little(self):
+        import scene_fit
+        camera, given = self._table_marks()
+        given["marks"][8]["pixel"][1] += 90
+        self.assertIn("real size", " ".join(scene_fit.fit({**given, "marks": [
+            {**m, "xyz": [c if not c or isinstance(c, str) else "all" for c in m["xyz"]]} for m in given["marks"]],
+            "guess": {**given["guess"], "all": 1.0}}, camera["picture"])["warnings"]))
+        done = scene_fit.fit(given, camera["picture"])
+        self.assertIn("Mark 9", " ".join(done["warnings"]))
+        self.assertLess(np.linalg.norm(np.array(done["location"]) - camera["location"]), .12)
+        for spoil, message in ((dict(marks=given["marks"][:4]), "cannot settle"), (dict(guess={}), "no guess"), (dict(things={}), "not among")):
+            with self.assertRaisesRegex(ValueError, message):
+                scene_fit.fit({**given, **spoil}, camera["picture"])
+
+    def test_a_round_thing_is_measured_from_its_rim(self):
+        import photo_shapes, scene_view
+        camera = dict(location=[0, 0, 1.2], azimuth=0.0, elevation=30.0, roll=0.0, lens=20.0, picture=[1600, 900])
+        view = photo_shapes.View(camera)
+        turn = np.radians(np.arange(0, 360, 40))
+        rim = scene_view.to_pixels(camera, np.c_[.1 + .05 * np.cos(turn), 1.2 + .05 * np.sin(turn), np.full(9, .54)])
+        near = np.radians([230, 255, 280, 310])
+        foot = scene_view.to_pixels(camera, np.c_[.1 + .05 * np.cos(near), 1.2 + .05 * np.sin(near), np.full(4, .45)])
+        near_foot = foot
+        middle, radius, height = photo_shapes.upright_round(view, photo_shapes.level(.45), rim, foot)
+        np.testing.assert_allclose([*middle, radius, height], [.1, 1.2, .45, .05, .09], atol=.002)
+        self.assertAlmostEqual(view.rise(scene_view.to_pixels(camera, [[.3, 1, .2]])[0], photo_shapes.level(.2),
+                                         scene_view.to_pixels(camera, [[.3, 1, .75]])[0]), .55, delta=.004)
+        self.assertAlmostEqual(view.rise(scene_view.to_pixels(camera, [[1, 9, 0]])[0], photo_shapes.level(0),
+                                         scene_view.to_pixels(camera, [[1, 9, 4]])[0]), 4, delta=.03)
+        foot = scene_view.to_pixels(camera, [[0, 1.5, 0]])[0]
+        for wrong in ((0, 40), (70, -60)):
+            with self.assertRaisesRegex(ValueError, "not lie above"):
+                view.rise(foot, photo_shapes.level(0), foot + wrong)
+        with self.assertRaisesRegex(ValueError, "round rim"):
+            photo_shapes.upright_round(view, photo_shapes.level(.45), scene_view.to_pixels(camera, [(x, y, .54) for x, y in
+                                       ((0, 1.1), (.1, 1.1), (.2, 1.1), (.2, 1.2), (.2, 1.3), (.1, 1.3), (0, 1.3), (0, 1.2))]), near_foot)
+        for high in (.72, 1.5):  # nearly at the height of the camera, and above it
+            down = dict(camera, elevation=10.0)
+            tall = [scene_view.to_pixels(down, np.c_[.1 + .12 * np.cos(t), 2 + .12 * np.sin(t), np.full(len(t), z)]) for t, z in ((turn, .45 + high), (near, .45))]
+            np.testing.assert_allclose(photo_shapes.upright_round(photo_shapes.View(down), photo_shapes.level(.45), *tall)[1:], [.12, high], atol=.004)
+        with self.assertRaisesRegex(ValueError, "behind the camera"):
+            view.at((800, 450), photo_shapes.level(2))
+
+    def test_the_camera_may_look_any_way(self):
+        import scene_fit, scene_view
+        corners = np.array([(x, y, z) for x in (0, 1.2) for y in (0, .7) for z in (0, .5)])
+        for azimuth in (120.0, 180.0, -90.0):
+            a = np.radians(azimuth)
+            camera = dict(location=[.6 + 2.2 * np.sin(a), .35 - 2.2 * np.cos(a), 1.3], azimuth=azimuth, elevation=20.0, roll=0.0, lens=24.0, picture=[1600, 900])
+            px = scene_view.to_pixels(camera, corners)
+            names = {0: 0, 1.2: 1.2, .7: "d", .5: "h"}
+            done = scene_fit.fit(dict(guess=dict(d=.5, h=.6), marks=[dict(xyz=[names[c] for c in p], pixel=list(q)) for p, q in zip(corners, px)]), camera["picture"])
+            self.assertLess(done["miss_px"], .5, azimuth)
+            self.assertAlmostEqual(done["found"]["h"], .5, delta=.02)
+
+    def test_marks_that_settle_nothing_are_told(self):
+        import scene_fit, scene_view
+        camera = dict(location=[0, -2, 1], azimuth=0.0, elevation=0.0, roll=0.0, lens=24.0, picture=[1600, 900])
+        wall = [(x, 0, z) for x in (-.8, 0, .8) for z in (.4, 1, 1.6)]
+        noise = np.random.default_rng(0).normal(size=(9, 2))
+        marks = [dict(xyz=list(p), pixel=list(q)) for p, q in zip(wall, scene_view.to_pixels(camera, wall) + noise)]
+        self.assertIn("the lens", " ".join(scene_fit.fit(dict(marks=marks), camera["picture"])["warnings"]))
+        # A place that happens to be zero is known as well as any other.
+        corners = np.array([(x, y, z) for x in (0, 1.2) for y in (0, .7) for z in (0, .5)])
+        view = dict(location=[.3, -2, 1.3], azimuth=0.0, elevation=20.0, roll=0.0, lens=24.0, picture=[1600, 900])
+        marks = [dict(xyz=[x, "b" if y == 0 else y, z], pixel=list(q)) for (x, y, z), q in zip(corners.tolist(), scene_view.to_pixels(view, corners))]
+        self.assertEqual(scene_fit.fit(dict(marks=marks, guess=dict(b=.1)), view["picture"])["warnings"], [])
+        # A table whose feet nobody marked may be small and near, or large and far.
+        camera, given = self._table_marks()
+        given["marks"] = [m for m in given["marks"] if m["thing"] != "table" or m["xyz"][2] != 0]
+        self.assertIn("settle w, d, h.", " ".join(scene_fit.fit(given, camera["picture"])["warnings"]))
+        for lens in (-24, 5, 500):
+            with self.assertRaisesRegex(ValueError, "lens must be"):
+                scene_fit.fit({**given, "lens": lens}, camera["picture"])
+
+    def test_a_silhouette_stops_at_a_gap(self):
+        import photo_paint
+        mask = np.zeros((20, 40), dtype=bool)
+        mask[:, :12] = mask[:, 15:17] = True
+        far = photo_paint._to_outline(np.array([[9.5, 10.0], [30.0, 10.0]]), np.array([[1.0, 0.0], [1.0, 0.0]]), mask, 6)
+        self.assertTrue(2 <= far[0] <= 3, far)
+        self.assertEqual(far[1], 0)
+
+    def test_a_turned_photo_is_read_upright(self):
+        import photo_paint
+        from PIL import Image as Pictures, ImageOps
+        colors = np.random.default_rng(1).integers(0, 255, (6, 9, 3), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            late = Path(folder) / "late.tif"  # its list of tags comes after two million bytes of picture
+            late.write_bytes(b"II*\0" + (2_000_008).to_bytes(4, "little") + bytes(2_000_000) + b"\1\0" + b"\x12\1\3\0\1\0\0\0\6\0\0\0" + bytes(4))
+            self.assertEqual(photo_paint._orientation(late), 6)
+            for kind in ("jpg", "png", "tif", "webp"):
+                for turn in range(1, 9):
+                    path = Path(folder) / f"{turn}.{kind}"
+                    picture = Pictures.fromarray(colors)
+                    exif = picture.getexif()
+                    exif[0x0112] = turn
+                    picture.save(path, exif=exif)
+                    with Pictures.open(path) as opened:
+                        want, raw = np.asarray(ImageOps.exif_transpose(opened).convert("RGB")), np.asarray(opened.convert("RGB"))
+                    raw = raw if kind in ("jpg", "webp") else colors  # Pillow turns a TIFF by itself
+                    self.assertEqual(photo_paint._orientation(path), turn, path.name)
+                    np.testing.assert_array_equal(photo_paint._upright(raw, turn), want, path.name)
+
+    def test_a_failed_scan_says_why(self):
+        import photo_scan
+        with self.assertRaisesRegex(RuntimeError, "failed: ERROR not enough overlap"):
+            photo_scan._run([sys.executable, "-c", "import sys; print('PROGRESS 10%'); sys.exit('ERROR not enough overlap')"], "The scan")
+
+    def test_a_drawn_mask_moves_to_the_edge_in_the_picture(self):
+        import photo_shapes
+        picture = np.full((80, 80, 3), .2)
+        picture[20:60, 24:64] = (.8, .5, .3)
+        real = picture[..., 0] > .5
+        drawn = np.zeros((80, 80), dtype=bool)
+        drawn[22:63, 21:61] = True
+        self.assertLess((photo_shapes.snap(drawn, picture, 6) ^ real).sum(), .3 * (drawn ^ real).sum())
+        ring = photo_shapes.inside(np.array([(5.0, 5.0), (2.0, 2.0), (12.0, 5.0)]), [np.array([(0, 0), (10, 0), (10, 10), (0, 10)]), np.array([(4, 4), (6, 4), (6, 6), (4, 6)])])
+        self.assertEqual(ring.tolist(), [False, True, False])
+
+    def test_hidden_parts_continue_what_is_around_them(self):
+        import photo_paint
+        slope = np.linspace(.2, .8, 60)[None, :, None] * np.ones((47, 1, 3))
+        known = np.ones((47, 60), dtype=bool)
+        known[15:30, 20:40] = False
+        full = photo_paint.spread(np.where(known[..., None], slope, 5.0), known)
+        np.testing.assert_allclose(full[known], slope[known], atol=1e-9)
+        self.assertLess(np.abs(full - slope)[~known].max(), .1)
+
+    def test_a_scan_refuses_what_cannot_work(self):
+        import photo_scan
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            for k in range(4):
+                (folder / f"p{k}.jpg").write_bytes(b"x")
+            (folder / ".hidden.jpg").write_bytes(b"x")
+            self.assertEqual(len(photo_scan.pictures_in(folder)), 4)
+            with self.assertRaisesRegex(ValueError, "too few"):
+                photo_scan.scan(folder, folder / "a.glb")
+            with self.assertRaisesRegex(ValueError, "neither"):
+                photo_scan.scan(folder / "p0.jpg", folder / "a.glb")
+            with self.assertRaisesRegex(ValueError, "end in .glb"):
+                photo_scan.scan(folder, folder / "a.usdz")
+            with unittest.mock.patch("platform.system", lambda: "Linux"), self.assertRaisesRegex(RuntimeError, "COLMAP"):
+                photo_scan._capture_tool(folder)
+
     def test_a_tool_may_only_calculate_and_build(self):
         import toolbox
         with tempfile.TemporaryDirectory() as folder:
@@ -1294,8 +1467,43 @@ class DetailTests(unittest.TestCase):
                         "print(open('x'))"):
                 text = self.TOOL + "def more():\n    " + bad + "\n"
                 self.assertEqual(bool(wrong(text)), "bpy" not in bad, bad)
-            for bad in ("np.save('x', 1)", "detail.bpy.ops.wm.quit_blender()", "().__class__", "getattr(np, 'save')", "np.lib.npyio.os", "__import__('os')"):
+            for bad in ("np.save('x', 1)", "detail.bpy.ops.wm.quit_blender()", "().__class__", "getattr(np, 'save')", "np.lib.npyio.os", "__import__('os')", "random._os.system('x')",
+                        "np.open('x')", "np.zeros(1).dump('x')", "bpy.ops.export_anim.bvh(filepath='x')", "bpy.ops.extensions.repo_sync_all()",
+                        "typing.get_type_hints(loops)", "np.types", "b.ops.wm.quit()",
+                        "detail.bpy.ops.export_scene.gltf()", "random.sys"):
                 self.assertIn("may not use", wrong(self.TOOL + f"def more():\n    return {bad}\n"), bad)
+            self.assertIn("may not import", wrong(self.TOOL + "def more():\n    from random import _os\n"))
+            self.assertIn("may not import", wrong(self.TOOL + "from pieces import *\n"))
+            self.assertIn("may not import", wrong(self.TOOL + "from dataclasses import types\n"))
+            self.assertIn("may not use .copy", wrong(self.TOOL + "import dataclasses as d\nX = d.copy\n"))
+            self.assertIn("may not use .ops", wrong(self.TOOL + "import bpy\ndef more():\n    way = bpy.ops\n    return way\n"))
+            self.assertIn("name a file", wrong(self.TOOL + "import bpy\ndef more():\n    bpy.ops.uv.export_layout(filepath='x')\n"))
+            self.assertEqual(wrong(self.TOOL + """import random
+from random import random as chance
+from collections import abc
+from bpy.types import Object
+import bmesh
+class Bent(dict):
+    def __init__(self):
+        super().__init__()
+def more(s, bm):
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    return random.random(), chance(), s._replace(x=1), bmesh.utils.face_flip
+"""), "")
+            # Ordinary modelling code must pass.
+            self.assertEqual(wrong(self.TOOL + """import bpy, bmesh, collections
+class Bent:
+    def __init__(self):
+        self._angle = np.random.default_rng(1).normal()
+def more(o: bpy.types.Object):
+    parts = bpy.data.collections.new("Parts")
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    bpy.ops.mesh.bisect(plane_co=(0, 0, 0), plane_no=(0, 0, 1))
+    o.modifiers.new("Edge", "BEVEL").profile = .7
+    return parts, np.trace(np.eye(3)).copy(), np.array([1]), isinstance(o, bmesh.types.BMVert), collections.Counter("ab"), "x".format(1)
+"""), "")
+            self.assertIn("may not use", wrong(self.TOOL + "def more(x):\n    match x:\n        case object(__globals__=g):\n            return g\n"))
+            self.assertIn("UTF-8", wrong("# -*- coding: utf-7 -*-\n" + self.TOOL))  # it would run as other text than was read
             self.assertIn("outside a function", wrong(self.TOOL + "loops()\n"))
             for name in ("json", "detail", "numpy", "Wicker", "studio"):
                 self.assertTrue(wrong(self.TOOL, name), name)

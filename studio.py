@@ -258,6 +258,7 @@ def parse_match_view(arg, spec_cfg):
 before = measure()
 mapped = {}
 if source.suffix == ".py":
+    worn = {slot.material.name for o in b.context.scene.objects for slot in o.material_slots if slot.material}
     expected = {
         m.name: dict(
             tint=list(m["expected_tint"]),
@@ -265,7 +266,7 @@ if source.suffix == ".py":
             alpha_mode=str(m.get("expected_alpha_mode", "OPAQUE")),
             double_sided=bool(m.get("expected_double_sided", False)),
         )
-        for m in b.data.materials if "expected_tint" in m and m.users
+        for m in b.data.materials if "expected_tint" in m and m.name in worn  # meshes left over from a rebuild still count as users
     }
     if keep_blend:
         b.ops.wm.save_as_mainfile(filepath=str(dest / "master.blend"), compress=True)
@@ -330,7 +331,20 @@ except Exception:
         pass
 photo = sys.modules.get("photo_paint")
 photo = photo if photo is not None and photo.LAST else None
-if photo:  # the layers already hold the finished colors of the picture
+own_light = bool(photo)
+if source.suffix == ".glb":  # a painted scene that was changed afterward still shows the light of its picture
+    unlit = {m.name for m in b.data.materials if m.use_nodes and not any(n.type == "BSDF_PRINCIPLED" for n in m.node_tree.nodes)}
+    shares = [0.0, 0.0]  # by area, since one new piece may bring more materials than a whole painted room has
+    for o in b.context.scene.objects:
+        if o.type == "MESH" and unlit:
+            worn_by = [bool(slot.material) and slot.material.name in unlit for slot in o.material_slots] or [False]
+            points = [o.matrix_world @ v.co for v in o.data.vertices]
+            for p in o.data.polygons:
+                first, *rest = (points[k] for k in p.vertices)
+                area = sum(((a - first).cross(c - first) for a, c in zip(rest, rest[1:])), Vector()).length / 2
+                shares[worn_by[min(p.material_index, len(worn_by) - 1)]] += area
+    own_light = shares[1] > shares[0]
+if own_light:  # the layers already hold the finished colors of the picture
     scene.view_settings.view_transform, scene.view_settings.look = "Standard", "None"
 softbox_world = build_softbox_world()
 white_world = build_white_world()
@@ -444,9 +458,11 @@ def render_inside(view):
     device = cycles.device
     use_gpu()
     wide, high = view["picture"]
-    longest = 1280
+    longest = min(max(wide, high), 4096) if own_light else 1280
     r.resolution_x, r.resolution_y = (round(side * longest / max(wide, high)) for side in (wide, high))
     cycles.samples = 64  # light that bounces between walls is noisier than an object in the open
+    if own_light:  # nothing is lit, so there is no noise to hide, and smoothing would only blur the picture
+        cycles.samples, cycles.use_denoising, cycles.pixel_filter_type = 16, False, "BOX"
     cam.data.type, cam.data.sensor_fit, cam.data.sensor_width = "PERSP", "HORIZONTAL", 36.0
     cam.data.lens, cam.data.clip_start = view["lens"], 0.01
     az, el = math.radians(view["azimuth"]), math.radians(view["elevation"])

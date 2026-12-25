@@ -17,6 +17,7 @@ import ast
 import hashlib
 import importlib.abc
 import importlib.util
+import io
 import json
 import os
 import re
@@ -24,18 +25,27 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 KIT = Path(__file__).resolve().parent
-HELPERS = ("detail", "soft_shapes", "filled_shapes", "sections", "pieces", "surfaces", "scene_view", "reference_view")  # for build code
+HELPERS = ("detail", "soft_shapes", "filled_shapes", "sections", "pieces", "surfaces", "scene_view", "reference_view", "photo_shapes")  # for build code
 CALCULATE = {"__future__", "numpy", "math", "random", "typing", "dataclasses", "functools", "itertools", "collections",
              "bpy", "bmesh", "mathutils", *HELPERS}
+BORROWED = {("random", "random"), ("collections", "abc")}  # names in these modules that are also modules, and do no harm
+TUPLE_PARTS = {"_replace", "_asdict", "_fields", "_make"}   # public in spite of their names
+FILE_KEYWORDS = {"filepath", "directory", "filename", "filepath_raw"}
+STDLIB = CALCULATE & set(sys.stdlib_module_names)
+OPS = {"mesh", "object", "curve", "curves", "uv", "transform", "surface", "armature", "geometry", "material", "node", "collection", "sculpt"}
 REFUSED_NAMES = {"eval", "exec", "compile", "open", "input", "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint"}
 REFUSED_PARTS = {"os", "sys", "subprocess", "shutil", "Path", "builtins", "importlib", "ctypeslib", "wm", "app", "script", "scripts", "utils",
                  "libraries", "handlers", "texts", "driver_add", "expression", "load", "save", "savez", "savez_compressed", "savetxt",
                  "loadtxt", "genfromtxt", "fromfile", "tofile", "memmap", "DataSource", "save_render", "filepath", "generate",
-                 "read_glb", "write_glb", "import_scene", "export_scene", "render", "main"}
+                 "open", "open_memmap", "modules", "dump", "fromregex", "npyio", "f2py", "testing", "inspect", "linecache", "tokenize",
+                 "io", "socket", "ctypes", "pickle", "urllib", "http", "multiprocessing", "threading", "asyncio", "runpy", "webbrowser",
+                 "get_type_hints", "evaluate_forward_ref", "ForwardRef", "unpack", "unpack_all", "save_as", "write_png_16bit", "read_png_header",
+                 "compare", "zoom", "draw_mask", "measured", "read_glb", "write_glb", "import_scene", "export_scene", "render", "main"}
 
 SHAPE = '''"""One line that says what this makes, with the words someone would look for."""
 from __future__ import annotations
@@ -100,8 +110,12 @@ def faults(path: Path) -> List[str]:
     if name in taken:
         out.append(f"{name} is the name of a module that exists already")
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (SyntaxError, UnicodeDecodeError) as problem:
+        data = path.read_bytes()
+        data.decode("utf-8")
+        if tokenize.detect_encoding(io.BytesIO(data).readline)[0] not in ("utf-8", "utf-8-sig"):
+            return [*out, "it must be written in UTF-8, without another encoding named at its top"]
+        tree = ast.parse(data)  # the very bytes that Python will run
+    except (SyntaxError, UnicodeDecodeError, ValueError) as problem:
         return [*out, f"it is not valid Python: {problem}"]
     if not (ast.get_docstring(tree) or "").strip():
         out.append("it needs a first line that says what it makes")
@@ -112,6 +126,9 @@ def faults(path: Path) -> List[str]:
         if not isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign)) \
                 and not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
             out.append(f"line {node.lineno}: only imports, functions, classes and constants may stand outside a function")
+    brought = {a.asname or a.name.split(".")[0]: a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names
+               if a.name.split(".")[0] in STDLIB}
+    called = {id(n.value): n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     for node in ast.walk(tree):
         where = f"line {getattr(node, 'lineno', 0)}: "
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -119,12 +136,27 @@ def faults(path: Path) -> List[str]:
             roots = names if isinstance(node, ast.Import) else [node.module or "."]
             if any(r.split(".")[0] not in CALCULATE for r in roots) or getattr(node, "level", 0):
                 out.append(where + f"it may not import {', '.join(roots)}")
-            if REFUSED_PARTS & {part for n in (*names, *roots) for part in n.split(".")}:
+            parts = {part for n in (*names, *roots) for part in n.split(".")}
+            inside_std = isinstance(node, ast.ImportFrom) and roots[0].split(".")[0] in STDLIB and any(
+                n in sys.stdlib_module_names and (roots[0], n) not in BORROWED for n in names)
+            if isinstance(node, ast.ImportFrom) and node.module in ("bpy.types", "bmesh.types"):
+                parts = set(names)
+            if "*" in names or inside_std or {"ops", "types"} & parts or REFUSED_PARTS & parts or any(p.startswith("_") and p != "__future__" for p in parts):
                 out.append(where + f"it may not import {', '.join(names)}")
         elif isinstance(node, ast.Name) and (node.id in REFUSED_NAMES or node.id.startswith("__")):
             out.append(where + f"it may not use {node.id}")
-        elif isinstance(node, ast.Attribute) and (node.attr in REFUSED_PARTS or node.attr.startswith("__")):
-            out.append(where + f"it may not use .{node.attr}")
+        elif isinstance(node, (ast.Attribute, ast.MatchClass)):  # case object(name=x) reads an attribute too
+            base = node.value.id if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) else ""
+            for attr in [node.attr] if isinstance(node, ast.Attribute) else node.kwd_attrs:
+                parent = isinstance(node, ast.Attribute) and isinstance(node.value, ast.Call) and getattr(node.value.func, "id", "") == "super"
+                hidden = attr.startswith("__") and not (parent and attr == "__init__") or attr.startswith("_") and base != "self" and not (parent or attr in TUPLE_PARTS)
+                borrowed = (base in brought and attr in sys.stdlib_module_names and (brought[base], attr) not in BORROWED
+                            or attr == "types" and base not in ("bpy", "bmesh"))
+                refused = attr in REFUSED_PARTS and not (base == "bmesh" and attr == "utils")
+                if refused or hidden or borrowed or attr == "ops" and base != "bmesh" and called.get(id(node)) not in OPS:
+                    out.append(where + f"it may not use .{attr}" + (f".{called.get(id(node), '')}" if attr == "ops" else ""))
+        elif isinstance(node, ast.keyword) and node.arg in FILE_KEYWORDS:
+            out.append(f"line {node.value.lineno}: it may not name a file ({node.arg}=)")
     return out
 
 

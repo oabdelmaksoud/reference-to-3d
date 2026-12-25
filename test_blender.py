@@ -1462,6 +1462,242 @@ def build():
         self.assertTrue(.2 < np.median(px) < .75, np.median(px))  # neither black nor washed out
 
 
+class PhotoMatch(unittest.TestCase):
+    """A made-up room is painted from a picture of it, looks like that picture, and can be taken apart."""
+
+    BUILDER = """
+import json, sys
+from pathlib import Path
+import numpy as np
+import bpy
+import detail, photo_paint
+from photo_shapes import View, carve, cord, band, lay, level, wall
+from pieces import piece
+HERE = Path(__file__).resolve().parent
+CAMERA = dict(location=[0, 0, 1.3], azimuth=0, elevation=24, roll=0, lens=20, picture=[640, 360])
+def shapes(shift=0.0):
+    view, mat = View(CAMERA), detail.material("Plain", "808080")
+    see = lambda *p: [tuple(q) for q in view.see(np.array(p, float))]
+    book = see((-.45, 1.5, .1), (-.1, 1.5, .1), (-.1, 1.75, .1), (-.45, 1.75, .1))
+    t = np.arange(16) * np.pi / 8
+    ball = [tuple(q) for q in np.array(see((.35, 1.7, .2)))[0] + 34 * np.stack([np.cos(t), np.sin(t)], 1)]
+    hole = [tuple(q) for q in np.array(see((.35, 1.7, .2)))[0] + 9 * np.stack([np.cos(t), np.sin(t)], 1)]
+    path = see((-.6, 1.2, 0), (-.2, 1.1, 0), (.3, 1.2, 0))
+    with piece("Floor"):
+        lay(view, "Floor", see((-3, .6, 0), (3, .6, 0), (4, 3, 0), (-4, 3, 0)), level(0), .05, mat)
+    with piece("Wall"):
+        lay(view, "Wall", see((-4, 3, 0), (4, 3, 0), (4, 3, 2.6), (-4, 3, 2.6)), wall((-1, 3), (1, 3)), .05, mat)
+    with piece("Book"):
+        lay(view, "Book", [(x + shift, y) for x, y in book], level(.1), .1, mat)
+    with piece("Ring"):
+        carve(view, "Ring", ball, view.upright((.35, 1.7, 0)), .1, mat, holes=[hole])
+    with piece("Cord"):
+        cord(view, "Cord", path, level(0), .012, mat)
+    # The book's outline is what shows of it: its top and the side below the near edge.
+    low = see((-.45, 1.5, 0), (-.1, 1.5, 0))
+    full = [low[0], low[1], book[1], book[2], book[3], book[0]]
+    return view, [["Book", {"outline": full}], ["Ring", {"outline": ball, "holes": [hole]}], ["Cord", {"outline": band(view, path, level(0), .012).tolist()}]]
+def photograph(camera, name, without=()):
+    # The picture is made by looking at the scene, with a pattern in each surface.
+    view = View(camera)
+    solids = [photo_paint._solid(o, o.name) for o in bpy.context.scene.objects if o.type == "MESH" and o.name not in without]
+    x, y = np.meshgrid(np.arange(640), np.arange(360))
+    px = np.stack([x.ravel(), y.ravel()], 1).astype(float)
+    hit = photo_paint._look(solids, view, px)
+    at = view.eye + view.rays(px + .5) * hit.reach[:, None]
+    colors = dict(Floor=(.5, .4, .3), Wall=(.6, .65, .7), Book=(.8, .1, .1), Ring=(.1, .3, .8), Cord=(.05, .05, .05))
+    paint = np.array([colors[s.piece] for s in solids] + [(.9, .9, .9)])[hit.owner]
+    paint = paint * (1 + .15 * np.sin(at[:, :1] * 60) * np.sin(at[:, 1:2] * 60))
+    image = photo_paint._store("photo", paint.reshape(360, 640, 3))
+    image.filepath_raw, image.file_format = str(HERE / name), "PNG"
+    image.save()
+def build():
+    view, outlines = shapes()
+    photograph(CAMERA, "photo.png")
+    photograph(CAMERA, "bare.png", ["Book"])
+    photograph(dict(CAMERA, location=[.35, 0, 1.3]), "aside.png")
+    photograph(dict(CAMERA, location=[.35, 0, 1.3]), "aside_bare.png", ["Book", "Ring", "Cord"])
+    shift = float((HERE / "shift.txt").read_text())
+    if shift:
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        view, outlines = shapes(shift)[0], outlines
+    photo_paint.paint(view, HERE / "photo.png", {"pieces": outlines})
+    return {}
+"""
+
+    def _studio(self, folder, source, out, *more):
+        start = [bpy.app.binary_path, "-b", "--factory-startup", "--python-exit-code", "1", "-P"] if bpy.app.binary_path else [sys.executable]
+        done = subprocess.run([*start, str(Path(__file__).with_name("studio.py")), "--", str(folder / source), str(folder / out),
+                               "--camera", str(folder / "camera.json"), *more], capture_output=True, text=True)
+        self.assertTrue((folder / out / "inside.png").is_file(), done.stdout[-1500:] + done.stderr[-2500:])
+        return folder / out
+
+    def _pixels(self, path):
+        import photo_paint
+        return photo_paint._read(path)
+
+    def test_a_painted_room_matches_and_comes_apart(self):
+        import json, pieces
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "room.py").write_text(self.BUILDER)
+            (folder / "camera.json").write_text(json.dumps(dict(location=[0, 0, 1.3], azimuth=0, elevation=24, roll=0, lens=20, picture=[640, 360])))
+            (folder / "shift.txt").write_text("0")
+            out = self._studio(folder, "room.py", "good")
+            found = json.loads((out / "report.json").read_text())["photo"]
+            self.assertGreater(found["same_color"], .97)
+            for name in ("Book", "Ring"):
+                self.assertGreater(found["shapes"][name]["shape"], .93, name)
+            for name in ("difference.png", "shapes.png", "step_aside.png"):
+                self.assertTrue((out / name).is_file(), name)
+            photo, ours = self._pixels(folder / "photo.png"), self._pixels(out / "inside.png")
+            self.assertEqual(photo.shape, ours.shape)
+            doc = pieces.read_glb(out / "model.glb").doc
+            self.assertIn("KHR_materials_unlit", doc["extensionsUsed"])
+            # Taking the book away uncovers floor, not a hole or a red ghost.
+            pieces.write_glb(pieces.remove(pieces.read_glb(out / "model.glb"), "Book"), folder / "less.glb")
+            less = self._pixels(self._studio(folder, "less.glb", "less", "--draft") / "inside.png")
+            bare = self._pixels(folder / "bare.png")
+            place = np.abs(photo - bare).max(axis=2) > .1
+            self.assertGreater(place.sum(), 1500)
+            near = np.zeros_like(place)
+            for dy in range(-3, 4):
+                for dx in range(-3, 4):
+                    near |= np.roll(place, (dy, dx), (0, 1))
+            gap = np.abs(less - bare).max(axis=2)[near]  # where it stood, and just around it
+            self.assertLess(np.median(gap), .08)
+            self.assertGreater((gap < .2).mean(), .97)
+            # From a step to the side only true shapes look right, whatever is painted on them.
+            empty, true, ours = (self._pixels(p) for p in (folder / "aside_bare.png", folder / "aside.png", out / "step_aside.png"))
+            objects = (np.abs(true - empty).max(axis=2) > .2) | (np.abs(ours - empty).max(axis=2) > .2)
+            self.assertGreater(objects.sum(), 4000)
+            self.assertGreater((np.abs(true - ours).max(axis=2) < .2)[objects].mean(), .85)
+            (folder / "shift.txt").write_text("12")
+            bad = json.loads((self._studio(folder, "room.py", "bad", "--draft") / "report.json").read_text())["photo"]
+            self.assertIn("Book", bad["redo"])
+            self.assertLess(bad["shapes"]["Book"]["shape"], .85)
+
+    def test_any_picture_and_any_mesh_can_be_painted(self):
+        import struct, zlib
+        import photo_paint
+        from photo_shapes import View
+        with tempfile.TemporaryDirectory() as folder:
+            def chunk(kind, data):
+                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+            deep = Path(folder) / "deep.png"  # a real picture of 16 bits, mid grey
+            deep.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 36, 16, 2, 0, 0, 0))
+                             + chunk(b"IDAT", zlib.compress((b"\0" + struct.pack(">3H", *[32768] * 3) * 64) * 36)) + chunk(b"IEND", b""))
+            self.assertLess(np.abs(photo_paint._read(deep) - .5).max(), .02)
+            for wide in (320, 6000):  # faces that cross the frame must keep the picture, however large it is
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                high = wide * 9 // 16
+                stripes = np.zeros((high, wide, 3)) + (np.arange(wide) * 40 // wide % 2)[None, :, None] * .6 + .2
+                image = photo_paint._store("wide", stripes)
+                image.filepath_raw, image.file_format = str(Path(folder) / f"{wide}.png"), "PNG"
+                image.save()
+                bpy.ops.mesh.primitive_plane_add(size=1, location=(0, 3, 1.2), rotation=(np.pi / 2, 0, 0))
+                wall = bpy.context.object
+                wall.name, wall.scale = "Wall", (9, 6, 1)
+                for name, points, edges in (("Nothing", [], []), ("Line", [(0, 2, 1), (1, 2, 1)], [(0, 1)])):
+                    data = bpy.data.meshes.new(name)
+                    data.from_pydata(points, edges, [])
+                    bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, data))
+                view = View(dict(location=[0, 0, 1.2], azimuth=0, elevation=0, roll=0, lens=20, picture=[wide, high]))
+                if wide == 6000:
+                    with self.assertRaisesRegex(ValueError, "at least three"):
+                        photo_paint.paint(view, Path(folder) / f"{wide}.png", {"pieces": [["Wall", {"outline": []}]]})
+                    # A coarser picture of the same wall keeps this quick: only the faces near the frame matter.
+                    continue
+                photo_paint.paint(view, Path(folder) / f"{wide}.png", {"pieces": []})
+                data = wall.data
+                seen = view.see(np.array([wall.matrix_world @ v.co for v in data.vertices]))
+                frame = ((seen >= 0) & (seen <= (wide, high))).all(axis=1)
+                flat = {k for k, m in enumerate(data.materials) if "usual" in m.name}
+                self.assertFalse([p for p in data.polygons if p.material_index in flat and frame[list(p.vertices)].any()])
+        view = View(dict(location=[0, 0, 0], azimuth=0, elevation=0, roll=0, lens=36, picture=[2400, 2400]))
+        x, y = np.meshgrid(np.arange(2400) - 1200, np.arange(2400) - 1200)
+        sheet = bpy.data.objects.new("Sheet", bpy.data.meshes.new("Sheet"))
+        sheet.data.from_pydata([(-.3, 2, -.3), (.3, 2, -.3), (.3, 2, .3), (-.3, 2, .3)], [], [(0, 1, 2, 3)])
+        bpy.context.scene.collection.objects.link(sheet)
+        photo_paint._cut_fine(sheet, view, (abs(x) < 363) & (abs(y) < 363))  # an open sheet has edges, not a silhouette
+        self.assertGreater(np.ptp(view.see(np.array([v.co for v in sheet.data.vertices]))[:, 0]), 723)
+        for scale in ((1, 1, 1), (-1, 1, 1), (.5, 2, 1), (1, 1, 0)):  # also mirrored, stretched and flat ones meet their outline
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=128, ring_count=64, radius=.3, location=(0, 2, 0))
+            ball = bpy.context.object
+            ball.scale = scale
+            bpy.context.view_layer.update()
+            before = np.ptp(view.see(np.array([ball.matrix_world @ v.co for v in ball.data.vertices]))[:, 0])
+            mask = (x / (before / 2 + 2)) ** 2 + (y / 1400) ** 2 < 1
+            photo_paint._cut_fine(ball, view, mask)
+            after = np.ptp(view.see(np.array([ball.matrix_world @ v.co for v in ball.data.vertices]))[:, 0])
+            self.assertGreater(after - before, 2, scale)
+        for wide in (640, 2576, 6000, 12000):
+            edge = photo_paint._longest_edge((wide, wide * 9 // 16))
+            self.assertGreaterEqual(max(photo_paint.MARGIN, np.ceil(2.5 * edge)), 2 * edge)
+
+    def test_shapes_are_closed_and_cover_their_outline(self):
+        import detail, photo_shapes as shapes
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        view = shapes.View(dict(location=[0, 0, 1.3], azimuth=0, elevation=24, roll=0, lens=20, picture=[640, 360]))
+        mat, square, hole = detail.material("M", "808080"), [(250, 200), (390, 190), (400, 300), (240, 310)], [(300, 240), (340, 240), (320, 270)]
+        for name, make in dict(
+                slab=lambda: shapes.lay(view, "s", square, shapes.level(.2), .03, mat, holes=[hole]),
+                blown=lambda: shapes.carve(view, "b", square, view.upright((0, 2, 0)), .2, mat, holes=[hole]),
+                lying=lambda: shapes.carve(view, "l", square, shapes.level(0), .1, mat, rest=1, limits=[shapes.level(0)]),
+                cord=lambda: shapes.cord(view, "c", [(200, 300), (300, 250), (420, 280)], shapes.level(0), .01, mat)).items():
+            with self.subTest(name):
+                obj = make()
+                uses = {}
+                for polygon in obj.data.polygons:
+                    ids = list(polygon.vertices)
+                    for edge in zip(ids, ids[1:] + ids[:1]):
+                        uses[edge] = uses.get(edge, 0) + 1
+                self.assertTrue(all(n == 1 and uses.get(edge[::-1]) == 1 for edge, n in uses.items()), "open, or turned inside out in places")
+                points = np.array([v.co for v in obj.data.vertices])
+                volume = sum(np.dot(points[p.vertices[0]], np.cross(points[p.vertices[1]], points[p.vertices[2]])) for p in obj.data.polygons)
+                self.assertGreater(volume, 0)
+                self.assertGreater(points[:, 2].min(), -.001 if name in ("lying", "cord") else -9)
+        # Straps, frames, sharp corners and few points: closed, as thick as asked, and no wider than drawn.
+        big = shapes.View(dict(location=[0, 0, 1.3], azimuth=0, elevation=24, roll=0, lens=20, picture=[1600, 900]))
+        box = lambda x, y, w, h: [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        stick = [(790, 400), (790, 300), (720, 220), (800, 150), (880, 220), (810, 300), (810, 700), (790, 700)]
+        for name, outline, holes in (("strap", box(500, 400, 600, 12), []), ("frame", box(500, 250, 400, 400), [box(510, 260, 380, 380)]),
+                                     ("square", box(500, 250, 400, 400), []), ("stick", stick, []), ("three", [(500, 300), (900, 350), (650, 600)], []),
+                                     ("slot", [(500, 300), (700, 300), (700, 600), (720, 600), (720, 300), (920, 300), (920, 700), (500, 700)], [])):
+            for smooth in (False, True):
+                with self.subTest(name, smooth=smooth):
+                    data = shapes.carve(big, name, outline, big.upright((0, 2, 0)), .05, mat, holes=holes, smooth=smooth).data
+                    uses = {}
+                    for polygon in data.polygons:
+                        ids = list(polygon.vertices)
+                        for edge in zip(ids, ids[1:] + ids[:1]):
+                            uses[edge] = uses.get(edge, 0) + 1
+                    self.assertTrue(all(n == 1 and uses.get(edge[::-1]) == 1 for edge, n in uses.items()))
+                    points = np.array([v.co for v in data.vertices])
+                    self.assertGreater(np.ptp((points - big.eye) @ -big.out / np.linalg.norm(big.out)), .03)
+                    drawn, ours = np.array(outline, float), big.see(points)
+                    slack = 12 if smooth else .5
+                    self.assertTrue((ours.min(axis=0) > drawn.min(axis=0) - slack).all() and (ours.max(axis=0) < drawn.max(axis=0) + slack).all())
+        twice = shapes.cord(view, "c", [(200, 300), (300, 250), (300, 250), (420, 280)], shapes.level(0), .01, mat)
+        self.assertTrue(all(p.area > 1e-9 for p in twice.data.polygons))
+        for message, wrong in (("no area", lambda: shapes.lay(view, "x", [(1, 1), (5, 5), (9, 9)], shapes.level(0), .1, mat)),
+                               ("step", lambda: shapes.lay(view, "x", square, shapes.level(0), .1, mat, step=0)),
+                               ("radius", lambda: shapes.cord(view, "x", [(200, 300), (300, 250)], shapes.level(0), 0, mat)),
+                               ("lifts", lambda: shapes.cord(view, "x", [(200, 300), (300, 250)], shapes.level(0), .1, mat, lifts=[0]))):
+            with self.assertRaisesRegex(ValueError, message):
+                wrong()
+        with self.assertRaisesRegex(ValueError, "two different"):
+            shapes.cord(view, "c", [(200, 300), (200, 300)], shapes.level(0), .01, mat)
+        # Something tall reaches above the horizon, where no line of sight meets the floor.
+        tall = [tuple(p) for p in view.see(np.array([(-.3, 3, 0), (.3, 3, 0), (.3, 3, 1.75), (-.3, 3, 1.75)]))]
+        points = np.array([v.co for v in shapes.carve(view, "t", tall, view.upright((0, 3, 0)), .3, mat, limits=[shapes.level(0)]).data.vertices])
+        self.assertTrue(-.001 < points[:, 2].min() < .05 and points[:, 2].max() > 1.6, (points.min(axis=0), points.max(axis=0)))
+        with self.assertRaisesRegex(ValueError, "crosses"):
+            shapes.lay(view, "x", [(250, 200), (400, 300), (390, 190), (240, 310)], shapes.level(.2), .03, mat)
+
+
 class OwnTools(unittest.TestCase):
     """A new tool is built twice in a fresh Blender and must come out the same."""
 
