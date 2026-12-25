@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+EXTRA = {}  # textures being tried out by toolbox.py: name -> surface_field
 KINDS = ("wool", "felt", "oatmeal_linen", "aged_leather",
          "brushed", "wood", "stone", "leather", "ceramic", "burlap", "organza",
          "hammered", "aged_metal")
@@ -62,6 +63,13 @@ def _hammer_marks(u, v, seed):
 
 def field(kind, u, v, seed):
     """Return centered height (valleys < 0, peaks > 0), neutral albedo, roughness and metallic."""
+    if kind not in KINDS:
+        if kind not in EXTRA:
+            from toolbox import texture
+            EXTRA[kind] = texture(kind)
+        parts = EXTRA[kind](u, v, seed)
+        shape = np.broadcast_shapes(np.shape(u), np.shape(v))
+        return (*(np.broadcast_to(np.asarray(part, np.float32), shape) for part in parts[:3]), parts[3])
     a, b = 2 * np.pi * u, 2 * np.pi * v
     wave = np.sin(5 * a + 3 * b) + .45 * np.sin(13 * a - 8 * b)
     grain = _periodic_grain(u, v, seed)
@@ -328,7 +336,7 @@ def generate(folder, kind, size, seed, *, bit_depth=8, export_height=False, expo
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("folder", type=Path)
-    p.add_argument("kind", choices=KINDS)
+    p.add_argument("kind", help=f"{', '.join(KINDS)}, or a texture you kept with toolbox.py")
     p.add_argument("--size", type=int, choices=[512, 1024, 2048, 4096, 8192], default=1024)
     p.add_argument("--seed", type=int, default=1803)
     p.add_argument("--bit-depth", type=int, choices=[8, 16], default=8,
@@ -336,5 +344,11 @@ if __name__ == "__main__":
     p.add_argument("--height", action="store_true", help="Also export 16-bit grayscale height.png")
     p.add_argument("--tangent", action="store_true", help="Also export anisotropic tangent.png flow map")
     args = p.parse_args()
+    if args.kind not in KINDS:
+        from toolbox import texture
+        try:
+            EXTRA[args.kind] = texture(args.kind)  # before the folder is made
+        except (ImportError, ValueError) as problem:
+            p.error(str(problem))
     generate(args.folder, args.kind, args.size, args.seed,
              bit_depth=args.bit_depth, export_height=args.height, export_tangent=args.tangent)

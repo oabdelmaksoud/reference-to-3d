@@ -3,7 +3,7 @@ import bpy as b
 import numpy as np
 import colorsys, json, re, shutil, sys, runpy, math, struct
 from pathlib import Path
-from mathutils import Vector
+from mathutils import Euler, Matrix, Vector
 
 LOW_DISK_GB = 2.0
 raw_args = sys.argv[sys.argv.index("--") + 1:]
@@ -11,6 +11,7 @@ render_id_map = False
 render_turntable8 = False
 render_light_sweep = False
 match_view_arg = None
+scene_camera = None  # the place a picture was taken from inside the scene, from scene_view.py
 draft = False  # only the pictures asked for and no model, for tuning shapes and colors
 keep_blend = False  # also save master.blend, which is as large as the model
 final_size = 0  # longest side in pixels of the finished pictures; 0 keeps the quick proofs only
@@ -31,6 +32,16 @@ while i < len(raw_args):
     elif tok == "--match-view" and i + 1 < len(raw_args):
         match_view_arg = raw_args[i + 1]
         i += 1
+    elif tok == "--camera" or tok.startswith("--camera="):
+        if "=" not in tok:
+            i += 1  # also accept "--camera camera.json"
+        camera_file = tok.split("=", 1)[1] if "=" in tok else "".join(raw_args[i:i + 1])
+        if not camera_file:
+            raise ValueError("--camera needs the file that scene_view.py camera wrote")
+        scene_camera = json.loads(Path(camera_file).read_text())
+        missing = {"location", "azimuth", "elevation", "roll", "lens", "picture"} - set(scene_camera)
+        if missing:
+            raise ValueError(f"{camera_file} lacks {', '.join(sorted(missing))}")
     elif tok == "--auto-rig":
         if i + 1 < len(raw_args) and not raw_args[i + 1].startswith("-"):
             auto_rig_category = raw_args[i + 1]
@@ -63,7 +74,9 @@ if draft and (final_size or keep_blend):
 source, dest = map(lambda s: Path(s).resolve(), pos_args[:2])
 if not b.app.background:
     raise RuntimeError("Use a new background Blender process")
-dest.mkdir(parents=True, exist_ok=False)
+if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
+    raise FileExistsError(f"{dest} exists already and is not empty: use a new output folder")
+dest.mkdir(parents=True, exist_ok=True)  # a failed run may have left it empty
 free_gb = shutil.disk_usage(dest).free / 1e9
 if free_gb < LOW_DISK_GB:
     print(f"ADVICE: only {free_gb:.1f} GB of disk is free. Use --draft, and delete older runs or ask the user to make room.")
@@ -75,6 +88,8 @@ if source.suffix == ".py":
     kit = Path(__file__).resolve().parent
     sys.path.insert(0, str(kit))
     sys.path.append(str(source.parent))  # last, so that a file there cannot replace a module of Python or Blender
+    from toolbox import attach
+    attach()  # tools of the user's own, for builders that import them
     hidden = sorted(p.name for p in source.parent.glob("*.py") if source.parent != kit and p != source and (kit / p.name).exists())
     if hidden:
         print("ADVICE:", ", ".join(hidden), "beside the builder has the name of a kit module, and the kit's is imported. Rename yours.")
@@ -313,6 +328,10 @@ except Exception:
         scene.view_settings.view_transform = "Filmic"
     except Exception:
         pass
+photo = sys.modules.get("photo_paint")
+photo = photo if photo is not None and photo.LAST else None
+if photo:  # the layers already hold the finished colors of the picture
+    scene.view_settings.view_transform, scene.view_settings.look = "Standard", "None"
 softbox_world = build_softbox_world()
 white_world = build_white_world()
 scene.world = softbox_world
@@ -387,6 +406,78 @@ floor_bs["Base Color"].default_value = (.57, .52, .45, 1.0)
 floor_bs["Roughness"].default_value = 0.88
 floor.data.materials.append(floor_mat)
 
+
+def interior_lamps(eye):
+    """Light a scene from inside: the builder's spec["lights"], or one soft lamp under the ceiling above ``eye``.
+
+    A light is dict(xyz=..., size=metres), with optional watts, color and target (straight down without one).
+    """
+    # A gray floor shows its own brightness at about pi watts for each square metre.
+    enough = math.pi * max((hi.x - lo.x) * (hi.y - lo.y), 1e-6)
+    wide = 0.5 * min(hi.x - lo.x, hi.y - lo.y)
+    b.context.view_layer.update()
+    # Look up from two spots: a shelf or a beam over one of them is not the ceiling.
+    hits = [scene.ray_cast(b.context.evaluated_depsgraph_get(), Vector((*spot, eye[2])), Vector((0, 0, 1)))
+            for spot in (eye[:2], center[:2])]
+    top = max(hit[1].z if hit[0] else hi.z for hit in hits)
+    given = spec.get("lights") or scene_camera.get("lights") or [dict(xyz=(center.x, center.y, top - 0.03 * (top - lo.z)), size=wide)]
+    made = []
+    for light in given:
+        b.ops.object.light_add(type="AREA", location=Vector(light["xyz"]))
+        lamp = b.context.object
+        lamp.data.energy = float(light.get("watts", enough / len(given)))
+        lamp.data.size = float(light.get("size", wide))
+        lamp.data.color = light.get("color", (1.0, 0.97, 0.93))
+        lamp.visible_camera = False
+        aim(lamp, Vector(light.get("target", Vector(light["xyz"]) - Vector((0, 0, 1)))))
+        made.append(lamp)
+    return made
+
+
+STEP_ASIDE = 0.35  # metres
+
+
+def render_inside(view):
+    """Render inside.png from the place a picture was taken, in that picture's proportions."""
+    r, cycles = scene.render, scene.cycles
+    before_inside = r.resolution_x, r.resolution_y, cycles.samples
+    device = cycles.device
+    use_gpu()
+    wide, high = view["picture"]
+    longest = 1280
+    r.resolution_x, r.resolution_y = (round(side * longest / max(wide, high)) for side in (wide, high))
+    cycles.samples = 64  # light that bounces between walls is noisier than an object in the open
+    cam.data.type, cam.data.sensor_fit, cam.data.sensor_width = "PERSP", "HORIZONTAL", 36.0
+    cam.data.lens, cam.data.clip_start = view["lens"], 0.01
+    az, el = math.radians(view["azimuth"]), math.radians(view["elevation"])
+    cam.rotation_euler = (Euler((math.pi / 2 - el, 0, az)).to_matrix()
+                          @ Matrix.Rotation(math.radians(view["roll"]), 3, "Z")).to_euler()
+    cam.location = view["location"]
+    for lamp in lamps:
+        lamp.hide_render = True
+    floor.hide_render = True
+    inner = interior_lamps(view["location"])
+    scene.render.filepath = str(dest / "inside.png")
+    b.ops.render.render(write_still=True)
+    if photo:
+        # A painted scene agrees with its picture from here whatever its shapes are. A step aside shows them.
+        report["photo"] = photo.judge(dest / "inside.png", dest / "difference.png")
+        (dest / "report.json").write_text(json.dumps(report, indent=2))
+        cam.location = Vector(view["location"]) + cam.rotation_euler.to_matrix() @ Vector((STEP_ASIDE, 0.0, 0.0))
+        scene.render.filepath = str(dest / "step_aside.png")
+        b.ops.render.render(write_still=True)
+        cam.location = view["location"]
+    render_final("inside")
+    for lamp in inner:
+        b.data.objects.remove(lamp, do_unlink=True)
+    for lamp in lamps:
+        lamp.hide_render = False
+    floor.hide_render = False
+    cam.data.sensor_fit, cam.data.clip_start = "AUTO", .001 * size
+    r.resolution_x, r.resolution_y, cycles.samples = before_inside
+    cycles.device = device
+
+
 lamps = []
 # Directional 3-point lookdev rig: warm side key (form + micro-relief), subtle cool fill, warm rim (fur/knit halo).
 for xyz, power, lsize, lcol in [
@@ -412,7 +503,7 @@ cam.data.lens = 50.0
 cam.location = center + Vector((.95, -2.0, .84)) * size
 aim(cam)
 mv = parse_match_view(match_view_arg, spec.get("match_view"))
-if not (draft and mv):
+if not (draft and (mv or scene_camera)):
     scene.render.filepath = str(dest / "hero.png")
     b.ops.render.render(write_still=True)
     render_final("hero", fill=True)
@@ -497,6 +588,9 @@ if mv is not None:
     b.ops.render.render(write_still=True)
     scene.world = softbox_world
     floor.hide_render = False
+
+if scene_camera:
+    render_inside(scene_camera)
 
 if render_turntable8:
     floor.hide_render = True

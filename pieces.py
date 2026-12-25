@@ -10,6 +10,7 @@ In a builder (metres; front is -Y, up is +Z):
 On a finished model, with plain Python and without Blender:
 
     python3 KIT/pieces.py list model.glb
+    python3 KIT/pieces.py move model.glb "Table" out.glb --by 0.5 0 0 --turn 90
     python3 KIT/pieces.py remove model.glb "Coat" out.glb
     python3 KIT/pieces.py recolor model.glb "Coat" 7a1f1f out.glb
     python3 KIT/pieces.py replace model.glb "Coat" other.glb "Raincoat" out.glb
@@ -512,17 +513,21 @@ def _world(doc: Dict[str, Any], at: int, parents: Dict[int, int]) -> np.ndarray:
     return world
 
 
-def replace(model: Glb, name: str, donor: Glb, donor_name: str) -> Glb:
+def replace(model: Glb, name: Optional[str], donor: Glb, donor_name: str) -> Glb:
     """Return the model with a piece swapped for one from another model, at the place it has there.
+
+    Without a ``name`` the new piece is added and nothing goes.
 
     Both models need the same size and stance. A rigged model is refused: swap in the plain one, then rig that.
     """
     if model.doc.get("skins") or donor.doc.get("skins"):
         raise ValueError("this model is rigged. Replace the piece in the unrigged model.glb, then rig the result")
-    old, new = _find(model, name), _find(donor, donor_name)
-    others = [n for n in list_pieces(model) if n != name]
+    old = _find(model, name) if name else dict(over=[])
+    new, others = _find(donor, donor_name), [n for n in list_pieces(model) if n != name]
     if donor_name in others:
         raise ValueError(f"the model already has a piece {donor_name}")
+    # A new piece is worn over what it was made over, as far as that is here.
+    over = old["over"] if name else [w for w in new["over"] if w in others]
     parents, placed = _parents(donor.doc), []
     for i in new["nodes"]:
         world = _world(donor.doc, i, parents)
@@ -530,13 +535,13 @@ def replace(model: Glb, name: str, donor: Glb, donor_name: str) -> Glb:
                 if k not in ("children", "matrix", "translation", "rotation", "scale")}
         if not np.allclose(world, np.eye(4)):
             node["matrix"] = [float(x) for x in world.T.ravel()]
-        node["extras"] = {**(node.get("extras") or {}), TAG: donor_name, OVER: ",".join(old["over"])}
+        node["extras"] = {**(node.get("extras") or {}), TAG: donor_name, OVER: ",".join(over)}
         placed.append(node)
     part = copy.deepcopy(donor.doc)
     part["nodes"] = placed
     part.pop("animations", None)
     part = _compact(Glb(part, donor.data))
-    base = remove(model, name)
+    base = remove(model, name) if name else Glb(copy.deepcopy(model.doc), model.data)
     doc = base.doc
     for node in doc["nodes"]:  # what lay over the old piece lies over the new one
         extras = node.get("extras") or {}
@@ -564,16 +569,106 @@ def replace(model: Glb, name: str, donor: Glb, donor_name: str) -> Glb:
     return Glb(doc, data)
 
 
+def _box(model: Glb, nodes: Sequence[int]) -> np.ndarray:
+    """Return the lowest and highest corner of some nodes, as x, y and z of the builder (Z up)."""
+    doc, corners, parents = model.doc, [], _parents(model.doc)
+    for i in nodes:
+        world = _world(doc, i, parents)
+        for prim in doc["meshes"][doc["nodes"][i]["mesh"]]["primitives"]:
+            index = prim["attributes"]["POSITION"]
+            at = doc["accessors"][index]
+            if "min" in at and "max" in at:
+                ends = at["min"], at["max"]
+            else:
+                points = _array(model, index)
+                if points is None:
+                    raise ValueError("the points of this model cannot be read")
+                ends = points.min(axis=0), points.max(axis=0)
+            for pick in np.ndindex(2, 2, 2):
+                corner = [ends[p][k] for k, p in enumerate(pick)]
+                corners.append((world @ [*corner, 1.0])[:3])
+    x, up, back = np.array(corners).T
+    ours = np.stack([x, -back, up], axis=1)
+    return np.stack([ours.min(axis=0), ours.max(axis=0)])
+
+
+def standing_on(model: Glb, name: str, inside: bool = False) -> List[str]:
+    """Return the pieces that rest on a piece, and what rests on those: the mug and the book on a table.
+
+    With ``inside``, also what is worn over it and what lies wholly within it, such as its shelf or what is in a bag.
+    Judged by bounding boxes, but for what is worn.
+    """
+    found = list_pieces(model)
+    boxes = {n: _box(model, entry["nodes"]) for n, entry in found.items()}
+    if name not in boxes:
+        _find(model, name)
+    carried, todo = [], [name]
+    while todo:
+        under = todo.pop()
+        low, high = boxes[under]
+        for other, (start, end) in boxes.items():
+            if other == name or other in carried:
+                continue
+            shared = np.minimum(high, end)[:2] - np.maximum(low, start)[:2]
+            held = (shared > 0.2 * np.minimum(end - start, high - low)[:2]).all() and high[2] - 0.03 < start[2] < high[2] + 0.02
+            within = under in found[other]["over"] or (start > low - 0.02).all() and (end < high + 0.02).all()
+            if held or inside and within:
+                carried.append(other)
+                todo.append(other)
+    return sorted(carried)
+
+
+def move(model: Glb, names: Union[str, Sequence[str]], by: Sequence[float] = (0, 0, 0), turn: float = 0.0) -> Glb:
+    """Return the model with pieces moved by x, y and z metres and turned by degrees, seen from above, against the clock.
+
+    Several pieces move as one, around the middle of the first. Axes are the builder's: Z up, front at -Y.
+    """
+    names = [names] if isinstance(names, str) else list(names)
+    nodes = {i for n in names for i in _find(model, n)["nodes"]}
+    doc = copy.deepcopy(model.doc)
+    if doc.get("skins"):
+        raise ValueError("this model is rigged. Move the piece in the unrigged model.glb, then rig the result")
+    low, high = _box(model, _find(model, names[0])["nodes"])
+    middle = np.array([(low[0] + high[0]) / 2, 0.0, -(low[1] + high[1]) / 2])
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+    change = np.eye(4)
+    change[:3, :3] = [[c, 0, s], [0, 1, 0], [-s, 0, c]]  # glTF has Y up
+    change[:3, 3] = middle - change[:3, :3] @ middle + [by[0], by[2], -by[1]]
+    parents = _parents(doc)
+    before = {i: _world(doc, i, parents) for i in range(len(doc["nodes"]))}
+    after = {i: change @ w if i in nodes else w for i, w in before.items()}
+    moved = {clip["target"].get("node") for a in doc.get("animations", []) for clip in a["channels"]}
+    for i, node in enumerate(doc["nodes"]):
+        above = parents.get(i)
+        if i not in nodes and above not in nodes:
+            continue
+        if i in moved:
+            raise ValueError("this piece is animated. Move it in the model without animation")
+        for key in ("translation", "rotation", "scale"):
+            node.pop(key, None)
+        local = after[i] if above is None else np.linalg.inv(after[above]) @ after[i]
+        square = local[:3, :3].T @ local[:3, :3]
+        if np.abs(square - np.diag(np.diag(square))).max() > 1e-4 * np.diag(square).max():
+            raise ValueError(f"{node.get('name', i)} hangs from a part that is stretched to one side, so it cannot be turned: move it without --turn")
+        node["matrix"] = [float(x) for x in local.T.ravel()]
+    return Glb(doc, model.data)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    cli = argparse.ArgumentParser(description="List, remove, recolor or replace the pieces of a GLB.")
+    cli = argparse.ArgumentParser(description="List, add, move, remove, recolor or replace the pieces of a GLB.")
     todo = cli.add_subparsers(dest="todo", required=True)
-    for command, extra in (("list", ()), ("remove", ("piece", "output")), ("recolor", ("piece", "color", "output")),
-                           ("replace", ("piece", "donor", "donor_piece", "output"))):
+    for command, extra in (("list", ()), ("move", ("piece", "output")), ("remove", ("piece", "output")), ("recolor", ("piece", "color", "output")),
+                           ("replace", ("piece", "donor", "donor_piece", "output")),
+                           ("add", ("donor", "donor_piece", "output"))):
         sub = todo.add_parser(command)
         for arg in ("model", *extra):
             sub.add_argument(arg)
         if command == "recolor":
             sub.add_argument("--material", help="recolor this material of the piece instead of its main one")
+        if command == "move":
+            sub.add_argument("--by", type=float, nargs=3, default=(0, 0, 0), metavar=("X", "Y", "Z"), help="metres to the right, to the back and up")
+            sub.add_argument("--turn", type=float, default=0.0, help="degrees around its middle, against the clock from above")
+            sub.add_argument("--alone", action="store_true", help="leave what stands on or in it where it is")
     args = cli.parse_args(argv)
     try:
         model = read_glb(args.model)
@@ -585,12 +680,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if Path(args.output).exists():
             raise ValueError(f"{args.output} exists already")
-        if args.todo == "remove":
+        loose = args.todo == "move" or args.todo == "remove" and not _find(model, args.piece)["over"]
+        resting = standing_on(model, args.piece, inside=args.todo == "move") if loose else []
+        if args.todo == "move":
+            out = move(model, [args.piece, *([] if args.alone else resting)], args.by, args.turn)
+            if resting:
+                print(("Left where they were: " if args.alone else "Moved with it: ") + ", ".join(resting))
+        elif args.todo == "remove":
             out = remove(model, args.piece)
+            if resting:
+                print("NOTE: these stood on it and now hang in the air: " + ", ".join(resting))
         elif args.todo == "recolor":
             out = recolor(model, args.piece, args.color, args.material)
         else:
-            out = replace(model, args.piece, read_glb(args.donor), args.donor_piece)
+            out = replace(model, args.piece if args.todo == "replace" else None, read_glb(args.donor), args.donor_piece)
         write_glb(out, args.output)
         print(f"Saved {args.output}")
         return 0

@@ -74,11 +74,15 @@ yarn.part("Collar", ring((0, 0, .32), (0, 0, 1), .045, .012), stitch=.010)
 | A band lying on something | `strap(shapes, points, width, thickness, closed)` lies on whatever it crosses; `.path` guides a `running_stitch()` | belt, bag strap, ribbon, label, tape, barrel hoop |
 | Something put over something else | `cover(shapes, shape, clearance)` keeps it outside what it covers; see [PIECES.md](PIECES.md) | coat, glove, sleeve, lampshade, lid |
 | Something seated on a surface | `snap(shape, point)` gives the spot and its direction | button, rivet, eye, knob, badge |
+| Blown up from flat sheets | `filled_shapes.inflated([outline, hole])`, or `inflated_line(points, width)` for digits, letters and rings: round, with creases from the seam | foil balloon, pillow, air mattress, swim ring |
+| Stuffed and upholstered | `filled_shapes.cushion(size, crown, edge, dents=...)`: swollen sides, round edges, a hollow under what lies on it | sofa seat, mattress, ottoman, bench pad |
+| A thin sheet, crushed | `filled_shapes.crumpled_sheet(w, d, squeeze)`, `crumpled_ball(radii)`, `crumpled_bag(radii, mouth)`. Set each with `add(name, shape, mat, at, turn)` | tissue, page, wrapper, carrier bag, sack |
 | Turned or round about an axis | `lathe()`, `torus()` | bowl, wheel, cork, lens ring |
 | A bent rod, pipe or cord | `sweep()`, `yarn()`, `chain()` | handle, frame, cable, twig |
 | A shell with a foot in it | `boot(...)`, `sole(..., lugs)` | boot, shoe, paw in a sock |
 | Wet, varnished or glazed | `coat=.6` on the material; `combine(name, drops(shape, count, size), water)` with `material("Water", "ffffff", rough=.02, transmission=1)` | wet leather, lacquer, glaze, dew |
 | Shining by itself | `glow=2` on the material. Much more burns its color out to white | lamp, ember, screen |
+| **Anything else** | [Make the tool](TOOLBOX.md) and keep it | whatever this table lacks |
 
    **No picture fits the table completely.** For a part that has no tool, write its `fn(u, v)`: `u` around, `v` along, returning points in metres. Take its outline from the picture at five or more heights, interpolate between them, then add what makes it that thing and no other: the crease, the rim, the seam, the dent, the uneven edge. Keep it in your own builder. Leaving the part simpler because no tool exists is the usual reason a model falls short; if you do, say so.
    A hat or head that leans needs `up=(0, -.3, 1)` on `ball()`: read the angle in the side view.

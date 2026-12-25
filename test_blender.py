@@ -1413,6 +1413,84 @@ def colors_of(obj):
     return out.reshape(-1, 4)[:, :3].astype(float)
 
 
+class InsideView(unittest.TestCase):
+    """A picture taken inside a closed room is matched from the same place, and lit from inside."""
+
+    BUILDER = """
+import bpy
+def block(name, at, size, color):
+    bpy.ops.mesh.primitive_cube_add(size=1, location=at)
+    o = bpy.context.object
+    o.name, o.scale = name, size
+    bpy.ops.object.transform_apply(scale=True)
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    m.node_tree.nodes.get("Principled BSDF").inputs["Base Color"].default_value = (*color, 1)
+    o.data.materials.append(m)
+def build():
+    gray = (.18, .18, .18)
+    for name, at, size in (("Floor", (0, 1, -.05), (4, 5, .1)), ("Ceiling", (0, 1, 2.45), (4, 5, .1)), ("Back", (0, 3.55, 1.2), (4, .1, 2.4)),
+                           ("Front", (0, -1.55, 1.2), (4, .1, 2.4)), ("Left", (-2.05, 1, 1.2), (.1, 5, 2.4)), ("Right", (2.05, 1, 1.2), (.1, 5, 2.4))):
+        block(name, at, size, gray)
+    block("Red", (-1, 2.5, .3), (.2, .2, .2), (.8, 0, 0))
+    block("Blue", (1.2, 1.8, 1.5), (.2, .2, .2), (0, 0, .8))
+"""
+
+    def test_marks_land_where_the_camera_says(self):
+        import json, scene_view
+        camera = dict(location=[.3, -1, 1.3], azimuth=6, elevation=9, roll=3, lens=15, picture=[1600, 900])
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "room.py").write_text(self.BUILDER)
+            (folder / "camera.json").write_text(json.dumps(camera))
+            start = [bpy.app.binary_path, "-b", "--factory-startup", "--python-exit-code", "1", "-P"] if bpy.app.binary_path else [sys.executable]
+            done = subprocess.run([*start, str(Path(__file__).with_name("studio.py")), "--", str(folder / "room.py"), str(folder / "out"),
+                                   "--camera", str(folder / "camera.json"), "--draft"], capture_output=True, text=True)
+            picture = folder / "out" / "inside.png"
+            self.assertTrue(picture.is_file(), done.stdout[-1500:] + done.stderr[-1500:])
+            image = bpy.data.images.load(str(picture))
+            wide, high = image.size
+            px = np.array(image.pixels[:]).reshape(high, wide, 4)[::-1, :, :3]
+            bpy.data.images.remove(image)
+        self.assertEqual((wide, high), (1280, 720))
+        for channel, at in ((0, (-1, 2.5, .3)), (2, (1.2, 1.8, 1.5))):
+            others = px[..., [k for k in range(3) if k != channel]].max(axis=2)
+            rows, columns = np.nonzero(px[..., channel] > 2 * others + .05)
+            self.assertGreater(len(rows), 50)
+            want = scene_view.to_pixels(camera, [at])[0] * 1280 / 1600
+            self.assertLess(np.hypot(columns.mean() - want[0], rows.mean() - want[1]), 12, at)
+        self.assertTrue(.2 < np.median(px) < .75, np.median(px))  # neither black nor washed out
+
+
+class OwnTools(unittest.TestCase):
+    """A new tool is built twice in a fresh Blender and must come out the same."""
+
+    TOOL = """'''A bent rod.'''
+import numpy as np
+import detail
+from filled_shapes import add, cushion
+def rod(seed=1):
+    return np.random.default_rng(seed).normal(size=3)
+def demo():
+    add("A", cushion((.2, .2, .1)), detail.material("Demo", "884422"), at=(*rod()[:2] * .01, .06))
+"""
+
+    def test_a_demo_is_built_and_chance_is_caught(self):
+        here = Path(__file__).resolve().parent
+        start = [bpy.app.binary_path, "-b", "--factory-startup", "--python-exit-code", "1", "-P"] if bpy.app.binary_path else [sys.executable]
+        with tempfile.TemporaryDirectory() as folder:
+            runs = {}
+            for name, text in (("good_rod", self.TOOL), ("loose_rod", self.TOOL.replace("default_rng(seed)", "default_rng()"))):
+                path = Path(folder) / f"{name}.py"
+                path.write_text(text)
+                runs[name] = subprocess.Popen([*start, str(here / "studio.py"), "--", str(here / "toolbox.py"), str(Path(folder) / name),
+                                               str(path), "--draft"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            said = {name: run.communicate(timeout=300)[0] for name, run in runs.items()}
+            self.assertTrue((Path(folder) / "good_rod" / "hero.png").is_file(), said["good_rod"][-1500:])
+            self.assertFalse((Path(folder) / "loose_rod" / "hero.png").exists())
+            self.assertIn("another shape each time", said["loose_rod"])
+
+
 class StiffParts(unittest.TestCase):
     def test_a_metal_tool_on_a_coat_does_not_bend_when_the_character_runs(self):
         bpy.ops.wm.read_factory_settings(use_empty=True)

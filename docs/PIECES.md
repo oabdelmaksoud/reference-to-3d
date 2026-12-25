@@ -61,8 +61,10 @@ This needs no Blender. Change the plain `model.glb`, not a Draco-compressed copy
 
 ```bash
 python3 KIT/pieces.py list model.glb
+python3 KIT/pieces.py move model.glb "Table" moved.glb --by 0.5 0 0 --turn 90
 python3 KIT/pieces.py remove model.glb "Coat" without_coat.glb
 python3 KIT/pieces.py recolor model.glb "Coat" 7a1f1f red_coat.glb
+python3 KIT/pieces.py add model.glb hat/model.glb "Hat" with_hat.glb
 python3 KIT/pieces.py replace model.glb "Coat" raincoat/model.glb "Raincoat" new.glb
 ```
 
@@ -70,3 +72,13 @@ python3 KIT/pieces.py replace model.glb "Coat" raincoat/model.glb "Raincoat" new
 - For `replace`, build the new piece in the same place and size as the old: keep the shapes of the core in a function of your builder, as `body()` in `examples_soft.py`, import that and use `cover()`. Export it alone with `studio.py`.
 - `remove` and `recolor` also work on a rigged model. `replace` does not: swap the piece in the plain `model.glb`, then rig the result with `--auto-rig`.
 - In Blender every object has the custom property `piece`; `report.json` lists the pieces with their objects, materials and triangles.
+
+## 5. Improve it piece by piece
+
+Building everything again fixes one part and spoils another. Keep what is good and redo only what is weak:
+
+1. Go through the enlarged pairs and give every piece a mark: **keep** or **redo**, with the reason. Start with the largest and most visible of the weak ones.
+2. Write a builder for only those pieces, in the same place and size, each in `with piece("Seat"):`. Take their places from the old builder. If a piece is weak because the kit has no tool for it, [make the tool](TOOLBOX.md) first.
+3. Export them with `studio.py` and put them into the finished file one at a time with `pieces.py replace`, or with `add` for something that was missing. Everything else stays exactly as it was.
+4. Render the new file with the same camera: `studio.py -- new.glb out/r2 --camera camera.json --draft`, or with `--match-view`. The lamps of a builder are not in the GLB, so for a scene copy its `lights` into `camera.json`.
+5. Compare that piece in the picture, the old render and the new one: `python3 KIT/scene_view.py zoom photo.jpg 1450,890,1630,1020 seat.png old/inside.png new/inside.png`. **Keep the new piece only if it looks more like the picture than the old one.** Otherwise leave the old one in and try again, at most three times.

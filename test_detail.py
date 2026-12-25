@@ -5,6 +5,7 @@ import sys
 import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
@@ -816,6 +817,61 @@ class DetailTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pieces.recolor(self._dressed_glb(), "Coat", "red")
 
+    def _furnished_glb(self):
+        """A table 1 m wide with a book on it, a mug on the book, and a lamp beside it. Y is up, as in any GLB."""
+        import pieces
+        corners = np.array(list(np.ndindex(2, 2, 2)), "<f4")
+        boxes = (("Table", "Top", (0, 0, 0), (1, .5, 1)), ("Table", "Leg", (.1, 0, .1), (.1, .4, .1)), ("Book", "Book", (.2, .5, .2), (.3, .05, .3)),
+                 ("Mug", "Mug", (.3, .55, .3), (.1, .1, .1)), ("Lamp", "Lamp", (2, .5, 0), (.2, 1, .2)))
+        doc = {"asset": {"version": "2.0"}, "scenes": [{"nodes": [0, 2, 3, 4]}], "nodes": [], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+               "accessors": [{"bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3"}],
+               "bufferViews": [{"buffer": 0, "byteLength": 96}], "buffers": [{"byteLength": 96}]}
+        for name, part, at, size in boxes:
+            doc["nodes"].append({"name": part, "mesh": 0, "translation": list(at), "scale": list(size), "extras": {"piece": name}})
+        doc["nodes"][0]["children"] = [1]
+        doc["nodes"][1].update(translation=[.1, 0, .1], scale=[.1, .8, .1])
+        return pieces.Glb(doc, corners.tobytes())
+
+    def _shelved(self):
+        model = self._furnished_glb()
+        model.doc["nodes"][1]["extras"] = {"piece": "Shelf"}
+        model.doc["nodes"][2]["translation"] = [.75, .5, .2]  # hangs over the edge, by less than its middle
+        model.doc["nodes"][3]["translation"] = [.8, .55, .3]
+        return model
+
+    def test_a_piece_moves_with_all_its_parts_and_what_stands_on_it(self):
+        import pieces
+        model = self._furnished_glb()
+        box = lambda m, name: pieces._box(m, pieces.list_pieces(m)[name]["nodes"])
+        self.assertEqual(pieces.standing_on(model, "Table"), ["Book", "Mug"])
+        self.assertEqual(pieces.standing_on(model, "Lamp"), [])
+        self.assertEqual(pieces.standing_on(self._shelved(), "Table"), ["Book", "Mug"])
+        self.assertEqual(pieces.standing_on(self._shelved(), "Table", inside=True), ["Book", "Mug", "Shelf"])
+        moved = pieces.move(model, ["Table", "Book", "Mug"], (2, .5, .1))
+        for name in ("Table", "Book", "Mug"):
+            np.testing.assert_allclose(box(moved, name), box(model, name) + (2, .5, .1), atol=1e-6)
+        np.testing.assert_allclose(box(moved, "Lamp"), box(model, "Lamp"))
+        np.testing.assert_allclose(pieces._box(moved, [1]), pieces._box(model, [1]) + (2, .5, .1), atol=1e-6)  # a part that hangs from another
+        self.assertNotIn("matrix", model.doc["nodes"][0])
+        turned = pieces.move(model, ["Table", "Mug"], turn=90)
+        np.testing.assert_allclose(box(turned, "Table"), box(model, "Table"), atol=1e-6)
+        # The mug stood left of the middle and behind it; against the clock from above that is left and in front.
+        np.testing.assert_allclose(box(turned, "Mug").mean(axis=0)[:2], (.5 - .15, -.5 - .15), atol=1e-6)
+        worn = self._furnished_glb()
+        worn.doc["nodes"][4]["extras"] = {"piece": "Lamp", "piece_over": "Mug"}
+        self.assertEqual(pieces.standing_on(worn, "Table", inside=True), ["Book", "Lamp", "Mug"])
+        shared = self._furnished_glb()
+        shared.doc["nodes"][0]["scale"] = [1, 1, 3]
+        shared.doc["nodes"][1]["extras"] = {"piece": "Cat"}
+        with self.assertRaisesRegex(ValueError, "without --turn"):
+            pieces.move(shared, "Cat", turn=30)
+        shared = self._furnished_glb()
+        shared.doc["nodes"][1]["extras"] = {"piece": "Cat"}  # hangs from the table's node, but is a piece of its own
+        np.testing.assert_allclose(box(pieces.move(shared, "Table", (1, 0, 0)), "Cat"), box(shared, "Cat"), atol=1e-6)
+        shared.doc["skins"] = [{"joints": [0]}]
+        with self.assertRaisesRegex(ValueError, "rigged"):
+            pieces.move(shared, "Table", (1, 0, 0))
+
     def test_replace_puts_in_the_new_piece_where_it_was_made(self):
         import pieces
         new = pieces.replace(self._dressed_glb(), "Coat", self._dressed_glb(("Doll", "Raincoat")), "Raincoat")
@@ -832,6 +888,8 @@ class DetailTests(unittest.TestCase):
         after = pieces.replace(worn, "Coat", self._dressed_glb(("Doll", "Raincoat")), "Raincoat")
         self.assertEqual(sorted(pieces.list_pieces(after)["Satchel"]["over"]), ["Body", "Raincoat"])
         self.assertEqual(pieces.list_pieces(worn)["Satchel"]["over"], ["Body", "Coat"])
+        more = pieces.replace(self._dressed_glb(), None, self._dressed_glb(("Body", "Hat")), "Hat")
+        self.assertEqual({n: e["over"] for n, e in pieces.list_pieces(more).items()}, {"Body": [], "Coat": ["Body"], "Hat": ["Body"]})
         rigged = self._dressed_glb()
         rigged.doc["skins"] = [{"joints": [0]}]
         with self.assertRaisesRegex(ValueError, "rigged"):
@@ -1089,6 +1147,196 @@ class DetailTests(unittest.TestCase):
             at(pixels[0], x=0, y=0)
         with self.assertRaisesRegex(ValueError, "looks along"):
             reference_view.placer((0, 0, 70), .7, list(zip(marks, reference_view.project(marks, .7, 0, 0, 70))))((0, 0), z=.3)
+
+    def test_a_camera_inside_a_room_is_found(self):
+        import scene_view
+        room = np.array([(-2, 4, 0), (2.5, 4, 0), (2.5, 4, 2.4), (-2, 4, 2.4), (-.7, 1.2, .45), (.8, 1.2, .45), (.8, 2.2, .45), (-1.5, 3.4, 1.1)])
+        rng = np.random.default_rng(3)
+        for place, azimuth, elevation, roll, lens in (((.2, -.6, 1.2), 4, 18, 1.5, 14), ((-1, -2, 1.7), -20, 5, -2, 28), ((.5, -1, .5), 10, -12, 0, 50)):
+            true = dict(location=place, azimuth=azimuth, elevation=elevation, roll=roll, lens=lens, picture=(2000, 1125))
+            pixels = scene_view.to_pixels(true, room)
+            found = scene_view.find_camera(room, pixels, (2000, 1125))
+            np.testing.assert_allclose(found["location"], place, atol=.01)
+            self.assertAlmostEqual(found["lens"] / lens, 1, delta=.01)
+            self.assertEqual(found["warnings"], [])
+            rough = scene_view.find_camera(room, pixels + rng.normal(0, 4, pixels.shape), (2000, 1125))
+            self.assertLess(np.linalg.norm(np.subtract(rough["location"], place)), .35)
+            wrong = pixels.copy()
+            wrong[2] += (260, 190)
+            self.assertIn("miss by", " ".join(scene_view.find_camera(room, wrong, (2000, 1125))["warnings"]))
+        with self.assertRaisesRegex(ValueError, "plane"):
+            scene_view.find_camera(room * (1, 0, 1), pixels, (2000, 1125))
+        # Marks that are all far away fit many cameras. Three on near things settle it.
+        true = dict(location=(.2, -.6, 1.2), azimuth=4, elevation=18, roll=0, lens=15, picture=(2000, 1125))
+        far = np.array([(-2, 4.4, 0), (1.5, 4.4, 0), (-.9, 4, .4), (.9, 4, .4), (-.9, 4, 0), (-.7, 4.2, 1.3), (.8, 4.2, 1.3)])
+        pixels = scene_view.to_pixels(true, far) + rng.normal(0, 8, (7, 2))
+        self.assertIn("do not settle", " ".join(scene_view.find_camera(far, pixels, (2000, 1125))["warnings"]))
+        self.assertEqual(scene_view.find_camera(far, pixels, (2000, 1125), lens=15)["lens"], 15)
+        both = np.concatenate([far, [(-.5, .7, .45), (.7, .7, .45), (.1, .5, 0)]])
+        settled = scene_view.find_camera(both, scene_view.to_pixels(true, both) + rng.normal(0, 8, (10, 2)), (2000, 1125))
+        self.assertLess(np.linalg.norm(np.subtract(settled["location"], true["location"])), .15)
+        self.assertEqual(settled["warnings"], [])
+        # A mark in the wrong place either does little or is noticed.
+        for k in range(8):
+            wrong = room.copy()
+            wrong[k] += (.4, -.4, .2)
+            found = scene_view.find_camera(wrong, scene_view.to_pixels(true, room), (2000, 1125))
+            self.assertTrue(found["warnings"] or np.linalg.norm(np.subtract(found["location"], true["location"])) < .3, k)
+
+    def test_a_spot_in_a_room_picture_becomes_a_point(self):
+        import scene_view
+        camera = dict(location=(.2, -.6, 1.2), azimuth=4, elevation=18, roll=1.5, lens=14, picture=(2000, 1125))
+        at = scene_view.placer(camera)
+        for point in ((-1, 3, 0), (1.5, 4, 1.8), (.4, 1, .45)):
+            pixel = scene_view.to_pixels(camera, [point])[0]
+            for axis, name in enumerate("xyz"):
+                np.testing.assert_allclose(at(pixel, **{name: point[axis]}), point, atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "behind"):
+            at(pixel, y=-3)
+        self.assertTrue(np.isnan(scene_view.to_pixels(camera, [(0, -5, 1)])).all())
+
+    def test_room_pairs_show_the_same_part_of_both(self):
+        import scene_view
+        with tempfile.TemporaryDirectory() as folder:
+            photo, render, out = (Path(folder) / n for n in ("a.png", "b.png", "c.png"))
+            for path, scale in ((photo, 2), (render, 1)):
+                im = Image.new("RGB", (600 * scale, 300 * scale), "black")
+                im.paste("red", (400 * scale, 150 * scale, 600 * scale, 300 * scale))
+                im.save(path)
+            scene_view.zoom(photo, (850, 350, 1150, 550), out, [render, render], width=90)
+            part = Image.open(out).convert("RGB")
+            self.assertEqual(part.size, (3 * 98 - 8, 60))
+            self.assertEqual([part.getpixel((x, 30)) for x in (45, 143, 241)], [(255, 0, 0)] * 3)
+            with self.assertRaisesRegex(ValueError, "inside"):
+                scene_view.zoom(photo, (0, 0, 5000, 10), out, [render])
+            scene_view.compare(photo, render, out, width=300)
+            sheet = Image.open(out)
+            self.assertEqual([sheet.getpixel((x, sheet.height - 20)) for x in (150, 450)], [(255, 0, 0)] * 2)
+            Image.new("RGB", (300, 300)).save(render)
+            with self.assertRaisesRegex(ValueError, "proportions"):
+                scene_view.compare(photo, render, out)
+
+    @staticmethod
+    def _loose_edges(shape):
+        """Return how many edges do not have a face on both sides, with points at the same place made one."""
+        _, same = np.unique(np.round(shape.points, 6), axis=0, return_inverse=True)
+        f = same.reshape(-1)[shape.faces]
+        f = f[(f != np.roll(f, 1, axis=1)).all(axis=1)]
+        edges = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+        return int((np.unique(edges, axis=0, return_counts=True)[1] % 2).sum())
+
+    @staticmethod
+    def _volume(shape):
+        a, b, c = (shape.points[shape.faces[:, k]] for k in range(3))
+        return float((a * np.cross(b, c)).sum() / 6)
+
+    def test_air_makes_a_strip_round_and_keeps_holes(self):
+        import filled_shapes as fs
+        tube = fs.inflated([[(0, 0), (1, 0), (1, .2), (0, .2)]], puff=1, creases=0)
+        middle = tube.points[np.abs(tube.points[:, 0] - .5) < .02]
+        self.assertAlmostEqual(np.ptp(middle[:, 1]), .2, delta=.012)
+        self.assertTrue(.75 < self._volume(tube) / (np.pi * .1 ** 2) < 1)  # outward, and a cylinder but for its closed ends
+        frame = fs.inflated([[(0, 0), (.6, 0), (.6, .6), (0, .6)], [(.2, .2), (.4, .2), (.4, .4), (.2, .4)]])
+        self.assertGreater(np.abs(frame.points[:, [0, 2]] - .3).max(axis=1).min(), .099)
+        bent = fs.inflated_line([(0, .5), (.3, .6), (.1, .1), (.4, 0)], .12)
+        closed = fs.inflated_line([(0, 0), (.4, 0), (.4, .4), (0, 0)], .1, smooth=False)
+        for shape in (tube, frame, bent, closed):
+            self.assertEqual(self._loose_edges(shape), 0)
+            self.assertGreater(self._volume(shape), 0)
+        np.testing.assert_array_equal(bent.points, fs.inflated_line([(0, .5), (.3, .6), (.1, .1), (.4, 0)], .12).points)
+        with self.assertRaisesRegex(ValueError, "three"):
+            fs.inflated([[(0, 0), (1, 1)]])
+
+    def test_crushed_paper_keeps_its_surface_and_lies_down(self):
+        import filled_shapes as fs
+        page, tissue = fs.crumpled_sheet(.21, .3, squeeze=.95), fs.crumpled_sheet(.2, .2, squeeze=.5)
+        for shape, area in ((page, .063), (tissue, .04)):
+            self.assertAlmostEqual(fs._surface_area(shape.points, shape.faces) / area, 1, delta=.15)
+            self.assertAlmostEqual(shape.points[:, 2].min(), 0)
+        self.assertGreater(np.ptp(tissue.points[:, 2]), 2 * np.ptp(page.points[:, 2]) * .2 / .3)
+        self.assertLess(np.ptp(tissue.points[:, 0]), .17)
+        self.assertLess(np.ptp(tissue.points[:, 2]), .12)  # no spike
+        ball = fs.crumpled_ball((.05, .05, .045))
+        self.assertEqual(self._loose_edges(ball), 0)
+        self.assertGreater(self._volume(ball), 0)
+        bag = fs.crumpled_bag((.2, .15, .2), mouth=.5)
+        self.assertGreater(self._loose_edges(bag), 50)  # open at the top
+        self.assertAlmostEqual(bag.points[:, 2].min(), 0)
+        with self.assertRaises(ValueError):
+            fs.crumpled_sheet(.2, .2, squeeze=1)
+
+    def test_a_cushion_is_closed_round_and_dented(self):
+        import filled_shapes as fs
+        plain = fs.cushion((1, .6, .16), uneven=0)
+        self.assertEqual(self._loose_edges(plain), 0)
+        self.assertGreater(self._volume(plain), .8 * .096)
+        self.assertAlmostEqual(np.ptp(plain.points[:, 0]), 1, delta=.06)
+        self.assertGreater(plain.points[:, 2].max(), .08)
+        dent = fs.cushion((1, .6, .16), uneven=0, dents=[(.2, 0, .03, .1)])
+        fall = plain.points[:, 2] - dent.points[:, 2]
+        self.assertAlmostEqual(fall.max(), .03, delta=.002)
+        self.assertLess(np.linalg.norm(plain.points[fall.argmax(), :2] - (.2, 0)), .03)
+
+    TOOL = '"""Loops of wire."""\nimport numpy as np\nimport detail\ndef loops(n=3):\n    return np.zeros(n)\ndef demo():\n    loops()\n'
+    DOTS = ('"""Dots."""\nimport numpy as np\ndef surface_field(u, v, seed):\n'
+            '    return .5 * np.sin(8 * np.pi * u) * np.sin(8 * np.pi * v), .9, .5, 0\n')
+
+    def test_a_tool_may_only_calculate_and_build(self):
+        import toolbox
+        with tempfile.TemporaryDirectory() as folder:
+            def wrong(text, name="loops"):
+                path = Path(folder) / f"{name}.py"
+                path.write_text(text)
+                return " ".join(toolbox.faults(path))
+            self.assertEqual(wrong(self.TOOL), "")
+            self.assertEqual(wrong(self.DOTS, "dots"), "")
+            for bad in ("import os", "from pathlib import Path", "from numpy import save", "import detail as d; from detail import bpy",
+                        "print(open('x'))"):
+                text = self.TOOL + "def more():\n    " + bad + "\n"
+                self.assertEqual(bool(wrong(text)), "bpy" not in bad, bad)
+            for bad in ("np.save('x', 1)", "detail.bpy.ops.wm.quit_blender()", "().__class__", "getattr(np, 'save')", "np.lib.npyio.os", "__import__('os')"):
+                self.assertIn("may not use", wrong(self.TOOL + f"def more():\n    return {bad}\n"), bad)
+            self.assertIn("outside a function", wrong(self.TOOL + "loops()\n"))
+            for name in ("json", "detail", "numpy", "Wicker", "studio"):
+                self.assertTrue(wrong(self.TOOL, name), name)
+            self.assertIn("demo", wrong(self.TOOL.replace("demo", "show")))
+
+    def test_a_kept_tool_is_found_until_it_is_changed(self):
+        import surfaces, toolbox
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.dict("os.environ", REFERENCE_TO_3D_TOOLS=folder + "/mine"), \
+                unittest.mock.patch.object(toolbox, "check", lambda path, picture: picture.write_bytes(b"png")), \
+                unittest.mock.patch.object(sys, "meta_path", list(sys.meta_path)):
+            for name, text in (("kept_loops", self.TOOL), ("kept_dots", self.DOTS)):
+                path = Path(folder) / f"{name}.py"
+                path.write_text(text)
+                toolbox.keep(path)
+                with self.assertRaisesRegex(ValueError, "already"):
+                    toolbox.keep(path)
+            self.assertIn("kept_loops.loops", toolbox.offered(["wire"])[0])
+            self.assertTrue(any("inflated" in line for line in toolbox.offered(["balloon"])))
+            self.assertEqual(toolbox.offered(["zzz"]), [])
+            toolbox.attach()
+            import kept_loops
+            self.assertEqual(len(kept_loops.loops()), 3)
+            try:
+                surfaces.generate(Path(folder) / "tile", "kept_dots", 512, 1)
+                self.assertGreater(np.ptp(np.asarray(Image.open(Path(folder) / "tile" / "normal.png"))[..., 0]), 4)  # a gentle swell, but not flat
+            finally:
+                surfaces.EXTRA.clear()
+                for name in ("kept_loops", "kept_dots"):
+                    sys.modules.pop(name, None)
+            (Path(folder) / "mine" / "kept_loops.py").write_text(self.TOOL + "# changed")
+            with self.assertRaisesRegex(ImportError, "changed"):
+                import kept_loops  # noqa: F811
+            with self.assertRaisesRegex(ValueError, "no texture"):
+                surfaces.field("nothing_here", np.zeros((1, 2)), np.zeros((2, 1)), 1)
+
+    def test_a_texture_must_meet_itself(self):
+        import toolbox
+        meets = lambda n: not toolbox._uneven_edges(lambda u, v, seed: (np.sin(2 * np.pi * (n * u + 3 * v)), 1, 1, 0))
+        self.assertTrue(meets(5))
+        self.assertFalse(meets(5.4))
+        self.assertTrue(toolbox._uneven_edges(lambda u, v, seed: (v * 1.0, 1, 1, 0)))
 
     def test_mask_keeps_holes(self):
         import reference_view

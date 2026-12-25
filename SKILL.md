@@ -29,8 +29,11 @@ It finds Blender and prints the exact commands for this computer. Fix what it re
 | Measuring from pictures, building helpers, tiles | [DETAIL.md](docs/DETAIL.md) |
 | Plush, knitted, felted or cloth character | Ask for a sculpted or reconstructed base mesh if there may be one. Without it, say so and follow [Soft characters without a base mesh](docs/DETAIL.md#soft-characters-without-a-base-mesh) |
 | Only one picture, or a busy background | [Single-View Reference Protocol](docs/PRECISION.md#single-view-reference-protocol-1-photo-or-1-sketch): find the camera, cut the object out |
+| A room, shelf, street or other picture taken from inside a scene | [Scenes](docs/PRECISION.md#scenes-a-picture-taken-from-inside): find where the photographer stood, then use `--camera` instead of `--match-view` |
 | Close-up, production quality, complex or many-material object | [PRECISION.md](docs/PRECISION.md) |
 | Change, remove or replace a piece of a finished model | [PIECES.md](docs/PIECES.md#4-change-the-finished-model) |
+| Something the kit has no tool for | [TOOLBOX.md](docs/TOOLBOX.md): `toolbox.py list WORDS` first, then write, check and keep your own |
+| Make a finished model better | [PIECES.md](docs/PIECES.md#5-improve-it-piece-by-piece): redo only the weak pieces |
 | Skeleton and motion | [RIGGING.md](docs/RIGGING.md) |
 | Optional GPU generators | [BACKENDS.md](docs/BACKENDS.md) |
 
@@ -61,7 +64,7 @@ Add `--ref-mask mask.png` when the background is busy, and `--ref-cut top` (or a
 
 1. Open the `_closeups_1.png` to `_4.png` and, with `--plan`, the `_pieces.png` that it saves beside the audit picture: reference and render side by side, enlarged.
 2. Go through every pair and write down the differences: shape, tilt, thickness, edges, pattern size, surface, wear, missing parts.
-3. Fix the worst five and run again. Use the kit's tool where one fits ([how each kind of thing is made](docs/DETAIL.md#soft-characters-without-a-base-mesh)); where none does, write that shape yourself instead of leaving it plain.
+3. Fix the worst five and run again. Use the kit's tool where one fits ([how each kind of thing is made](docs/DETAIL.md#soft-characters-without-a-base-mesh)); where none does, [make that tool](docs/TOOLBOX.md), test it and keep it, instead of leaving the part plain.
 
 Do at least three such rounds after the outline fits, and stop when what is left is small. Fix every `ADVICE` about a piece, and open `hero.png`, `side.png` and `back.png`. In the end say what still differs.
 
