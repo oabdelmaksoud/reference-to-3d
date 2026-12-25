@@ -8,12 +8,15 @@ A picture shows one side. No tool can recover what it does not show, so say whic
 
 | You have | What can match | Way |
 | --- | --- | --- |
-| 20 to 200 overlapping photos of an object, or a slow video around it, and a Mac with Apple silicon | Every side the pictures show | `photo_scan.py`, part 5 |
+| 20 to 200 overlapping photos of an object, or a slow video around it, and a Mac with Apple silicon | Every side the pictures show | `photo_scan.py`, part 6 |
 | A few photos from different spots | What each shows; sizes are firmer | Fit a camera for each with the same sizes in `scene_fit.py`, build from the best one, check against the others |
-| One photo | That view almost exactly; other sides are guesses | Parts 2 to 4 |
+| One photo | That view almost exactly; other sides are guesses | Parts 2 to 5 |
 | A drawing or a turnaround sheet | Outline, colors and wear | [DETAIL.md](DETAIL.md) and [PRECISION.md](PRECISION.md) |
 
-The way below paints the photo onto the model. The light and the shadows in it are painted too: a piece that moves leaves its shadow behind, and new lamps do not change the picture. When the model must be lit anew or animated, build with materials instead, and use parts 2 and 3 for the shapes only.
+There are two ways to finish a scene from one photo. Say which one you made.
+
+- **Painted** (part 4): the photo itself is on the model. Closest from the photo's own spot, but light and shadow are painted in: a piece that moves leaves its shadow behind.
+- **Lit** (parts 4 and 5): the light is taken out of the photo, and lamps, materials and gravity do the rest. It holds from every side and when pieces move, and differs a little more from the photo. Choose this one unless only the photo's own view counts.
 
 ## 2. Find the camera to within two pixels
 
@@ -40,11 +43,41 @@ End `build()` with `photo_paint.paint(view, "photo.jpg", outlines)` and run stud
 3. **`difference.png`, `same_color` and `mean_gap`**: a check of the paint only. A model of flat boards also scores high here, so never give this number alone as the likeness.
 4. **Take pieces away**: `pieces.py remove` and `move` on `model.glb`, then studio.py on the result with the same camera. Look for outlines and stains left behind. An outline drawn too tight leaves a dark line.
 
-Repair the worst five and repeat, at least three rounds. In the end tell the user what is true, what is a guess, and that light and shadow are painted in.
+Repair the worst five and repeat, at least three rounds. In the end tell the user what is true, what is a guess, and, for a painted scene, that light and shadow are painted in.
 
 The picture ends up inside the GLB: names, faces and papers too. Ask before you copy them, and before the file goes anywhere.
 
-## 5. Scan it, when there are many pictures
+## 5. Light, materials, whole objects, gravity
+
+Build the whole scene before you look for its lamps: also the ceiling and the walls behind the camera, since they throw light back.
+
+1. **Complete every object.** The photo shows one side; you know the rest. A guitar has a back, a drum a body and a foot, headphones a whole band, a sofa a back and an arm, a television a housing with ports. Build what is hidden in `with piece("Drum"), guessed():` with materials of its own. For the plain far side of something the photo does show, `behind="4a1c10"` in `looks` is enough.
+2. **Find the lamps and take their light out.** Name the surfaces of one even color; those with the same paint go in one list:
+
+   ```python
+   plain = [["Wall_Back", "Wall_Left"], "Floor"]
+   found = photo_light.find_lamps(view, "photo.jpg", plain, ceiling=2.4, outlines=outlines)
+   done = photo_light.without_light(view, "photo.jpg", found["lights"], "colors.png", plain + ["Table"], white="Cabinet", outlines=outlines)
+   Path("light.json").write_text(json.dumps(done))   # this takes minutes: keep it, and read it in later runs
+   ```
+
+   Look at `colors.png`. Walls must be even, white things white, and no shadow left. `white=` must not be blown out in the photo. `off` under 0.1 is good. It looks for lamps under a ceiling; daylight through a window needs a lamp placed by hand.
+3. **Say what each piece is made of**, and return the lamps from `build()`:
+
+   ```python
+   looks = {"Floor": dict(rough=1), "Guitar": dict(rough=.25, coat=.8, behind="4a1c10"), "Balloon": dict(metal=1, rough=.15, color="e3bb33")}
+   photo_paint.paint(view, "photo.jpg", outlines, colors="colors.png", looks=looks)
+   return dict(lights=done["lights"])
+   ```
+
+   Foil, chrome, mirrors and dark screens show the room, not their own color: give them a `color`. Do the same for a plain table or sofa whose edges come out ragged. `"own"` keeps the materials you built with.
+4. **Set things down**, after painting so that each keeps its part of the photo: `settle("Mug")` from `scene_physics.py`; `settle("Balloon", sag=.02)` for what is soft; `onto="Floor"` when it touches something at its side first, such as a skirting board; move it clear of that afterward. What a person held cannot stay in the air once the person is left out: put it where it would stand, and tell the user.
+5. **Read the advice.** studio.py names what hangs, would tip over, is held only from the side, or is inside something else. Build fixed things with `over=`: a socket over its wall. `unfinished` in `report.json` lists pieces whose far sides have one flat color.
+6. **Look from all sides**: `around_left.png`, `around_far.png` and `around_right.png`. Smears, torn corners and flat boards show there.
+
+`camera_lit.json` in the output holds the lamps, for rendering a changed `model.glb` in the same light. The GLB itself holds no lamps, so other viewers use their own. Sizes, lamps and all hidden sides are estimates: tell the user which objects you completed from knowledge.
+
+## 6. Scan it, when there are many pictures
 
 ```sh
 python3 KIT/photo_scan.py photos/ scan.glb

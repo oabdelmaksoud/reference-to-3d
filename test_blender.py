@@ -1698,6 +1698,315 @@ def build():
             shapes.lay(view, "x", [(250, 200), (400, 300), (390, 190), (240, 310)], shapes.level(.2), .03, mat)
 
 
+class PhotoLight(unittest.TestCase):
+    """The lamps of a made-up room are found from its picture, and their shadows leave it."""
+
+    COLORS = dict(Floor=(.35, .28, .2), Back=(.5, .5, .52), Left=(.5, .5, .52), Right=(.5, .5, .52), Front=(.5, .5, .52),
+                  Ceiling=(.8, .8, .8), Box=(.6, .1, .08), Paper=(.8, .8, .78))
+
+    def test_light_and_shadows_are_taken_out(self):
+        import photo_light, photo_paint
+        from photo_shapes import View, box_blur
+        from reference_paint import srgb_to_linear
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        for name, at, size in (("Floor", (0, .5, -.05), (4, 4, .1)), ("Ceiling", (0, .5, 2.45), (4, 4, .1)), ("Back", (0, 2.55, 1.2), (4, .1, 2.4)),
+                               ("Front", (0, -1.55, 1.2), (4, .1, 2.4)), ("Left", (-2.05, .5, 1.2), (.1, 4, 2.4)), ("Right", (2.05, .5, 1.2), (.1, 4, 2.4)),
+                               ("Box", (-.6, 1.2, .3), (.5, .4, .6)), ("Paper", (.5, .7, .01), (.3, .4, .02))):
+            bpy.ops.mesh.primitive_cube_add(size=1, location=at)
+            bpy.context.object.name, bpy.context.object.scale = name, size
+            bpy.ops.object.transform_apply(scale=True)
+            bpy.context.object.data.materials.append(bpy.data.materials.new("own " + name))
+        view = View(dict(location=[0, -1.2, 1.4], azimuth=0, elevation=18, roll=0, lens=18, picture=[640, 360]))
+        plain, true = ["Floor", ["Back", "Left", "Right"]], [(-.9, .4), (1.1, 1.2)]
+        with tempfile.TemporaryDirectory() as folder:
+            photo, colors = str(Path(folder) / "photo.png"), str(Path(folder) / "colors.png")
+            with photo_light._clay(view, (640, 360), 128, {n: np.array(c) for n, c in self.COLORS.items()}) as scene:
+                lit = photo_light._render(scene, [dict(xyz=(*true[0], 2.38), watts=60), dict(xyz=(*true[1], 2.38), watts=30)], folder)
+            image = photo_paint._store("photo", photo_paint._display(lit / np.percentile(lit, 99.5) * .8))
+            image.filepath_raw, image.file_format = photo, "PNG"
+            image.save()
+            found = photo_light.find_lamps(view, photo, plain, 2.4)
+            done = photo_light.without_light(view, photo, found["lights"], colors, plain, white="Paper")
+            before, after = (srgb_to_linear(photo_paint._read(p)).mean(axis=2) for p in (photo, colors))
+        self.assertEqual(found["warnings"], [])
+        given = [0.0, 0.0]  # two lamps close together may stand for one: the light is the same
+        for lamp in found["lights"]:
+            far = [np.hypot(lamp["xyz"][0] - at[0], lamp["xyz"][1] - at[1]) for at in true]
+            if lamp["watts"] > .25 * max(each["watts"] for each in found["lights"]):
+                self.assertLess(min(far), .3, found["lights"])
+            given[int(np.argmin(far))] += lamp["watts"]
+        self.assertTrue(1.5 < given[0] / given[1] < 2.7, found["lights"])
+        self.assertLess(found["off"], .06)
+        for name in ("Floor", "Back", "Left", "Right", "Box", "Paper"):
+            np.testing.assert_allclose(done["colors"][name], self.COLORS[name], rtol=.15, atol=.02, err_msg=f"{name} {found}")
+        owner, names = photo_light._seen(view, (640, 360))
+        for name in ("Floor", "Back", "Left", "Right"):  # what varied with the light is even now, shadows included
+            inner = box_blur((owner == names.index(name)).astype(float), 3) > .999
+            low, high = np.percentile(before[inner], [3, 97])
+            self.assertGreater(high / low, 1.5)
+            low, high = np.percentile(after[inner], [.5, 99.5])
+            self.assertLess(high / low, 1.1, name)
+        self.assertEqual({o.material_slots[0].material.name for o in bpy.context.scene.objects if o.type == "MESH"}, {"own " + n for n in self.COLORS})
+        self.assertEqual([lamp["color"] for lamp in found["lights"]], [[1, 1, 1]] * len(found["lights"]))
+        with self.assertRaisesRegex(ValueError, "at least one lamp"):
+            photo_light.without_light(view, photo, [], colors)
+        self.assertEqual(done["warnings"], [])
+        mats = [bpy.data.materials.new(n) for n in ("mesh", "mine")]
+        one = bpy.data.objects["Box"]
+        two = bpy.data.objects.new("Box_2", one.data)
+        two.location.x = 1.2
+        bpy.context.scene.collection.objects.link(two)
+        one.data.materials[0] = mats[0]
+        two.material_slots[0].link, two.material_slots[0].material = "OBJECT", mats[1]
+        with photo_light._clay(view, (64, 36), 1, {}):
+            self.assertNotEqual(one.material_slots[0].material, two.material_slots[0].material)
+        self.assertEqual((one.material_slots[0].material, two.material_slots[0].material, one.data.materials[0]), (mats[0], mats[1], mats[0]))
+        bpy.data.objects.remove(two)
+        one.data.materials[0] = bpy.data.materials["own Box"]
+        self.assertEqual((len(bpy.data.worlds), len(bpy.data.cameras), len(bpy.data.lights)), (0, 0, 0))
+        extra = bpy.data.objects["Paper"].modifiers.new("Two", "ARRAY")
+        extra.relative_offset_displace = (0, 1.5, 0)
+        bpy.context.view_layer.update()
+        self.assertGreater((photo_light._seen(view, (640, 360))[0] == names.index("Paper")).sum(), 1.3 * (owner == names.index("Paper")).sum())
+        with self.assertRaisesRegex(ValueError, "Not found: Sky"):
+            photo_light.find_lamps(view, photo, ["Sky"], 2.4)
+
+
+def _block(name, at, size, over=(), turn=(0, 0, 0)):
+    from pieces import piece
+    with piece(name, over=over):
+        bpy.ops.mesh.primitive_cube_add(size=1, location=at, rotation=turn)
+        obj = bpy.context.object
+        obj.name, obj.scale = name, size
+        bpy.ops.object.transform_apply(scale=True)
+    return obj
+
+
+class Support(unittest.TestCase):
+    """What could not stand is named, and nothing else is."""
+
+    def setUp(self):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        _block("Floor", (0, 0, -.05), (6, 6, .1))
+        _block("Wall", (0, 2.05, 1.2), (6, .1, 2.4))
+        _block("Table", (0, 0, .35), (1, .6, .7))
+
+    def notes(self):
+        from scene_physics import check_support
+        bpy.context.view_layer.update()
+        return check_support([o for o in bpy.context.scene.objects if o.type == "MESH"])
+
+    def test_what_stands_leans_or_is_fixed_passes(self):
+        _block("Mug", (.2, .1, .75), (.08, .08, .1))
+        _block("Tray", (-.42, 0, .71), (.4, .3, .02))  # reaches over the edge, but its middle is on the table
+        _block("Socket", (1.5, 1.995, .4), (.08, .01, .12), over="Wall")
+        lean = _block("Board", (2, 1.84, .5), (.2, .02, 1), turn=(-.3, 0, 0))
+        bpy.context.view_layer.update()
+        spots = np.array([lean.matrix_world @ v.co for v in lean.data.vertices])
+        lean.location.z -= spots[:, 2].min()
+        lean.location.y += 2 - spots[:, 1].max()
+        self.assertEqual(self.notes(), [])
+
+    def test_faults_are_named(self):
+        _block("Kite", (1.5, -1, 1.2), (.3, .3, .02))
+        _block("Book", (.62, 0, .72), (.3, .2, .04))
+        _block("Crate", (-.5, -.3, .2), (.3, .3, .4))
+        _block("Clock", (-1, 1.98, 1.5), (.3, .04, .3))
+        notes = self.notes()
+        self.assertEqual(len(notes), 4, notes)
+        for part in ("Kite hangs in the air, 1190 mm", "Book would tip over", "inside each other", "Clock is held only from the side, by Wall"):
+            self.assertTrue(any(part in n for n in notes), (part, notes))
+
+    def test_a_piece_is_set_down(self):
+        from scene_physics import settle
+        kite = _block("Kite", (.1, 0, 1.2), (.3, .3, .02))
+        self.assertAlmostEqual(settle("Kite")["Kite"], .49, places=3)
+        bpy.context.view_layer.update()
+        self.assertAlmostEqual(min((kite.matrix_world @ v.co).z for v in kite.data.vertices), .7, places=3)
+        self.assertEqual(self.notes(), [])
+        with self.assertRaisesRegex(ValueError, "no piece 'Bird'"):
+            settle("Bird")
+
+    def test_open_shapes_have_no_inside(self):
+        import detail
+        from pieces import piece
+        mat = detail.material("Clay", "808080")
+        with piece("Cup"):  # one skin, open above
+            bpy.ops.mesh.primitive_cylinder_add(radius=.04, depth=.1, location=(.2, 0, .75), end_fill_type="NOTHING")
+            bpy.context.object.name = "Cup"
+        with piece("Pen"):
+            detail.lathe("Pen", (.2, 0, .701), (0, 0, 1), [(0, 0), (.004, 0), (.004, .14), (0, .14)], mat)
+        self.assertEqual([n for n in self.notes() if "inside" in n], [])
+
+    def test_a_piece_sunk_a_little_is_not_called_fixed(self):
+        from scene_physics import settle
+        _block("Mug", (.2, .1, .74), (.08, .08, .1))  # 10 mm into the table
+        self.assertEqual(self.notes(), [])
+        with self.assertRaisesRegex(ValueError, "Mug is already 10 mm inside Table"):
+            settle("Mug")
+
+    def test_joined_pieces_move_together(self):
+        from scene_physics import settle
+        lamp = _block("Lamp", (.1, 0, .85), (.06, .06, .2))  # 50 mm above the table
+        shade = _block("Shade", (.1, 0, .93), (.2, .2, .12), over="Lamp")
+        peg = _block("Peg", (0, 1.99, 1.5), (.03, .1, .03), over="Wall")
+        self.assertAlmostEqual(settle(["Lamp"])["Lamp"], .05, places=3)
+        self.assertEqual(settle("Peg")["Peg"], 0)
+
+        def low(o):
+            return min((o.matrix_world @ v.co).z for v in o.data.vertices)
+        self.assertAlmostEqual(low(lamp), .7, places=3)
+        self.assertAlmostEqual(low(shade), .82, places=3)
+        self.assertAlmostEqual(low(peg), 1.485, places=3)
+
+    def test_modifiers_and_parents_count(self):
+        from pieces import piece
+        from scene_physics import settle
+        child = _block("Knob", (1.5, -1, 1.35), (.05, .05, .1))
+        pot = _block("Pot", (1.5, -1, 1.2), (.4, .4, .2))
+        for o in (child, pot):
+            o["piece"] = "Pot"
+        bpy.context.view_layer.update()
+        child.parent, child.matrix_parent_inverse = pot, pot.matrix_world.inverted()
+        pot.modifiers.new("Round", "SUBSURF").levels = 2
+        settle("Pot")
+        graph = bpy.context.evaluated_depsgraph_get()
+
+        def low(o):
+            shown = o.evaluated_get(graph)
+            return min((shown.matrix_world @ v.co).z for v in shown.data.vertices)
+        self.assertAlmostEqual(low(pot), 0, places=3)
+        self.assertAlmostEqual(low(child) - low(pot), 1.3 - 1.2 + .1, delta=.08)
+        self.assertGreater(low(child), .1)
+
+    def test_something_soft_rests_on_an_area(self):
+        from pieces import piece
+        from scene_physics import settle
+        with piece("Balloon"):
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=.2, location=(-1.5, -1, .6))
+            bpy.context.object.name = "Balloon"
+        settle("Balloon", sag=.02)
+        bpy.context.view_layer.update()
+        ball = bpy.data.objects["Balloon"]
+        z = np.array([(ball.matrix_world @ v.co).z for v in ball.data.vertices])
+        self.assertAlmostEqual(z.min(), 0, places=3)
+        self.assertGreater((z < .001).sum(), 40)
+        self.assertEqual(self.notes(), [])
+
+
+class LitStudio(unittest.TestCase):
+    """A lit scene renders from its photo's place and from all sides, also from a small photo and past a tall cupboard."""
+
+    BUILDER = """
+import bpy, numpy as np
+from pathlib import Path
+import photo_paint
+from photo_shapes import View
+from pieces import piece
+import json
+HERE = Path(__file__).parent
+def build():
+    for name, at, size in (("Floor", (0, 0, -.05), (4, 4, .1)), ("Ceiling", (0, 0, 2.45), (4, 4, .1)), ("Back", (0, 2.05, 1.2), (4, .1, 2.4)),
+                           ("Front", (0, -2.05, 1.2), (4, .1, 2.4)), ("Left", (-2.05, 0, 1.2), (.1, 4, 2.4)), ("Right", (2.05, 0, 1.2), (.1, 4, 2.4)),
+                           ("Cupboard", (0, 0, 1), (.6, .6, 2))):
+        with piece(name):
+            bpy.ops.mesh.primitive_cube_add(size=1, location=at)
+            bpy.context.object.name, bpy.context.object.scale = name, size
+            bpy.ops.object.transform_apply(scale=True)
+    view = View(json.loads((HERE / "camera.json").read_text()))
+    image = photo_paint._store("photo", np.full((180, 320, 3), .5))
+    image.filepath_raw, image.file_format = str(HERE / "photo.png"), "PNG"
+    image.save()
+    photo_paint.paint(view, HERE / "photo.png", {"pieces": []}, colors=HERE / "photo.png")
+    return dict(lights=[dict(xyz=(1, -1, 2.38), size=.2, watts=60, color=(1, 1, 1))])
+"""
+
+    def test_every_side_is_shown(self):
+        import photo_paint
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "scene.py").write_text(self.BUILDER)
+            (folder / "camera.json").write_text(json.dumps(dict(location=[.8, -1.8, 1.4], azimuth=20, elevation=10, roll=0, lens=18, picture=[320, 180])))
+            start = [bpy.app.binary_path, "-b", "--factory-startup", "--python-exit-code", "1", "-P"] if bpy.app.binary_path else [sys.executable]
+            done = subprocess.run([*start, str(Path(__file__).with_name("studio.py")), "--", str(folder / "scene.py"), str(folder / "out"), "--camera", str(folder / "camera.json")],
+                                  capture_output=True, text=True)
+            # Judge by the files: Blender 4.2 as a Python module may crash while it closes, after all work is done.
+            self.assertTrue((folder / "out" / "around_right.png").is_file(), done.stdout[-1500:] + done.stderr[-1500:])
+            for name in ("inside", "around_left", "around_far", "around_right"):
+                shown = photo_paint._read(folder / "out" / f"{name}.png")
+                self.assertGreater(np.median(shown), .08, name)  # not from inside the cupboard, nor from outside
+            self.assertEqual(shown.shape[:2], (720, 1280))
+            self.assertTrue(json.loads((folder / "out" / "camera_lit.json").read_text())["relit"])
+
+
+class LitPaint(unittest.TestCase):
+    """A photo without its light is painted on as real materials."""
+
+    def test_pieces_get_what_they_are_made_of(self):
+        import photo_paint
+        from photo_shapes import View
+        from pieces import guessed, piece
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        view = View(dict(location=[0, -2, 1], azimuth=0, elevation=10, roll=0, lens=24, picture=[320, 180]))
+        _block("Floor", (0, 0, -.05), (4, 4, .1))
+        _block("Foil", (-.4, .5, .2), (.4, .4, .4))
+        _block("Chair", (.5, .5, .2), (.4, .4, .4))
+        own = bpy.data.materials.new("beech")
+        own.use_nodes = True
+        with piece("Chair"), guessed():
+            bpy.ops.mesh.primitive_cube_add(size=.1, location=(.5, .75, .2))
+            bpy.context.object.name = "Chair_Back"
+            bpy.context.object.data.materials.append(own)
+        with tempfile.TemporaryDirectory() as folder:
+            for name, shade in (("photo", .5), ("colors", .7)):
+                image = photo_paint._store(name, np.full((180, 320, 3), shade))
+                image.filepath_raw, image.file_format = str(Path(folder) / f"{name}.png"), "PNG"
+                image.save()
+            photo, colors = (str(Path(folder) / f"{n}.png") for n in ("photo", "colors"))
+            with self.assertRaisesRegex(ValueError, "looks= needs colors="):
+                photo_paint.paint(view, photo, {"pieces": []}, looks={"Foil": {}})
+            with self.assertRaisesRegex(ValueError, "not built: Sky"):
+                photo_paint.paint(view, photo, {"pieces": []}, colors=colors, looks={"Sky": {}})
+            for look, says in ((dict(color="#fff"), "six hex digits"), (dict(roughness=.5), "takes"), (dict(rough=3), "from 0 to 1")):
+                with self.assertRaisesRegex(ValueError, says):
+                    photo_paint.paint(view, photo, {"pieces": []}, colors=colors, looks={"Chair": look})
+            photo_paint.paint(view, photo, {"pieces": []}, colors=colors,
+                              looks={"Foil": dict(metal=1.0, rough=.2, color="d9a520"), "Floor": dict(rough=.9)})
+        self.assertTrue(photo_paint.LAST["lit"])
+
+        def face(name, key):
+            return bpy.data.objects[name].data.materials[0].node_tree.nodes["Principled BSDF"].inputs[key]
+        self.assertEqual(face("Foil", "Metallic").default_value, 1)
+        self.assertFalse(face("Foil", "Base Color").is_linked)
+        self.assertAlmostEqual(face("Floor", "Roughness").default_value, .9, places=5)
+        self.assertTrue(face("Floor", "Base Color").is_linked)
+        self.assertEqual(bpy.data.objects["Chair_Back"].data.materials[0], own)
+        self.assertEqual(list(photo_paint.LAST["report"]["unfinished"]), ["Chair"])  # its far sides have one flat color
+        shown = face("Floor", "Base Color").links[0].from_node.image
+        self.assertAlmostEqual(shown.pixels[0], .7, delta=.01)  # painted from the colors, not from the photo
+
+    def test_known_sides_are_not_smeared(self):
+        import photo_paint
+        from photo_shapes import View
+        from pieces import piece
+        view = View(dict(location=[0, -2, .5], azimuth=0, elevation=0, roll=0, lens=24, picture=[320, 180]))
+        for look, sides in (({}, False), (dict(behind="ff0000"), True)):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            with piece("Ball"):
+                bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=.4, location=(0, 0, .5))
+                bpy.context.object.name = "Ball"
+            with tempfile.TemporaryDirectory() as folder:
+                image = photo_paint._store("photo", np.full((180, 320, 3), .5))
+                image.filepath_raw, image.file_format = str(Path(folder) / "photo.png"), "PNG"
+                image.save()
+                photo_paint.paint(view, image.filepath_raw, {"pieces": []}, colors=image.filepath_raw, looks={"Ball": look})
+            ball = bpy.data.objects["Ball"]
+            names = [m.name for m in ball.data.materials]
+            used = {names[p.material_index].split()[-1] for p in ball.data.polygons if p.center.y > .1}  # the far half
+            self.assertEqual(used == {"behind"}, sides, (look, used))
+            self.assertEqual(photo_paint.LAST["report"]["unfinished"], {})
+
+
 class OwnTools(unittest.TestCase):
     """A new tool is built twice in a fresh Blender and must come out the same."""
 

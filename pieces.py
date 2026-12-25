@@ -69,6 +69,20 @@ def piece(name: str, over: Union[str, Sequence[str]] = ()) -> Iterator[None]:
         outer.update({o.name for o in made} | inner)
 
 
+GUESSED = "guessed"
+
+
+@contextmanager
+def guessed() -> Iterator[None]:
+    """Mark the parts built inside as not shown by any picture. They keep their own materials when a photo is painted on."""
+    import bpy
+    before = {o.name for o in bpy.data.objects}
+    yield
+    for obj in bpy.data.objects:
+        if obj.name not in before and obj.type == "MESH":
+            obj[GUESSED] = True
+
+
 def check_pieces(objects: Sequence[Any], rays: int = 40) -> Tuple[Dict[str, Any], List[str]]:
     """Return what each piece consists of, and advice about pieces that cannot be taken off cleanly.
 

@@ -285,7 +285,12 @@ fiber_faces = sum(len(o.data.polygons) for o in b.context.scene.objects
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pieces import check_pieces  # noqa: E402
 
-pieces, piece_notes = check_pieces([o for o in b.context.scene.objects if o.type == "MESH"])
+from scene_physics import check_support  # noqa: E402
+
+meshes = [o for o in b.context.scene.objects if o.type == "MESH"]
+pieces, piece_notes = check_pieces(meshes)
+if scene_camera:
+    piece_notes += check_support(meshes)
 report = dict(input_meshes=before, reopened=after, bounds_change=delta, images=images, texture_indices=mapped,
               ribbon_triangles=fiber_faces, pieces=pieces, advice=advice(after) + piece_notes)
 (dest / "report.json").write_text(json.dumps(report, indent=2))
@@ -331,7 +336,9 @@ except Exception:
         pass
 photo = sys.modules.get("photo_paint")
 photo = photo if photo is not None and photo.LAST else None
-own_light = bool(photo)
+# The lamps found in a photo light its room: colors come out as in the photo only without a film look on top.
+relit = bool(photo and photo.LAST["lit"]) or bool(scene_camera and scene_camera.get("relit"))
+own_light = bool(photo) and not relit
 if source.suffix == ".glb":  # a painted scene that was changed afterward still shows the light of its picture
     unlit = {m.name for m in b.data.materials if m.use_nodes and not any(n.type == "BSDF_PRINCIPLED" for n in m.node_tree.nodes)}
     shares = [0.0, 0.0]  # by area, since one new piece may bring more materials than a whole painted room has
@@ -344,7 +351,7 @@ if source.suffix == ".glb":  # a painted scene that was changed afterward still 
                 area = sum(((a - first).cross(c - first) for a, c in zip(rest, rest[1:])), Vector()).length / 2
                 shares[worn_by[min(p.material_index, len(worn_by) - 1)]] += area
     own_light = shares[1] > shares[0]
-if own_light:  # the layers already hold the finished colors of the picture
+if own_light or relit:  # the layers already hold the finished colors of the picture
     scene.view_settings.view_transform, scene.view_settings.look = "Standard", "None"
 softbox_world = build_softbox_world()
 white_world = build_white_world()
@@ -445,10 +452,47 @@ def interior_lamps(eye):
         lamp.visible_camera = False
         aim(lamp, Vector(light.get("target", Vector(light["xyz"]) - Vector((0, 0, 1)))))
         made.append(lamp)
+    if relit:  # so that a changed copy of the model can be rendered in the same light
+        (dest / "camera_lit.json").write_text(json.dumps(dict(scene_camera, lights=given, relit=True), indent=1))
     return made
 
 
 STEP_ASIDE = 0.35  # metres
+
+
+def render_around(view):
+    """Render around_left.png, around_far.png and around_right.png: the scene from the sides its photo does not show."""
+    graph, eye = b.context.evaluated_depsgraph_get(), Vector(view["location"])
+    middle = Vector((center.x, center.y, lo.z + 0.15 * (hi.z - lo.z)))
+    eye.z = max(eye.z, lo.z + 0.6 * (hi.z - lo.z))
+    out = Vector((eye.x - middle.x, eye.y - middle.y, 0.0))
+    away = 0.5 * size
+    out = out.normalized() if out.length > 1e-6 else Vector((0, -1, 0))
+    r = scene.render
+    r.resolution_x, r.resolution_y = 1280, 720
+    cam.data.lens = min(view["lens"], 20.0)
+    sides = [Vector(v) for v in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1))]
+
+    def look(spot, way):
+        hit = scene.ray_cast(graph, spot, way)
+        return (hit[1] - spot).length if hit[0] else math.inf, hit[0] and hit[2].dot(way) > 0
+
+    walled = [look(eye, way)[0] < math.inf for way in sides]
+
+    def is_free(spot):
+        """Whether a camera can stand there: in the same room as the photo's, not in a cupboard and not close to a wall."""
+        seen = [look(spot, way) for way in sides]
+        return (all(far < math.inf or not wall for (far, _), wall in zip(seen, walled))
+                and min(far for far, _ in seen) > 0.15 and sum(inside for _, inside in seen) < 3)
+
+    for name, turn in (("left", -90), ("far", 180), ("right", 90)):
+        way = Matrix.Rotation(math.radians(turn), 3, "Z") @ out
+        start = Vector((middle.x, middle.y, eye.z))
+        spots = [start + way * away * k / 20 for k in range(20, 0, -1)]
+        cam.location = next((spot for spot in spots if is_free(spot)), eye)
+        aim(cam, middle)
+        scene.render.filepath = str(dest / f"around_{name}.png")
+        b.ops.render.render(write_still=True)
 
 
 def render_inside(view):
@@ -458,7 +502,7 @@ def render_inside(view):
     device = cycles.device
     use_gpu()
     wide, high = view["picture"]
-    longest = min(max(wide, high), 4096) if own_light else 1280
+    longest = min(max(wide, high), 4096) if own_light else min(max(wide, high), 1920) if relit else 1280
     r.resolution_x, r.resolution_y = (round(side * longest / max(wide, high)) for side in (wide, high))
     cycles.samples = 64  # light that bounces between walls is noisier than an object in the open
     if own_light:  # nothing is lit, so there is no noise to hide, and smoothing would only blur the picture
@@ -483,7 +527,11 @@ def render_inside(view):
         scene.render.filepath = str(dest / "step_aside.png")
         b.ops.render.render(write_still=True)
         cam.location = view["location"]
+    before_final = cam.rotation_euler.copy()
     render_final("inside")
+    if relit and not draft:
+        render_around(view)
+        cam.rotation_euler = before_final
     for lamp in inner:
         b.data.objects.remove(lamp, do_unlink=True)
     for lamp in lamps:
@@ -526,7 +574,7 @@ if not (draft and (mv or scene_camera)):
 
 cam.data.type = "ORTHO"
 cam.data.ortho_scale = size * 1.13
-for name, xyz in [] if draft else [("front", (0, -2, 0)), ("side", (2, 0, 0)), ("back", (0, 2, 0))]:
+for name, xyz in [] if draft or relit else [("front", (0, -2, 0)), ("side", (2, 0, 0)), ("back", (0, 2, 0))]:
     cam.location = center + Vector(xyz) * size
     aim(cam)
     scene.render.filepath = str(dest / (name + ".png"))

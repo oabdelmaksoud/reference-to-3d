@@ -18,7 +18,10 @@ A repainted picture agrees with itself whatever the shapes are. So the report ju
 """
 from __future__ import annotations
 
+import re
 import struct
+from functools import partial
+from numbers import Real
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -35,6 +38,8 @@ LEFT_OUT_RIM = 5         # pixels
 REACH = 6                # pixels a silhouette may move to meet its outline
 LONG = 5                 # a surface this many times longer than wide, such as a skirting board, continues lengthwise
 SWATCH = 512             # pixels across a sample of a surface's grain
+GRAZING = 0.17           # sine of the angle to the line of sight below which the picture of a face is only a smear
+UNFINISHED = 0.4         # share of a piece's faces in one flat color from which its hidden sides count as not built
 MARGIN = 72              # pixels, at least, by which a layer runs on past the frame, so that no face straddles its edge
 RAYS = 400_000           # rays followed at a time, which keeps the memory of a large photo small
 NOBODY, LEFT_OUT = -1, -2
@@ -88,6 +93,12 @@ def _upright(pixels: np.ndarray, orientation: int) -> np.ndarray:
             8: pixels[::-1]}.get(orientation, pixels)
 
 
+def _display(light: np.ndarray) -> np.ndarray:
+    """Turn linear light into the values that a picture file holds."""
+    light = np.clip(light, 0, 1)
+    return np.where(light <= 0.0031308, light * 12.92, 1.055 * light ** (1 / 2.4) - 0.055)
+
+
 def _read(path: Any) -> np.ndarray:
     """Return a picture as rows from the top, RGB 0 to 1, in its display colors."""
     import bpy
@@ -100,8 +111,7 @@ def _read(path: Any) -> np.ndarray:
         image.pixels.foreach_get(flat)
         pixels = flat.reshape(high, wide, 4)[::-1, :, :3]
         if image.is_float:  # Blender holds pictures with 16 bits or more as linear light
-            light = np.clip(pixels, 0, 1)
-            pixels = np.where(light <= 0.0031308, light * 12.92, 1.055 * light ** (1 / 2.4) - 0.055)
+            pixels = _display(pixels)
         return _upright(pixels, _orientation(Path(path))).astype(np.float32)
     finally:
         bpy.data.images.remove(image)
@@ -139,6 +149,54 @@ def unlit(name: str, image: Any, mirrored: bool = False) -> Any:
 
 # --- What the camera sees ------------------------------------------------------------------------------------------
 
+def lit(name: str, image: Any, mirrored: bool = False, rough: float = 0.6, metal: float = 0.0, coat: float = 0.0,
+        clear: float = 0.0, color: Optional[str] = None) -> Any:
+    """A material that the lamps of the scene light. ``image`` holds colors without light; ``color`` replaces it.
+
+    ``rough`` runs from 0, a mirror, to 1, felt. ``coat`` is varnish or a glossy film, ``clear`` lets light through.
+    """
+    import bpy
+    from reference_paint import srgb_to_linear
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    face = nodes["Principled BSDF"].inputs
+    face["Roughness"].default_value, face["Metallic"].default_value = rough, metal
+    face["Coat Weight"].default_value, face["Coat Roughness"].default_value = coat, 0.05
+    if clear:
+        face["Alpha"].default_value = 1 - clear
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "BLENDED"
+    if color:
+        rgb = np.array([int(color.lstrip("#")[k:k + 2], 16) for k in (0, 2, 4)]) / 255
+        face["Base Color"].default_value = (*srgb_to_linear(rgb), 1)
+    else:
+        tex = nodes.new("ShaderNodeTexImage")
+        tex.image, tex.extension = image, "MIRROR" if mirrored else "EXTEND"
+        links.new(tex.outputs["Color"], face["Base Color"])
+    mat.use_backface_culling = True
+    return mat
+
+
+def _check_looks(looks: Dict[str, Any], names: Sequence[str]) -> None:
+    """Complain before anything is painted, not halfway."""
+    known = {"rough", "metal", "coat", "clear", "color", "behind"}
+    unbuilt = sorted(set(looks) - set(names))
+    if unbuilt:
+        raise ValueError(f"looks= names pieces that were not built: {', '.join(unbuilt)}")
+    for name, look in looks.items():
+        if look == "own":
+            continue
+        if not isinstance(look, dict) or set(look) - known:
+            raise ValueError(f"looks= for {name} takes \"own\" or dict() with {', '.join(sorted(known))}, not {look!r}")
+        for key, value in look.items():
+            if key in ("color", "behind"):
+                if not isinstance(value, str) or not re.fullmatch(r"#?[0-9a-fA-F]{6}", value):
+                    raise ValueError(f"{key} of {name} must be six hex digits such as \"d9a520\", not {value!r}")
+            elif not isinstance(value, Real) or not 0 <= value <= 1:
+                raise ValueError(f"{key} of {name} must be a number from 0 to 1, not {value!r}")
+
+
 def _scale(size: Sequence[int]) -> float:
     return max(size) / FULL_SIZE
 
@@ -160,8 +218,20 @@ def _longest_edge(size: Sequence[int]) -> float:
     return max(EDGE_PIXELS * _scale(size), 12)
 
 
-def _cut_fine(obj: Any, view: View, mask: Optional[np.ndarray]) -> None:
-    """Apply the modifiers, cut long edges until each covers few pixels, and let the silhouette meet its outline."""
+def _even(px: np.ndarray, way: np.ndarray, far: np.ndarray, reach: float) -> np.ndarray:
+    """Let neighbors on the same stretch of a silhouette move alike, so that a straight edge stays straight."""
+    out = far.copy()
+    for k in range(len(px)):
+        near = (np.abs(px - px[k]).max(axis=1) < reach) & (way @ way[k] > 0.94)
+        out[k] = np.median(far[near])
+    return out
+
+
+def _cut_fine(obj: Any, view: View, mask: Optional[np.ndarray], even: bool = False) -> None:
+    """Apply the modifiers, cut long edges until each covers few pixels, and let the silhouette meet its outline.
+
+    With ``even`` straight edges stay straight. Paint hides a ragged edge that real light would show.
+    """
     import bmesh
     import bpy
     graph = bpy.context.evaluated_depsgraph_get()
@@ -223,6 +293,8 @@ def _cut_fine(obj: Any, view: View, mask: Optional[np.ndarray]) -> None:
             fine = np.isfinite(px).all(axis=1) & np.isfinite(way).all(axis=1)
             way = np.where(fine[:, None], way / np.maximum(np.linalg.norm(way, axis=1), 1e-9)[:, None], 0.0)
             far = _to_outline(np.where(fine[:, None], px, -1.0), way, mask, max(REACH * _scale(view.camera["picture"]), 2.0))
+            if even:
+                far = _even(np.where(fine[:, None], px, -1e6), way, far, 3 * _longest_edge(view.camera["picture"]))
             for (v, _, one), steps in zip(edge, far):
                 v.co = np.array(v.co) + back @ (one * steps)
     seen, drop = set(), []
@@ -249,9 +321,15 @@ class Solid(NamedTuple):
 
 
 def _solid(obj: Any, piece: str) -> Solid:
-    data, place = obj.data, np.array(obj.matrix_world)
+    data, place, shaped = obj.data, np.array(obj.matrix_world), None
+    if obj.modifiers:
+        import bpy
+        graph = bpy.context.evaluated_depsgraph_get()
+        data = shaped = bpy.data.meshes.new_from_object(obj.evaluated_get(graph), depsgraph=graph)
     points = np.array([v.co for v in data.vertices]) @ place[:3, :3].T + place[:3, 3]
     faces = [tuple(p.vertices) for p in data.polygons]
+    if shaped:
+        bpy.data.meshes.remove(shaped)
     normals, centers, areas = np.zeros((len(faces), 3)), np.zeros((len(faces), 3)), np.zeros(len(faces))
     for k, f in enumerate(faces):
         q = points[list(f)]
@@ -528,8 +606,11 @@ def _layer(k: int, solid: Solid, view: View, picture: np.ndarray, first: Hit, mi
 
 
 def _dress(solid: Solid, view: View, layer: np.ndarray, corner: Tuple[int, int], usual: np.ndarray,
-           swatches: Dict[int, Swatch], size: Tuple[int, int]) -> None:
-    """Give the faces their places on the layer, and those the picture cannot show the surface's usual look."""
+           swatches: Dict[int, Swatch], size: Tuple[int, int], made_of: Any = unlit, behind: Optional[str] = None) -> Tuple[float, float]:
+    """Give the faces their places on the layer, and those the picture cannot show the surface's usual look.
+
+    Returns the area of upright and upper faces that got one flat color, and that of all of them.
+    """
     data, name = solid.obj.data, solid.obj.name
     to_eye = np.einsum("ij,ij->i", view.eye - solid.centers, solid.normals)
     px = view.see(solid.points)
@@ -537,6 +618,8 @@ def _dress(solid: Solid, view: View, layer: np.ndarray, corner: Tuple[int, int],
     in_view = np.array([good[list(f)].all() for f in solid.faces]) & bool(layer.size)
     # The far side of something round continues what the near side shows. That of a box has its own faces.
     on_layer = in_view & ((to_eye > 0) | (solid.plane == NOBODY))
+    if behind:  # and with a known color there is no need to stretch the picture round the sides
+        on_layer &= to_eye > GRAZING * np.linalg.norm(view.eye - solid.centers, axis=1)
     data.materials.clear()
     slots: Dict[Any, int] = {}
 
@@ -555,18 +638,21 @@ def _dress(solid: Solid, view: View, layer: np.ndarray, corner: Tuple[int, int],
         loops = np.arange(polygon.loop_start, polygon.loop_start + polygon.loop_total)
         ids = list(solid.faces[k])
         if on_layer[k]:
-            index[k] = slot("layer", lambda: unlit(f"{name} photo", _store(f"{name} photo", layer)))
+            index[k] = slot("layer", lambda: made_of(f"{name} photo", _store(f"{name} photo", layer)))
             flat[loops] = (px[ids] - corner) / (wide, high) * (1, -1) + (0, 1)
         elif int(solid.plane[k]) in swatches:
             swatch = swatches[int(solid.plane[k])]
-            index[k] = slot(int(solid.plane[k]), lambda: unlit(f"{name} grain {solid.plane[k]}", _store(f"{name} grain {solid.plane[k]}", swatch.colors[::-1]), True))
+            index[k] = slot(int(solid.plane[k]), lambda: made_of(f"{name} grain {solid.plane[k]}", _store(f"{name} grain {solid.plane[k]}", swatch.colors[::-1]), True))
             flat[loops] = swatch.spots(solid.points[ids])
         else:
-            index[k] = slot("usual", lambda: unlit(f"{name} usual", _store(f"{name} usual", np.broadcast_to(usual, (4, 4, 3)))))
+            index[k] = slot("usual", lambda: made_of(f"{name} behind", None, color=behind) if behind else
+                            made_of(f"{name} usual", _store(f"{name} usual", np.broadcast_to(usual, (4, 4, 3)))))
             flat[loops] = 0.5
     uvs.data.foreach_set("uv", flat.ravel())
     data.polygons.foreach_set("material_index", index)
     data.update()
+    area = np.array([p.area for p in data.polygons]) * (solid.normals[:, 2] > -0.7)
+    return 0.0 if behind else float(area[index == slots.get("usual", -1)].sum()), float(area.sum())
 
 
 def _shapes(names: Sequence[str], owner: np.ndarray, claim: np.ndarray, listed: Sequence[str]) -> Dict[str, Dict[str, float]]:
@@ -581,22 +667,35 @@ def _shapes(names: Sequence[str], owner: np.ndarray, claim: np.ndarray, listed: 
     return out
 
 
-def paint(view: View, picture: Any, outlines: Dict[str, Any], sharp: bool = True, clean_edges: bool = True) -> Dict[str, Any]:
+def paint(view: View, picture: Any, outlines: Dict[str, Any], sharp: bool = True, clean_edges: bool = True,
+          colors: Any = None, looks: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Paint every mesh of the scene from the picture and return how well the shapes agree with the outlines.
 
     An edge pixel of a picture mixes the colors of both sides. With ``clean_edges`` the silhouettes of outlined pieces
     move by a few pixels until they meet their outlines, and what lies behind is cleaned of them: then no thin line stays
     behind when a piece is moved. Without it the shapes stay as they were built.
+
+    ``colors`` is the picture without its light, from photo_light.without_light(). Then real lamps light the pieces and
+    cast their shadows, and ``looks`` tells for each piece what it is made of, as lit() takes it: dict(rough=.9) for
+    cloth, dict(metal=1, rough=.15, color="d9a520") for foil, whose picture shows its surroundings, not its color.
+    behind="4a1f12" is the color of the faces that the picture does not show, where you know it: the back of a guitar.
+    "own" leaves a piece the materials that it was built with, and so do parts built in ``with guessed():``.
     """
     import bpy
-    from pieces import TAG
+    from pieces import GUESSED, TAG
     pixels = _read(picture)
+    plain = _read(colors) if colors is not None else pixels
+    if plain.shape != pixels.shape:
+        raise ValueError("The picture without light has another size than the picture")
+    looks = looks or {}
+    if looks and colors is None:
+        raise ValueError("looks= needs colors=, the picture without its light")
     high, wide = pixels.shape[:2]
     if [wide, high] != list(view.camera["picture"]):
         raise ValueError(f"The camera belongs to a picture of {view.camera['picture']}, not {[wide, high]}")
     # Work on a wider picture whose border is unknown, so that everything runs on past the frame.
     margin = max(MARGIN, int(np.ceil(2.5 * _longest_edge((wide, high)))))
-    pixels = np.pad(pixels, ((margin, margin), (margin, margin), (0, 0)), mode="edge")
+    pixels, plain = (np.pad(p, ((margin, margin), (margin, margin), (0, 0)), mode="edge") for p in (pixels, plain))
     high, wide = pixels.shape[:2]
     view = View(dict(view.camera, picture=[wide, high], lens=view.focal * 36.0 / wide))
     bpy.context.view_layer.update()
@@ -605,10 +704,13 @@ def paint(view: View, picture: Any, outlines: Dict[str, Any], sharp: bool = True
         raise ValueError("There is nothing to paint: build the shapes first")
     listed = {n for n, _ in outlines.get("pieces", [])} - {None}
     names = sorted({o.get(TAG, o.name) for o in meshes})
+    _check_looks(looks, names)
     claim = _drawn(outlines, names, pixels, sharp, clean_edges, margin)
     for obj in meshes:
         name = obj.get(TAG, obj.name)
-        _cut_fine(obj, view, claim == names.index(name) if clean_edges and name in listed else None)
+        # What has a color or materials of its own does not need to meet its outline to the pixel.
+        own = colors is not None and (looks.get(name) == "own" or "color" in looks.get(name, {}) or GUESSED in obj)
+        _cut_fine(obj, view, claim == names.index(name) if clean_edges and name in listed and not own else None, colors is not None)
     solids = [_solid(o, o.get(TAG, o.name)) for o in meshes if len(o.data.polygons)]
     if not solids:
         raise ValueError("There is nothing to paint: no mesh has faces")
@@ -621,26 +723,38 @@ def paint(view: View, picture: Any, outlines: Dict[str, Any], sharp: bool = True
     of = np.array([names.index(s.piece) for s in solids] + [NOBODY])
     owner = of[first.owner]
     allowed = (claim == owner) | (claim == NOBODY)
+    bare: Dict[str, np.ndarray] = {}
     for k, solid in enumerate(solids):
+        look = looks.get(solid.piece, {})
+        if look == "own" or solid.obj.get(GUESSED):
+            continue
+        behind = look.get("behind")
+        made_of = unlit if colors is None else partial(lit, **{key: v for key, v in look.items() if key != "behind"})
+        if "color" in look:
+            solid.obj.data.materials.clear()
+            solid.obj.data.materials.append(made_of(solid.obj.name + " color", None))
+            solid.obj.data.polygons.foreach_set("material_index", np.zeros(len(solid.obj.data.polygons), dtype=np.int32))
+            continue
         mine = (first.owner == k) & allowed
         clean = _shrunk(mine, 3)
         swatches = {}
         for p, plane in solid.planes.items():
             here = clean & (first.plane == p)
             if here.sum() > max(MIN_FLAT, FLAT_SHARE * wide * high):
-                found = _swatch(view, plane, here, pixels)
+                found = _swatch(view, plane, here, plain)
                 if found is not None:
                     swatches[p] = found
-        layer, corner, usual = _layer(k, solid, view, pixels, first, mine, swatches, clean_edges, ~_beside_nearer(first, k))
-        _dress(solid, view, layer, corner, usual, swatches, (wide, high))
+        layer, corner, usual = _layer(k, solid, view, plain, first, mine, swatches, clean_edges, ~_beside_nearer(first, k))
+        bare[solid.piece] = bare.get(solid.piece, 0) + np.array(_dress(solid, view, layer, corner, usual, swatches, (wide, high), made_of, behind))
     for mat in [m for m in bpy.data.materials if not m.users]:
         bpy.data.materials.remove(mat)  # what the pieces were built with
     shapes = _shapes(names, owner, claim, listed)
     real = np.s_[margin:-margin, margin:-margin]
     pixels, owner, claim = pixels[real], owner[real], claim[real]
     LAST.clear()
-    LAST.update(picture=pixels, owner=owner, claim=claim, names=names,
+    LAST.update(lit=colors is not None, picture=pixels, owner=owner, claim=claim, names=names,
                 report=dict(shapes=shapes, not_outlined=[n for n in names if n not in listed],
+                            unfinished={n: round(float(a / t), 2) for n, (a, t) in sorted(bare.items()) if t > 0 and a > UNFINISHED * t},
                             empty=round(float((owner == NOBODY).mean()), 4)))
     return LAST["report"]
 
