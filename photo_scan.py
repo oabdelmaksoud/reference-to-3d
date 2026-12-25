@@ -12,12 +12,16 @@ Elsewhere, COLMAP with OpenMVS or Meshroom do the same work; bring their GLB or 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
 import platform
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, Iterator, List, Set
+
+import numpy as np
 
 from check_setup import find_blender
 
@@ -25,6 +29,8 @@ PICTURES = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff", ".dng"}
 VIDEOS = {".mov", ".mp4", ".m4v"}
 DETAILS = ("preview", "reduced", "medium", "full", "raw")
 FEWEST, GOOD = 10, 20
+NO_DETAIL = ("Mostly that means that it found too little to recognise from one photo to the next. Smooth, shiny, clear or one-coloured "
+             "things need speckles: dab on chalk, washable paint or small stickers, and photograph again. Else, take more photos that overlap")
 CONVERT = """
 import sys, bpy
 source, out = sys.argv[-2:]
@@ -40,8 +46,36 @@ def _run(command: List[str], what: str) -> str:
     done = subprocess.run(command, capture_output=True, text=True)
     if done.returncode:
         lines = [line for line in (done.stderr.strip() or done.stdout).splitlines() if line.strip()]
-        raise RuntimeError(f"{what} failed: " + " ".join(lines[-3:]))
+        said = " ".join(lines[-3:])
+        raise RuntimeError(f"{what} failed: {said}" + (". " + NO_DETAIL if "processError" in said else ""))
     return done.stdout
+
+
+def _leftovers() -> Path:
+    """Return where Object Capture keeps its working files. It ignores TMPDIR."""
+    temporary = _run(["getconf", "DARWIN_USER_TEMP_DIR"], "Finding the temporary folder").strip()
+    return Path(temporary) / "com.apple.coreoc.Photogrammetry"
+
+
+@contextlib.contextmanager
+def _cleaned(folder: Path) -> Iterator[None]:
+    """Remove the working files that one scan leaves in ``folder``, up to gigabytes.
+
+    A scan that succeeds has made one folder there, under a name that it does not tell. If more than one appeared
+    meanwhile, or the scan failed, some may belong to another program, and nothing is touched.
+    """
+    def inside() -> Set[str]:
+        return {p.name for p in folder.iterdir()} if folder.is_dir() else set()
+    before, is_done = inside(), False
+    try:
+        yield
+        is_done = True
+    finally:
+        new = sorted(inside() - before)
+        if is_done and len(new) == 1:
+            shutil.rmtree(folder / new[0], ignore_errors=True)
+        elif new:
+            print(f"NOTE: working files were left in {folder}: {', '.join(new)}. Delete them when no other program is scanning.")
 
 
 def _capture_tool(folder: Path) -> str:
@@ -88,8 +122,9 @@ def scan(source: Path, out: Path, detail: str = "medium", frames: int = 80, scen
         else:  # links, so that other files in the folder do not disturb the scan
             for picture in pictures_in(source):
                 (photos / picture.name).symlink_to(picture.resolve())
-        said = _run([tool, "scan", str(photos), str(work / "scan.usdz"), detail, "ordered" if video else "unordered",
-                     "scene" if scene else "object"], "The scan")
+        with _cleaned(_leftovers()):
+            said = _run([tool, "scan", str(photos), str(work / "scan.usdz"), detail, "ordered" if video else "unordered",
+                         "scene" if scene else "object"], "The scan")
         for line in said.splitlines():
             if line.startswith("SKIPPED"):
                 print(line)
@@ -97,7 +132,41 @@ def scan(source: Path, out: Path, detail: str = "medium", frames: int = 80, scen
         out.parent.mkdir(parents=True, exist_ok=True)
         _run([programs[0], "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(work / "convert.py"), "--",
               str(work / "scan.usdz"), str(out.resolve())], "Making the GLB")
+        poses = work / "scan.json"
+        places = out.with_name(out.stem + "_photos.json")
+        if poses.exists():
+            _save_places(json.loads(poses.read_text()), places)
+        else:
+            places.unlink(missing_ok=True)  # of an earlier scan: it would mislead scan_plan.py
+            print("NOTE: this Mac did not say where the photos were taken (that needs macOS 14), so scan_plan.py cannot be used.")
+        if not scene:
+            from pieces import read_glb, write_glb
+            from scan_pieces import without_strays
+            clean, count, is_sure = without_strays(read_glb(out), _looked_at(json.loads(places.read_text())["photos"]) if poses.exists() else None)
+            if not is_sure:
+                print("NOTE: the scan holds something large beside the object, such as a floor. Remove it in Blender, or use a plain backdrop.")
+            if count:
+                everything = out.with_name(out.stem + "_everything.glb")
+                out.replace(everything)
+                write_glb(clean, out)
+                print(f"Removed {count} loose {'lump' if count == 1 else 'lumps'} of the surroundings. If something of the object is missing, use {everything}.")
     return found
+
+
+def _looked_at(photos: List[Dict[str, Any]]) -> np.ndarray:
+    """Return the place that lies nearest to the middle lines of all photos."""
+    eyes, ways = (np.array([p[key] for p in photos], float) for key in ("eye", "toward"))
+    ways /= np.linalg.norm(ways, axis=1, keepdims=True)
+    across = np.eye(3) - ways[:, :, None] * ways[:, None, :]
+    return np.linalg.lstsq(across.sum(axis=0), np.einsum("nij,nj->i", across, eyes), rcond=None)[0]
+
+
+def _save_places(rows: List[Dict[str, Any]], out: Path) -> None:
+    """Write where the photos were taken, in the axes that the kit's other tools use: front -Y, up +Z."""
+    def turned(v: List[float]) -> List[float]:
+        return [v[0], -v[2], v[1]]
+    photos = [dict(file=r["file"], eye=turned(r["eye"]), toward=turned(r["toward"])) for r in sorted(rows, key=lambda r: r["file"])]
+    out.write_text(json.dumps(dict(photos=photos), indent=1))
 
 
 def main() -> None:

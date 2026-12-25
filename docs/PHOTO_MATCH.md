@@ -84,6 +84,26 @@ python3 KIT/photo_scan.py photos/ scan.glb
 python3 KIT/photo_scan.py walk-around.mov scan.glb --frames 120
 ```
 
-It uses the Object Capture that comes with macOS: free, and nothing leaves the computer. Ask for sharp pictures in even light that overlap by two thirds, in two or three rings of different height, of a thing that stands still. Glass, mirrors, polished metal and bare walls scan badly. A scan has no real size and is one skin: scale it by a known length, and build the pieces that must come off by hand, with the scan as the guide.
+It uses the Object Capture that comes with macOS: free, and nothing leaves the computer. Ask for sharp pictures in even light that overlap by two thirds, in two or three rings of different height, of a thing that stands still. Glass, mirrors, polished metal and bare walls scan badly. A scan has no real size and is one skin. To use it as it is, scale it by a known length; or cut it into pieces as below, where it takes the size of the model.
+
+Small loose bits of the backdrop are removed, and the untouched scan is then kept as `scan_everything.glb`. If it holds something large beside the object, nothing is removed and a note says so.
+
+**Take the photos so that nothing is missed.** Go round in six rings of 24: level, a little above, well above, nearly from the top, and two from below. For the last two, lay the object on its side or turn it over, and photograph it before the same plain backdrop. Fill the frame with the object. Then ask what is still missing:
+
+```sh
+python3 KIT/scan_plan.py scan.glb scan_photos.json
+```
+
+`photo_scan.py` writes `scan_photos.json`, the places it found for the photos. The plan shows in red what fewer than four photos saw well and says where to stand for each new one. The words front and left are explained in `scan_plan.png`, since a scan does not know its own front. Add `--stands` for a thing that cannot be lifted. Put the new photos into the folder of the first ones and scan again under a new name. This needs macOS 14 and a folder of photos: the pictures cut from a video are not kept, so film the places again, or photograph them.
+
+**Smooth, one-coloured things cannot be scanned as they are**: the scan needs marks that it can find again in the next photo. Dab on chalk, washable paint or small stickers, scan, and take the colors from photos without the marks.
+
+**Cut it into pieces.** Build a model with named pieces first, as for any reference; it may be a few percent off. Then:
+
+```sh
+python3 KIT/scan_pieces.py scan.glb out/v03/model.glb pieces.glb
+```
+
+The result has the size and place of the model, so give the model its real size first (`shape_fit.py --size`). Every bit of the scan goes to the piece that lies there. What shows is the scan, with its own texture; what a piece covers, such as the body below a coat, comes from the model and stays a guess (`scanned: false` in the extras of that node). It names the parts it left out because the scan has nothing there. The borders between pieces run where the model has them, so a better model gives cleaner borders. Check with `pieces.py`, taking off one piece after the other.
 
 Add `--scene` to keep the surroundings. It also worked from inside a made-up room with strongly patterned walls: the proportions came out within 3%. Plain painted walls give it nothing to hold on to, so expect gaps there and build them by hand.

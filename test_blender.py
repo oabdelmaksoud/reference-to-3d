@@ -1235,6 +1235,43 @@ class ReferencePaint(unittest.TestCase):
     def setUp(self):
         bpy.ops.wm.read_factory_settings(use_empty=True)
 
+    def test_paint_goes_where_the_fit_will_put_the_part(self):
+        import detail
+        import reference_paint
+
+        def ball(u, v):
+            a, h = 2 * np.pi * u, np.pi * (np.clip(v, .02, .98) - .5)
+            return np.stack((.05 * np.cos(h) * np.cos(a), .05 * np.cos(h) * np.sin(a), .05 * np.sin(h)), -1)
+        obj, _ = detail.soft_surface("Ball", ball, detail.material("Cloth", "a04030", vertex_color=True), "felt")
+        y, x = np.mgrid[0:240, 0:240]
+        image = np.full((240, 240, 3), .92)
+        inside = np.hypot(x - 79.5, y - 119.5) < 60
+        image[inside] = np.where((y < 120)[..., None], [.35, .14, .10], [.70, .28, .20])[inside]
+        # The fit makes the ball twice as large and moves it a metre up; this camera looks at it from the back.
+        fit = dict(motion=None, units={}, frame=dict(middle=[0, 0, 0], size=.1), scale=2.0, shift=[0, 0, 1.0],
+                   cameras=[dict(azimuth=180.0, elevation=0.0, roll=0.0, distance=0.0, middle=[0, 0, 1.0],
+                                 pixels=dict(per_size=120.0, size=.2, zero=[80.0, 120.0], picture=[240, 240]))])
+        with mock.patch.object(reference_paint, "FIT", fit):
+            report = reference_paint.paint_from_reference([obj], [image])
+        self.assertGreater(report["coverage"]["Ball"], .25)
+        at, shade = np.array([v.co for v in obj.data.vertices]), colors_of(obj)
+        back = at[:, 1] > .02
+        self.assertGreater(shade[back & (at[:, 2] < -.01)].mean(), 1.8 * shade[back & (at[:, 2] > .01)].mean())
+
+    def test_a_pale_part_keeps_its_hue(self):
+        import detail
+        import reference_paint
+
+        def sheet(u, v):
+            return np.stack((.1 * (u - .5), 0 * u, .1 * (v - .5)), -1)
+        obj = detail.surface("Cream", sheet, detail.material("Cream", "f0d0a0", vertex_color=True), 40, 40)
+        image = np.full((240, 240, 3), .15)
+        image[20:220, 20:220] = [.80, .69, .53]
+        image[20:80, 20:220] = [.95, .82, .63]
+        reference_paint.paint_from_reference([obj], [image])
+        tint = np.array(obj.active_material["expected_tint"])
+        self.assertAlmostEqual(tint[2] / tint[0], (.3515 / .8714), delta=.03)  # the given color, linear: blue by red
+
     def test_painting_stains_the_part_and_its_fibers_and_leaves_the_rest_alone(self):
         import detail
         import reference_paint

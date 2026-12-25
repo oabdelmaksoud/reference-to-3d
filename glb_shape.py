@@ -91,11 +91,12 @@ def parts_of(model: Glb) -> List[Part]:
                     raise ValueError("the triangles of this file cannot be read")
                 order = read.ravel().astype(int)
             points.append((p @ world[:3, :3].T + world[:3, 3]) @ UPRIGHT.T)
-            faces.append(_triangles(order, prim.get("mode", 4)) + count)
+            found = _triangles(order, prim.get("mode", 4)) + count
+            faces.append(found[:, ::-1] if np.linalg.det(world[:3, :3]) < 0 else found)  # a mirrored part would be inside out
             count += len(p)
         if count:
             name = names[i]
-            out.append(Part(name, _piece_of(model.doc["nodes"][i]) or name, np.concatenate(points), np.concatenate(faces), bool(FIBERS.search(name))))
+            out.append(Part(name, _piece_of(model.doc["nodes"][i]) or name, np.concatenate(points), np.concatenate(faces), bool(FIBERS.search(model.doc["nodes"][i].get("name", "")))))
     return out
 
 
@@ -124,7 +125,7 @@ def spread(parts: List[Part], count: int, seed: int = 0, least: int = 60) -> Tup
 Change = Callable[[np.ndarray, str], Tuple[np.ndarray, np.ndarray]]
 
 
-def reshape(model: Glb, change: Change, keep_height: bool = True) -> Tuple[Glb, np.ndarray, float]:
+def reshape(model: Glb, change: Change, keep_height: bool = True, times: float = 1.0) -> Tuple[Glb, np.ndarray, float]:
     """Return the model with every point moved, and the shift and scale that were added at the end.
 
     ``change(points, part name)`` gives the new points and the 3 x 3 matrix by which space changes at each. With
@@ -132,7 +133,7 @@ def reshape(model: Glb, change: Change, keep_height: bool = True) -> Tuple[Glb, 
     stands where it stood; loose fibers do not count.
     """
     doc, parents, made = copy.deepcopy(model.doc), _parents(model.doc), []
-    before, after = [], []
+    before, after, is_loose = [], [], []
     nodes = _mesh_nodes(model)
     names = _names(model, nodes)
     for i in nodes:
@@ -150,7 +151,8 @@ def reshape(model: Glb, change: Change, keep_height: bool = True) -> Tuple[Glb, 
             if key not in done:
                 old = _values(model, at["POSITION"], 3) @ linear.T + UPRIGHT @ world[:3, 3]
                 new, turn = change(old, name)
-                if not FIBERS.search(name) and len(old):
+                if len(old):
+                    is_loose.append(bool(FIBERS.search(name)))
                     before.append((old.min(axis=0), old.max(axis=0)))
                     after.append((new.min(axis=0), new.max(axis=0)))
                 fresh = dict(POSITION=len(made))
@@ -173,8 +175,10 @@ def reshape(model: Glb, change: Change, keep_height: bool = True) -> Tuple[Glb, 
             for n, k in done[key].items():
                 at[n] = -1 - k  # filled in below
     scale, lift = 1.0, np.zeros(3)
+    if not all(is_loose):  # loose fibers count only where there is nothing else
+        before, after = ([r for r, loose in zip(rows, is_loose) if not loose] for rows in (before, after))
     if keep_height and after:
-        scale, lift = as_large_as(*((np.min([r[0] for r in rows], axis=0), np.max([r[1] for r in rows], axis=0)) for rows in (before, after)))
+        scale, lift = as_large_as(*((np.min([r[0] for r in rows], axis=0), np.max([r[1] for r in rows], axis=0)) for rows in (before, after)), times)
     data, first = bytearray(model.data), len(doc["accessors"])
     for values, linear, start, like in made:
         if linear is not None:
@@ -198,10 +202,13 @@ def reshape(model: Glb, change: Change, keep_height: bool = True) -> Tuple[Glb, 
 Corners = Tuple[np.ndarray, np.ndarray]
 
 
-def as_large_as(old: Corners, new: Corners) -> Tuple[float, np.ndarray]:
-    """Return the scale and the shift that give a changed model its longest side, its middle and its floor back."""
+def as_large_as(old: Corners, new: Corners, times: float = 1.0) -> Tuple[float, np.ndarray]:
+    """Return the scale and the shift that give a changed model its longest side, its middle and its floor back.
+
+    With ``times`` its longest side becomes that many times as long.
+    """
     axis = int(np.argmax(old[1] - old[0]))
-    scale = float((old[1] - old[0])[axis] / max((new[1] - new[0])[axis], 1e-12))
+    scale = times * float((old[1] - old[0])[axis] / max((new[1] - new[0])[axis], 1e-12))
     shift = (old[0] + old[1]) / 2 - scale * (new[0] + new[1]) / 2
     shift[2] = old[0][2] - scale * new[0][2]
     return scale, shift

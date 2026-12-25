@@ -26,6 +26,18 @@ func frames(of video: URL, into folder: URL, count: Int) async throws {
     }
 }
 
+// Where every photo was taken from and which way it looks, in the axes of the model.
+@available(macOS 14.0, *)
+func save(_ found: PhotogrammetrySession.Poses, beside out: URL) throws {
+    var rows: [[String: Any]] = []
+    for (id, pose) in found.posesBySample {
+        let at = pose.translation, way = pose.rotation.act(SIMD3<Float>(0, 0, -1))
+        rows.append(["file": found.urlsBySample[id]?.lastPathComponent ?? "\(id)",
+                     "eye": [Double(at.x), Double(at.y), Double(at.z)], "toward": [Double(way.x), Double(way.y), Double(way.z)]])
+    }
+    try JSONSerialization.data(withJSONObject: rows).write(to: out.deletingPathExtension().appendingPathExtension("json"))
+}
+
 func scan(_ photos: URL, _ out: URL, _ detail: String, ordered: Bool, object: Bool) async throws {
     let details: [String: PhotogrammetrySession.Request.Detail] =
         ["preview": .preview, "reduced": .reduced, "medium": .medium, "full": .full, "raw": .raw]
@@ -34,14 +46,21 @@ func scan(_ photos: URL, _ out: URL, _ detail: String, ordered: Bool, object: Bo
     settings.sampleOrdering = ordered ? .sequential : .unordered
     settings.isObjectMaskingEnabled = object
     let session = try PhotogrammetrySession(input: photos, configuration: settings)
-    try session.process(requests: [.modelFile(url: out, detail: level)])
+    var wanted: [PhotogrammetrySession.Request] = [.modelFile(url: out, detail: level)]
+    if #available(macOS 14.0, *) { wanted.append(.poses) }
+    try session.process(requests: wanted)
     var last = -1
     for try await event in session.outputs {
         switch event {
         case .requestProgress(_, let share):
             let now = Int(share * 10)
             if now != last { last = now; print("PROGRESS \(now * 10)%") }
-        case .requestError(_, let error): throw error
+        case .requestError(let request, let error):
+            if #available(macOS 14.0, *), case .poses = request { print("NOPOSES \(error)") } else { throw error }
+        case .requestComplete(_, let result):
+            if #available(macOS 14.0, *), case .poses(let found) = result {
+                try save(found, beside: out)
+            }
         case .invalidSample(let id, let reason): print("SKIPPED photo \(id): \(reason)")
         case .processingComplete: return
         case .processingCancelled: throw Problem(description: "the scan was cancelled")

@@ -6,7 +6,7 @@ Looking at a picture and adjusting numbers by eye stops at some point: sizes and
 
 | Given | Do | What to expect |
 | --- | --- | --- |
-| The real object or place | 60 to 150 overlapping photos and [a scan](PHOTO_MATCH.md) | By far the most exact: 93% of the surface right in a test with ideal photos |
+| The real object | About 150 overlapping photos from above, around and below, [a scan](PHOTO_MATCH.md) with `--detail full`, then `scan_pieces.py` | By far the most exact. With ideal computer-made photos: 100% of the surface right for a pot with a chain (its tiniest links came out partly closed), 99% for a figure with loose hair, 94% for one with deep folds and linings that few photos can see into. Real photos do somewhat worse |
 | A turnaround sheet, or pictures from two or more sides | `shape_fit.py` | Surface right rose from 38 to 55%, 57 to 66% and 90 to 96% on three objects whose true shape was known, from eight outlines each |
 | One picture | Nothing to calculate but the camera: depth stays a guess. Ask for a side view | Almost no gain |
 
@@ -26,6 +26,23 @@ Fit once every part exists and the outlines already agree to about 0.80; before 
 - **Which way the pictures look:** they go round in equal steps from the front. For others, say so: `--pictures front.png side.png --angles 0,90`. A `-` leaves a picture out, such as a detail or one that is cut off. The way round is found, or given with `--turn`.
 - **Hard things** (furniture, machines, buildings): add `--straight`, so that nothing bends.
 - **A bad outline** bends the model to the mistake. Look at `fitted_fit.png`: gray fits, orange is missing, blue is too much. `cutout.py picture.png mask.png` makes a mask to correct by hand; pass it with `--masks`.
+
+## Real dimensions
+
+Outlines give proportions, never the size in metres. Tell it one thing that is known:
+
+- `--pixel-mm 1`: what a pixel of the pictures stands for.
+- `--size height=1.72`, or `--size Table.height=0.75` for one piece: a length that was measured, in metres.
+
+Everything grows with it. `report.size` in `fitted_fit.json` lists the whole and every piece in millimetres, and how far width and height are off in each picture.
+
+## Texture details in their place
+
+A builder that ends with `reference_paint.paint_from_reference()` (see [DETAIL.md](DETAIL.md#soft-characters-without-a-base-mesh)) needs no change if it loads the pictures of the fit, in the same order. With `--fit` every point takes its color from the pixel where the fitted model shows it, from the angle and with the perspective that were found. Wear and stains of another color than the part then come through too, except right beside another material.
+
+This is not a copy of the picture. Detail ends at the size of a pixel. Outlines also cannot tell how far something slid along a surface: in a test with a checkered figure the painter reached 0.8 of 1 with the true shape and place, and 0.2 to 0.3 after a fit, against 0 to 0.1 without one.
+
+Join and rename parts before you paint: a part that the fit does not know is painted as if it moved with the one around it.
 
 ## Read what it tells you
 

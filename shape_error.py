@@ -75,6 +75,18 @@ def _placed(mine: np.ndarray, true: np.ndarray, start: float, rounds: int, few: 
     return scale, turn, shift, left
 
 
+def laid_over(mine: np.ndarray, true: np.ndarray, turn: Optional[float] = 0.0) -> Tuple[float, np.ndarray, np.ndarray, float]:
+    """Return the scale, rotation and shift that lay one surface over the other, and the turn it started from."""
+    middle, size = (true.min(axis=0) + true.max(axis=0)) / 2, float(np.ptp(true, axis=0).max())
+    start, large = mine.mean(axis=0), float(np.ptp(mine, axis=0).max())
+    a, b = (mine - start) / large, (true - middle) / size
+    if turn is None:
+        turn = min(range(0, 360, 30), key=lambda t: _placed(a, b, t, 8, 1500)[3])
+    scale, rotation, shift, _ = _placed(a, b, turn, 25, 6000)
+    scale = scale * size / large
+    return scale, rotation, size * shift + middle - scale * rotation @ start, turn
+
+
 def compare(mine: np.ndarray, true: np.ndarray, turn: Optional[float] = 0.0) -> Dict[str, float]:
     """Return the distances between two surfaces, in percent of the true object's size.
 
@@ -82,11 +94,8 @@ def compare(mine: np.ndarray, true: np.ndarray, turn: Optional[float] = 0.0) -> 
     all directions: never do so for something round, which fits in any.
     """
     middle, size = (true.min(axis=0) + true.max(axis=0)) / 2, float(np.ptp(true, axis=0).max())
-    true, mine = (true - middle) / size, (mine - mine.mean(axis=0)) / float(np.ptp(mine, axis=0).max())
-    if turn is None:
-        turn = min(range(0, 360, 30), key=lambda t: _placed(mine, true, t, 8, 1500)[3])
-    scale, rotation, shift, _ = _placed(mine, true, turn, 25, 6000)
-    now = scale * mine @ rotation.T + shift
+    scale, rotation, shift, turn = laid_over(mine, true, turn)
+    true, now = (true - middle) / size, (scale * mine @ rotation.T + shift - middle) / size
     there, back = nearest(true, now)[0], nearest(now, true)[0]
     right, found = float((there < NEAR_SHARE).mean()), float((back < NEAR_SHARE).mean())
     both = np.concatenate([there, back])

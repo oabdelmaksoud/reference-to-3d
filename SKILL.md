@@ -68,6 +68,8 @@ Add `--ref-mask mask.png` when the background is busy, and `--ref-cut top` (or a
 2. Go through every pair and write down the differences: shape, tilt, thickness, edges, pattern size, surface, wear, missing parts.
 3. Fix the worst five and run again. Use the kit's tool where one fits ([how each kind of thing is made](docs/DETAIL.md#soft-characters-without-a-base-mesh)); where none does, [make that tool](docs/TOOLBOX.md), test it and keep it, instead of leaving the part plain.
 
+**The real object is at hand?** Photos from all sides beat every other way: scan it, let `scan_plan.py` say where more photos are needed, and cut the scan into your pieces with `scan_pieces.py` ([PHOTO_MATCH.md](docs/PHOTO_MATCH.md), part 6).
+
 **Do not tune sizes and places by eye** when there are pictures from two or more sides. Once every part exists and the outlines agree to about 0.80, run `python3 KIT/shape_fit.py out/v03/model.glb out/v03/fitted.glb --sheet sheet.jpg --grid 2x4`. Rebuild the parts it names, run it again, and give its `fitted_fit.json` to the next studio run with `--fit`: then check with `--minimum 0.88`. See [ACCURACY.md](docs/ACCURACY.md).
 
 Do at least three such rounds after the outline fits, and stop when what is left is small. Fix every `ADVICE` about a piece, and open `hero.png`, `side.png` and `back.png`. In the end say what still differs.

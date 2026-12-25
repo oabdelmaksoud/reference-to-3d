@@ -102,6 +102,12 @@ if source.suffix == ".py":
     hidden = sorted(p.name for p in source.parent.glob("*.py") if source.parent != kit and p != source and (kit / p.name).exists())
     if hidden:
         print("ADVICE:", ", ".join(hidden), "beside the builder has the name of a kit module, and the kit's is imported. Rename yours.")
+    if shape_fit:
+        import reference_paint
+        if "scale" in shape_fit and all(c is None or "picture" in c.get("pixels", {}) for c in shape_fit["cameras"]):
+            reference_paint.FIT = shape_fit  # the builder paints before its parts are fitted
+        else:
+            print("NOTE: this fit comes from an older version, so paint is placed without it. Run shape_fit.py again.")
     result = runpy.run_path(str(source))["build"](*pos_args[2:])
     if isinstance(result, dict):
         spec = result
@@ -311,7 +317,7 @@ if source.suffix == ".py":
     if shape_fit:
         before["low"], before["high"], focus_now = fitted_to(path, path, spec.get("focus"))
         if focus_now:
-            spec = {**spec, "focus": focus_now}
+            spec = {**spec, "focus": focus_now, "width": spec["width"] * shape_fit.get("times", 1.0)}
     b.ops.wm.read_factory_settings(use_empty=True)
     b.ops.import_scene.gltf(filepath=path)
     if keep_blend and shape_fit:  # the builder's own scene does not have the fitted shape

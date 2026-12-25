@@ -32,6 +32,16 @@ FIBER_POINTS = 7       # points per strand in detail.fibers()
 TURN_MARGIN = 0.01      # the two ways round must differ by this share for the better one to be believed
 
 
+# What shape_fit.py found, set by studio.py --fit: the paint then goes where the parts will be once they are fitted.
+FIT: Optional[Dict[str, Any]] = None
+FITTED_LIKENESS = 0.22 # and odd colors are believed, except beside another part
+FITTED_HUE = 0.8
+FITTED_STAIN = 5.0
+FITTED_WEAR = 0.5      # share of a soft finish's own darkening that is kept, since the picture brings its own
+BORDER_CELLS = 1       # this close to another material, in cells of the visibility test, a pixel may show that one
+FITTED_SHIFT = 0.012   # with a fit only this much is left for a part to look for its place
+
+
 class Part(NamedTuple):
     """One part of the model. ``color`` is its material's sRGB color, 0 to 1."""
     name: str
@@ -39,6 +49,7 @@ class Part(NamedTuple):
     normals: np.ndarray
     color: Tuple[float, float, float]
     edges: Optional[np.ndarray] = None
+    number: int = -1  # of its material, to tell which samples of the occluder show the same one
 
 
 class Painted(NamedTuple):
@@ -154,27 +165,31 @@ def _sample(image: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
 class _View:
     """One picture, the placement of the model in it, and what the model hides from it."""
 
-    def __init__(self, image: np.ndarray, azimuth: float, occluder: np.ndarray) -> None:
+    max_shift, likeness = MAX_SHIFT, LIKENESS
+
+    def __init__(self, image: np.ndarray, azimuth: float, occluder: np.ndarray, whose: Optional[np.ndarray] = None) -> None:
         self.image, self.lab = image, _oklab(image)
         self.across, self.toward = view_axes(azimuth)
-        x, z = occluder @ self.across, occluder[:, 2]
-        self.x0, self.z1 = float(x.min()), float(z.max())
-        _, top, _, bottom = find_figure(image)
+        self.x0, self.y0 = 0.0, 0.0
+        x, y, _ = self._place(occluder)
+        self.x0, self.y0 = float(x.min()), float(y.min())
         mask = figure_mask(image)
-        self.height = max(float(np.ptp(z)), 1e-9)
+        self.height = max(float(np.ptp(y)), 1e-9)
         self.cell = self.height / DEPTH_CELLS
         i, j = self._cells(occluder)
         nearest = np.full((i.max() + 3, j.max() + 3), -np.inf)
-        np.maximum.at(nearest, (i + 1, j + 1), occluder @ self.toward)
+        near = self._place(occluder)[2]
+        np.maximum.at(nearest, (i + 1, j + 1), near)
         self.nearest = nearest
-        # One scale for both directions, set by the height: stray hair or a scarf end changes the width.
-        # The middle of the figure's area, not of its extent, then lines the two up sideways.
-        self.per_metre = (bottom - top) / self.height
-        shown = np.isfinite(nearest).sum(axis=1)
-        middle = np.searchsorted(np.cumsum(shown), shown.sum() / 2) - 0.5
-        columns = mask[top:bottom].sum(axis=0)
-        middle_px = np.searchsorted(np.cumsum(columns), columns.sum() / 2) + 0.5
-        self.origin = np.array([middle_px - middle * self.cell * self.per_metre, top], dtype=float)
+        self.owner = None if whose is None else np.full(nearest.shape, -1)
+        if whose is not None:
+            # Samples leave gaps through which something inside would show: it lies clearly behind its neighbours.
+            around = nearest
+            for axis in (0, 1):
+                around = np.maximum(around, np.maximum(np.roll(around, 1, axis), np.roll(around, -1, axis)))
+            front = near >= np.maximum(nearest[i + 1, j + 1], around[i + 1, j + 1] - 1.5 * self.cell)
+            self.owner[i[front] + 1, j[front] + 1] = whose[front]
+        self._line_up(mask)
         # A cream muzzle on a tan backdrop is missing from the mask. Well inside the model's own outline the
         # picture must show the figure, whatever its color.
         gaps = 3  # cells that the surface samples happened to miss
@@ -190,35 +205,87 @@ class _View:
         body[np.ix_(on[1], on[0])] = inside[np.ix_(i[on[0]], j[on[1]])].T
         self.solid = (_shrink(mask) | body).astype(float)[..., None]
 
+    def _place(self, points: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return how far right and how far down points appear, in metres, and how near they are."""
+        return points @ self.across - self.x0, -points[:, 2] - self.y0, points @ self.toward
+
+    def _line_up(self, mask: np.ndarray) -> None:
+        """Find the figure's scale and place in the picture."""
+        _, top, _, bottom = find_figure(self.image)
+        # One scale for both directions, set by the height: stray hair or a scarf end changes the width.
+        # The middle of the figure's area, not of its extent, then lines the two up sideways.
+        self.per_metre = (bottom - top) / self.height
+        shown = np.isfinite(self.nearest).sum(axis=1)
+        middle = np.searchsorted(np.cumsum(shown), shown.sum() / 2) - 0.5
+        columns = mask[top:bottom].sum(axis=0)
+        middle_px = np.searchsorted(np.cumsum(columns), columns.sum() / 2) + 0.5
+        self.origin = np.array([middle_px - middle * self.cell * self.per_metre, top], dtype=float)
+
     def _cells(self, points: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        i = ((points @ self.across - self.x0) / self.cell).astype(int)
-        j = ((self.z1 - points[:, 2]) / self.cell).astype(int)
+        x, y, _ = self._place(points)
+        i, j = (x / self.cell).astype(int), (y / self.cell).astype(int)
         return np.maximum(i, 0), np.maximum(j, 0)
 
     def pixels(self, points: np.ndarray) -> np.ndarray:
-        place = np.stack((points @ self.across - self.x0, self.z1 - points[:, 2]), axis=1)
-        return self.origin + place * self.per_metre
+        return self.origin + np.stack(self._place(points)[:2], axis=1) * self.per_metre
 
     def sees(self, points: np.ndarray) -> np.ndarray:
         i, j = self._cells(points)
         i, j = np.minimum(i + 1, self.nearest.shape[0] - 1), np.minimum(j + 1, self.nearest.shape[1] - 1)
-        return points @ self.toward > self.nearest[i, j] - DEPTH_SLACK * self.height
+        return self._place(points)[2] > self.nearest[i, j] - DEPTH_SLACK * self.height
 
 
-def _likeness(lab: np.ndarray, target: np.ndarray) -> np.ndarray:
+    def beside_others(self, points: np.ndarray, number: int) -> np.ndarray:
+        """Return which points appear so close to another material that the picture may show that one there."""
+        if self.owner is None:
+            return np.zeros(len(points), bool)
+        close = ~_shrink((self.owner == number) | (self.owner < 0), BORDER_CELLS)
+        i, j = self._cells(points)
+        return close[np.minimum(i + 1, close.shape[0] - 1), np.minimum(j + 1, close.shape[1] - 1)]
+
+
+class _FittedView(_View):
+    """A picture whose camera shape_fit.py found, with its perspective and its exact place."""
+
+    max_shift, likeness = FITTED_SHIFT, FITTED_LIKENESS
+
+    def __init__(self, image: np.ndarray, camera: Dict[str, Any], occluder: np.ndarray, whose: Optional[np.ndarray] = None) -> None:
+        from shape_solver import camera_axes
+        self.camera = camera
+        self.axes = camera_axes(*np.radians([camera[k] for k in ("azimuth", "elevation", "roll")]))[0]
+        super().__init__(image, camera["azimuth"], occluder, whose)
+        self.toward = self.axes[0]
+
+    def _place(self, points: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        near, right, up = ((points - self.camera["middle"]) @ self.axes.T).T
+        far = self.camera["distance"]
+        zoom = far / np.maximum(far - near, 0.05 * far) if far else 1.0
+        return right * zoom - self.x0, -up * zoom - self.y0, near
+
+    def _line_up(self, mask: np.ndarray) -> None:
+        where = self.camera["pixels"]
+        high, wide = mask.shape
+        larger = wide / where["picture"][0]  # the same picture may be given in another resolution
+        if abs(high / where["picture"][1] / larger - 1) > 0.02:
+            raise ValueError(f"The fit was made with pictures of {where['picture'][0]} x {where['picture'][1]} pixels, but one of {wide} x {high} is given to paint from")
+        self.per_metre = larger * where["per_size"] / where["size"]
+        self.origin = larger * np.array(where["zero"]) + np.array([self.x0, self.y0]) * self.per_metre
+
+
+def _likeness(lab: np.ndarray, target: np.ndarray, reach: Any = LIKENESS) -> np.ndarray:
     apart = (lab - target) * [LIGHTNESS_SHARE, 1.0, 1.0]
-    return np.exp(-(apart ** 2).sum(axis=-1) / LIKENESS ** 2)
+    return np.exp(-(apart ** 2).sum(axis=-1) / reach ** 2)
 
 
 def _find_shift(view: _View, pixels: np.ndarray, weight: np.ndarray, target: np.ndarray) -> np.ndarray:
     """Return the small move, in pixels, that puts the part on the most pixels of its own color."""
     pick = np.linspace(0, len(pixels) - 1, min(len(pixels), 1500)).astype(int)
-    steps = np.linspace(-MAX_SHIFT, MAX_SHIFT, 9) * view.height * view.per_metre
+    steps = np.linspace(-view.max_shift, view.max_shift, 9) * view.height * view.per_metre
     best, move = -1.0, np.zeros(2)
     for dx in steps:
         for dy in steps:
             place = pixels[pick] + [dx, dy]
-            near = 1.0 - 0.15 * np.hypot(dx, dy) / (MAX_SHIFT * view.height * view.per_metre)  # stay put unless it helps
+            near = 1.0 - 0.15 * np.hypot(dx, dy) / (view.max_shift * view.height * view.per_metre)  # stay put unless it helps
             score = near * float((weight[pick] * _likeness(_sample(view.lab, *place.T), target)).sum())
             if score > best:
                 best, move = score, np.array([dx, dy])
@@ -238,7 +305,8 @@ def _gather(part: Part, views: Sequence[_View]) -> Tuple[np.ndarray, np.ndarray]
         frontal = facing[idx] ** VIEW_CHOICE
         pixels = view.pixels(part.points[idx])
         pixels = pixels + _find_shift(view, pixels, frontal, target)
-        alike = _likeness(_sample(view.lab, *pixels.T), target)
+        reach = np.where(view.beside_others(part.points[idx], part.number), LIKENESS, view.likeness)
+        alike = _likeness(_sample(view.lab, *pixels.T), target, reach)
         w = frontal * np.where(alike > 0.25, alike, 0.0) * (_sample(view.solid, *pixels.T)[:, 0] > 0.99)
         total[idx] += w[:, None] * srgb_to_linear(_sample(view.image, *pixels.T))
         weight[idx] += w
@@ -266,14 +334,22 @@ def _fill(colors: np.ndarray, seen: np.ndarray, edges: Optional[np.ndarray]) -> 
     return out
 
 
-def paint_parts(parts: Sequence[Part], images: Sequence[np.ndarray], occluder: np.ndarray, turn: int = 0) -> Painted:
+def paint_parts(parts: Sequence[Part], images: Sequence[np.ndarray], occluder: np.ndarray, turn: int = 0,
+                cameras: Optional[Sequence[Optional[Dict[str, Any]]]] = None, whose: Optional[np.ndarray] = None) -> Painted:
     """Color the points of ``parts`` from ``images``: sRGB arrays, 0 to 1, front view first.
 
     ``occluder`` is a dense sample of the whole model's surface. ``turn`` is 1 if the second view shows
-    the model's +X side, -1 if it shows the -X side, and 0 to find out.
+    the model's +X side, -1 if it shows the -X side, and 0 to find out. ``cameras`` are those of a fit, one per
+    picture and None for a picture to leave out; the points must then be in the fitted shape, and ``whose`` gives the
+    number of the material that each sample of the occluder shows.
     """
     if not images:
         raise ValueError("Give at least the front view")
+    if cameras is not None:
+        if len(cameras) != len(images):
+            raise ValueError(f"The fit was made with {len(cameras)} pictures, but {len(images)} are given to paint from")
+        views = [_FittedView(np.asarray(im, dtype=float), cam, occluder, whose) for im, cam in zip(images, cameras) if cam is not None]
+        return _painted(parts, [_gather(part, views) for part in parts], 0)
     step = 360.0 / len(images)
     tried = []
     for way in (turn,) if turn else (1, -1) if len(images) > 2 else (1,):
@@ -285,6 +361,10 @@ def paint_parts(parts: Sequence[Part], images: Sequence[np.ndarray], occluder: n
     if len(tried) == 2 and abs(tried[0][0] - tried[1][0]) < TURN_MARGIN * max(tried[0][0], 1e-9):
         raise ValueError("Cannot tell which way the views turn: pass turn=1 or turn=-1")
     _, way, found = max(tried, key=lambda t: t[0])
+    return _painted(parts, found, way)
+
+
+def _painted(parts: Sequence[Part], found: Sequence[Tuple[np.ndarray, np.ndarray]], way: int) -> Painted:
     colors, coverage = {}, {}
     for part, (total, weight) in zip(parts, found):
         seen = weight > 1e-4
@@ -305,7 +385,7 @@ def _samples_on(points: np.ndarray, faces: np.ndarray, count: int, rng: np.rando
     return (points[faces[pick]] * rng.dirichlet([1, 1, 1], count)[..., None]).sum(axis=1)
 
 
-def _stain(colors: np.ndarray, usual: np.ndarray) -> np.ndarray:
+def _stain(colors: np.ndarray, usual: np.ndarray, hue_share: float = HUE_SHARE, most: float = MAX_STAIN) -> np.ndarray:
     """Return how much paler or darker each point is than usual, with only part of its change in hue.
 
     Small slips in alignment show up as odd hues, while wear is mostly a change in lightness.
@@ -313,7 +393,7 @@ def _stain(colors: np.ndarray, usual: np.ndarray) -> np.ndarray:
     luma = np.array([0.2126, 0.7152, 0.0722])
     lightness = (np.maximum(colors @ luma, 1e-5) / max(float(usual @ luma), 1e-5))[:, None]
     hue = np.maximum(colors, 1e-5) / np.maximum(usual, 1e-5) / lightness
-    return np.clip(lightness * hue ** HUE_SHARE, 1 / MAX_STAIN, MAX_STAIN)
+    return np.clip(lightness * hue ** hue_share, 1 / most, most)
 
 
 def _within_white(colors: np.ndarray) -> np.ndarray:
@@ -345,8 +425,9 @@ def _recolor_fibers(child: Any, obj: Any, shade: np.ndarray, palest: np.ndarray,
     attr.data.foreach_get("color", color)
     color = color.reshape(-1, 4)
     if mat != obj.active_material and mat.name not in recolored:
-        recolored[mat.name] = palest
-        _set_tint(mat, np.minimum(np.asarray(mat["expected_tint"], dtype=float) * palest, 1.0))
+        tint = np.asarray(mat["expected_tint"], dtype=float)
+        recolored[mat.name] = palest / max(float((tint * palest).max()), 1.0)  # as a whole, or cream turns gray
+        _set_tint(mat, tint * recolored[mat.name])
     # Fibers that share their material with another part make up the difference in their own colors.
     even = palest / recolored.get(mat.name, palest)
     color[:, :3] = _within_white(color[:, :3] * np.repeat(shade[roots, :3], FIBER_POINTS, axis=0) * even)
@@ -364,8 +445,8 @@ def load_views(path: Any, rows: int = 1, cols: int = 1) -> List[np.ndarray]:
     if image.is_float:  # Blender hands out 16-bit pictures as linear light, 8-bit ones as sRGB
         rgb = np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * np.maximum(rgb, 0.0) ** (1 / 2.4) - 0.055)
     bpy.data.images.remove(image)
-    return [rgb[h * r // rows:h * (r + 1) // rows, w * c // cols:w * (c + 1) // cols]
-            for r in range(rows) for c in range(cols)]
+    down, across = ([int(round(k * size / n)) for k in range(n + 1)] for size, n in ((h, rows), (w, cols)))  # as multiview_qa cuts it
+    return [rgb[down[r]:down[r + 1], across[c]:across[c + 1]] for r in range(rows) for c in range(cols)]
 
 
 def paint_from_reference(objs: Sequence[Any], images: Sequence[np.ndarray], turn: int = 0) -> Dict[str, Any]:
@@ -375,38 +456,54 @@ def paint_from_reference(objs: Sequence[Any], images: Sequence[np.ndarray], turn
     other hard parts keep their own color. Fibers take the color of the part they grow from.
     """
     import bpy
+    fit = FIT
+    if fit is not None and len(fit["cameras"]) != len(images):
+        print(f"NOTE: the fit was made with {len(fit['cameras'])} pictures, but the paint comes from {len(images)}. The paint is placed without the fit.")
+        fit = None
+    if fit is not None:
+        from shape_fit import fitted_place
     bpy.context.view_layer.update()  # or parts that were just moved would be painted where they used to be
     rng = np.random.default_rng(0)
-    parts, occluder, painted_objs = [], [], []
+    parts, occluder, painted_objs, materials, numbers = [], [], [], [], {}
     for obj in objs:
         if obj.type != "MESH" or not len(obj.data.polygons) or _is_fibers(obj):
             continue
+        if fit is not None and obj.name not in bpy.context.scene.objects:
+            continue  # it is not exported either, so the fit does not know it
         data = obj.data
         points = np.empty(3 * len(data.vertices), dtype=np.float32)
         data.vertices.foreach_get("co", points)
         turned = np.array(obj.matrix_world, dtype=float)
         points = points.reshape(-1, 3) @ turned[:3, :3].T + turned[:3, 3]
+        change = turned[:3, :3]
+        if fit is not None:
+            points, slopes = fitted_place(fit, points, obj.name)
+            change = slopes @ change
         data.calc_loop_triangles()
         faces = np.empty(3 * len(data.loop_triangles), dtype=np.int32)
         data.loop_triangles.foreach_get("vertices", faces)
         occluder.append(_samples_on(points, faces.reshape(-1, 3), 20000, rng))
         mat = obj.active_material
+        materials.append(numbers.setdefault(mat, len(numbers)))
         if not _shows_vertex_color(mat) or "hex_color" not in mat:
             continue
         if obj.get("reference_painted"):
             raise ValueError(obj.name + " is already painted: paint once, as the last step, with all views together")
         normals = np.empty(3 * len(data.vertices), dtype=np.float32)
         data.vertices.foreach_get("normal", normals)
-        normals = normals.reshape(-1, 3) @ np.linalg.inv(turned[:3, :3])
+        back = np.linalg.inv(change)
+        normals = normals.reshape(-1, 3)
+        normals = normals @ back if back.ndim == 2 else np.einsum("ni,nij->nj", normals, back)
         normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
         edges = np.empty(2 * len(data.edges), dtype=np.int32)
         data.edges.foreach_get("vertices", edges)
         color = tuple(int(mat["hex_color"].lstrip("#")[k:k + 2], 16) / 255 for k in (0, 2, 4))
-        parts.append(Part(obj.name, points, normals, color, edges.reshape(-1, 2)))
+        parts.append(Part(obj.name, points, normals, color, edges.reshape(-1, 2), materials[-1]))
         painted_objs.append(obj)
     if not parts:
         raise ValueError("Nothing to paint: create the soft materials with material(vertex_color=True)")
-    result = paint_parts(parts, images, np.concatenate(occluder), turn)
+    result = paint_parts(parts, images, np.concatenate(occluder), turn, fit and fit["cameras"],
+                         np.repeat(materials, [len(o) for o in occluder]))
 
     by_material: Dict[Any, List[Any]] = {}
     for obj in painted_objs:
@@ -421,15 +518,15 @@ def paint_from_reference(objs: Sequence[Any], images: Sequence[np.ndarray], turn
             wear = np.empty(4 * len(obj.data.vertices), dtype=np.float32)
             obj.data.color_attributes["Color"].data.foreach_get("color", wear)
             wear = wear.reshape(-1, 4)[:, :3].astype(float)  # creases and weave from a soft finish
-            stain = _stain(result.colors[obj.name], usual)
-            shades[obj] = stain * wear / np.maximum(np.median(wear, axis=0), 1e-3)
+            stain = _stain(result.colors[obj.name], usual, *((FITTED_HUE, FITTED_STAIN) if fit else ()))
+            shades[obj] = stain * (wear / np.maximum(np.median(wear, axis=0), 1e-3)) ** (FITTED_WEAR if fit else 1.0)
         # Vertex colors can only darken, so the material takes the palest shade and they darken from there.
         # A soft finish raises the material to make up for its own dark creases, which are evened out above.
         tint = np.asarray(mat.get("given_tint", mat["expected_tint"]), dtype=float)
         mat["given_tint"] = list(tint)
         level = float(mat.get("map_level", 1.0))  # a texture tile darkens the part evenly: make up for it
         palest = np.percentile(np.concatenate(list(shades.values())), 98, axis=0) / level
-        palest = np.minimum(palest, 1 / np.maximum(tint, 1e-4))
+        palest = palest / max(float((palest * tint).max()), 1.0)  # as a whole: capping red alone turns cream gray
         _set_tint(mat, tint * palest)
         fitted = fit_under_white(np.concatenate(list(shades.values())) / level / palest)
         fitted = dict(zip(shades, np.split(fitted, np.cumsum([len(s) for s in shades.values()])[:-1])))

@@ -46,6 +46,10 @@ class Target(NamedTuple):
     outline: np.ndarray
     azimuth: float
     number: int
+    per_unit: float = 1.0                     # pixels of the picture per size of the model
+    zero: Tuple[float, float] = (0.0, 0.0)    # the pixel that the middle of the square mask shows
+    drawn: Tuple[int, int] = (0, 0)           # width and height of the object, in pixels
+    picture: Tuple[int, int] = (0, 0)         # width and height of the whole picture
 
 
 class Frame(NamedTuple):
@@ -143,7 +147,8 @@ def framed(masks: Sequence[np.ndarray], azimuths: Sequence[float], numbers: Sequ
     for mask, box, (lo, hi), each, azimuth, number in zip(masks, boxes, spots, scale, azimuths, numbers):
         middle = np.array([box[0] + box[2], box[1] + box[3]]) / 2
         at = ((np.arange(PIXELS) + 0.5) / PIXELS - 0.5) * FIELD
-        out.append(Target(_resampled(mask, (at - (lo[0] + hi[0]) / 2) / each + middle[0], (at - (lo[1] + hi[1]) / 2) / each + middle[1], FIELD / PIXELS / each), azimuth, number))
+        out.append(Target(_resampled(mask, (at - (lo[0] + hi[0]) / 2) / each + middle[0], (at - (lo[1] + hi[1]) / 2) / each + middle[1], FIELD / PIXELS / each), azimuth, number, float(1 / each),
+                          tuple(middle - (lo + hi) / 2 / each), (int(box[2] - box[0]), int(box[3] - box[1])), mask.shape[::-1]))
     return out
 
 
@@ -314,6 +319,24 @@ def signature(parts: Sequence[Part]) -> Dict[str, Any]:
     return dict(parts=sorted(p.name for p in parts if not p.fibers), boxes=boxes, low=[float(v) for v in low], high=[float(v) for v in high])
 
 
+def fitted_place(fit: Dict[str, Any], points: np.ndarray, name: str, names: Sequence[str] = ()) -> Tuple[np.ndarray, np.ndarray]:
+    """Return where points of a part will be once the fit is applied, and the 3 x 3 change of space at each."""
+    middle, size = np.array(fit["frame"]["middle"]), fit["frame"]["size"]
+    new, slopes = points, np.tile(np.eye(3), (len(points), 1, 1))
+    if fit["motion"]:
+        unit = fit["units"].get(name, fit["units"].get(host_of(name, list(names) or list(fit["units"])) or ""))
+        if unit is None:  # the builder joins or renames it later: it moves with the part that it will belong to
+            at = (points.min(axis=0) + points.max(axis=0)) / 2
+            boxes = {n: np.reshape(b, (2, 3)) for n, b in fit["model"]["boxes"].items() if n in fit["units"]}
+            away = {n: (float(np.linalg.norm(at - np.clip(at, *b))), float(np.prod(np.ptp(b, axis=0)))) for n, b in boxes.items()}
+            other = min(away, key=away.get)
+            print(f"NOTE: the fit does not know {name}. It is painted as if it moved with {other}.")
+            unit = fit["units"][other]
+        new, slopes = Motion(fit["motion"])((points - middle) / size, np.full(len(points), unit), slopes=True)
+        new = new * size + middle
+    return new * fit["scale"] + np.array(fit["shift"]), slopes * fit["scale"]
+
+
 def _marks(model: Glb) -> Dict[str, Any]:
     marks = model.doc.setdefault("asset", dict(version="2.0")).get("extras")
     return marks if isinstance(marks, dict) else {}
@@ -334,12 +357,15 @@ def apply_fit(model: Glb, fit: Dict[str, Any]) -> Glb:
     changed = [name for name, box in now["boxes"].items() if np.abs(np.subtract(box, then.get("boxes", {}).get(name, box))).max() > SAME * size]
     if changed:
         raise ValueError(f"the size or place of {', '.join(changed[:6])} has changed since the fit: run shape_fit.py again")
-    if fit["motion"] is None:
+    times = fit.get("times", 1.0)
+    if fit["motion"] is None and times == 1.0:
         return model
-    motion, middle, units = Motion(fit["motion"]), np.array(fit["frame"]["middle"]), fit["units"]
+    motion, middle, units = fit["motion"] and Motion(fit["motion"]), np.array(fit["frame"]["middle"]), fit["units"]
     names = [p.name for p in parts]
 
     def change(points: np.ndarray, name: str) -> Tuple[np.ndarray, np.ndarray]:
+        if motion is None:
+            return points, np.tile(np.eye(3), (len(points), 1, 1))
         unit = units.get(name, units.get(host_of(name, names) or ""))
         if unit is None:
             raise ValueError(f"the fit does not know the part {name}: run shape_fit.py again")
@@ -347,7 +373,7 @@ def apply_fit(model: Glb, fit: Dict[str, Any]) -> Glb:
         if len(slopes) and np.linalg.det(slopes).min() <= 0:
             raise ValueError(f"{name} would be turned inside out. Fit with --straight, or rebuild that part first")
         return new * size + middle, slopes
-    out, _, _ = reshape(model, change)
+    out, _, _ = reshape(model, change, times=times)
     out.doc["asset"]["extras"] = {**_marks(out), "shape_fit": fit["id"]}
     return out
 
@@ -356,15 +382,68 @@ def cameras_in_scene(solver: Solver, targets: Sequence[Target], frame: Frame, sh
     """Return a camera per picture, in the scene of the fitted model. Pictures that were left out have none."""
     out: List[Optional[Dict[str, float]]] = [None] * count
     middle = frame.middle * scale + shift
-    for view, target in zip(solver.found_views(), targets):
+    for view, target, (across, down, zoom) in zip(solver.found_views(), targets, solver.x["place"]):
         out[target.number] = dict(azimuth=round(view.azimuth, 2), elevation=round(view.elevation, 2), roll=round(view.roll, 2),
-                                  distance=view.distance * frame.size * scale, width=FIELD * frame.size * scale, middle=[float(v) for v in middle])
+                                  distance=view.distance * frame.size * scale, width=FIELD * frame.size * scale, middle=[float(v) for v in middle],
+                                  # where the picture shows a point that appears (x, y) sizes of the model right of and below the middle
+                                  pixels=dict(per_size=float(target.per_unit * np.exp(zoom)), size=frame.size * scale, picture=[int(v) for v in target.picture],
+                                              zero=[float(z + v * target.per_unit) for z, v in zip(target.zero, (across, down))]))
     return out
 
 
+AXES = dict(width=0, depth=1, height=2)
+
+
+def size_from(text: Optional[str]) -> Optional[Tuple[str, float]]:
+    """Read "height=1.72" or "Table.height=0.75": what was measured, and its length in metres."""
+    if not text:
+        return None
+    what, _, length = text.rpartition("=")
+    try:
+        metres = float(length)
+    except ValueError:
+        metres = 0.0
+    if what.rpartition(".")[2] not in AXES or not 0 < metres < 1e5:
+        raise ValueError(f"--size takes width, depth or height in metres, such as height=1.72 or Table.height=0.75, not {text!r}")
+    return what, metres
+
+
+def _length(what: str, corners: Sequence[Tuple[Part, np.ndarray, np.ndarray]], scale: float) -> float:
+    name, _, axis = what.rpartition(".")
+    own = [c for c in corners if not name or name in (c[0].name, c[0].piece)]
+    if not own:
+        raise ValueError(f"--size: the model has no piece or part {name!r}")
+    length = scale * float((np.max([c[2] for c in own], axis=0) - np.min([c[1] for c in own], axis=0))[AXES[axis]])
+    if length <= 1e-9:
+        raise ValueError(f"--size: {what} has no length in the model")
+    return length
+
+
+def sizes(corners: Sequence[Tuple[Part, np.ndarray, np.ndarray]], solver: Solver, now: np.ndarray, targets: Sequence[Target],
+          per_size: np.ndarray, size: float, scale: float, is_measured: bool) -> Dict[str, Any]:
+    """Return the size of the whole and of every piece, and how far the whole is off in each picture. All in millimetres."""
+    mm = 1000 * size * scale
+    pieces: Dict[str, List[Tuple[np.ndarray, np.ndarray]]] = {}
+    for part, low, high in corners:
+        pieces.setdefault(part.piece, []).append((low, high))
+    boxes = {name: 1000 * scale * (np.max([b[1] for b in own], axis=0) - np.min([b[0] for b in own], axis=0)) for name, own in pieces.items()}
+    low, high = np.min([c[1] for c in corners], axis=0), np.max([c[2] for c in corners], axis=0)
+    rows = []
+    for v, (target, each) in enumerate(zip(targets, per_size)):
+        flat = solver.project(now.astype(np.float32), v)[0] / np.exp(solver.x["place"][v, 2])
+        drawn, made = np.array(target.drawn) / each * mm, np.ptp(flat, axis=0) * mm
+        rows.append(dict(picture=target.number + 1, drawn_mm=np.round(drawn, 1).tolist(), model_mm=np.round(made, 1).tolist(),
+                         off_percent=np.round(100 * (made / drawn - 1), 1).tolist()))
+    return dict(is_measured=is_measured, whole_mm=np.round(1000 * scale * (high - low), 1).tolist(),
+                pieces_mm={name: np.round(box, 1).tolist() for name, box in sorted(boxes.items())}, pictures=rows)
+
+
 def fit_model(model: Glb, masks: Sequence[np.ndarray], angles: Sequence[Optional[float]], one_scale: bool = True, turn: int = 0,
-              straight: bool = False, cameras_only: bool = False, picture: Optional[Path] = None) -> Tuple[Glb, Dict[str, Any]]:
+              straight: bool = False, cameras_only: bool = False, picture: Optional[Path] = None,
+              pixel_mm: Optional[float] = None, size: Optional[Tuple[str, float]] = None) -> Tuple[Glb, Dict[str, Any]]:
     """Return the fitted model and all that is known about the fit. See the top of this file."""
+    if pixel_mm is not None and not 0 < pixel_mm < 1e5:
+        raise ValueError("--pixel-mm must be more than 0: how many millimetres a pixel stands for")
     parts = parts_of(model)
     frame = frame_of(parts)
     points, owner, lead = cloud(parts, frame)
@@ -406,18 +485,28 @@ def fit_model(model: Glb, masks: Sequence[np.ndarray], angles: Sequence[Optional
     motion = None if cameras_only else solver.motion()
     now = points if motion is None else moved(solver, points, unit)
     after = shown(solver, now)
-    fit: Dict[str, Any] = dict(version=1, id="", model=signature(parts), frame=dict(middle=[float(v) for v in frame.middle], size=frame.size), units=units, motion=motion)
+    motion_of = Motion(motion) if motion else None
+    corners = []
+    for p in parts:
+        if len(p.points):
+            at = p.points if motion_of is None else motion_of((p.points - frame.middle) / frame.size, np.full(len(p.points), units[p.name])) * frame.size + frame.middle
+            corners.append((p, at.min(axis=0), at.max(axis=0)))
+    solid = [c for c in corners if not c[0].fibers] or corners
+    whole = np.min([c[1] for c in solid], axis=0), np.max([c[2] for c in solid], axis=0)
+    scale, shift = as_large_as(limits(parts), whole)
+    per_size = np.array([t.per_unit * np.exp(z) for t, z in zip(targets, solver.x["place"][:, 2])])
+    times = 1.0
+    if pixel_mm:
+        times = pixel_mm / 1000 / float(np.median(frame.size * scale / per_size))
+    elif size:
+        times = size[1] / _length(size[0], solid, scale)
+    fit: Dict[str, Any] = dict(version=1, id="", model=signature(parts), frame=dict(middle=[float(v) for v in frame.middle], size=frame.size),
+                               units=units, motion=motion, times=times)
     fit["id"] = hashlib.sha256(json.dumps(fit, sort_keys=True).encode()).hexdigest()[:16]
-    out = apply_fit(model, fit) if motion else model
-    scale, shift = 1.0, np.zeros(3)
-    if motion:
-        motion_of, new_corners = Motion(motion), []
-        for p in parts:
-            if not p.fibers and len(p.points):
-                at = motion_of((p.points - frame.middle) / frame.size, np.full(len(p.points), units[p.name])) * frame.size + frame.middle
-                new_corners.append((at.min(axis=0), at.max(axis=0)))
-        if new_corners:
-            scale, shift = as_large_as(limits(parts), (np.min([c[0] for c in new_corners], axis=0), np.max([c[1] for c in new_corners], axis=0)))
+    out = apply_fit(model, fit)
+    report_scale, report_shift = scale, shift
+    scale, shift = as_large_as(limits(parts), whole, times)
+    fit.update(scale=scale, shift=[float(v) for v in shift])
     fit["cameras"] = cameras_in_scene(solver, targets, frame, shift, scale, len(masks))
     for view, target in zip(solver.found_views(), targets):
         off = (view.azimuth - way * target.azimuth + 180) % 360 - 180
@@ -427,7 +516,8 @@ def fit_model(model: Glb, masks: Sequence[np.ndarray], angles: Sequence[Optional
     fit["report"] = dict(
         turn=way, fine=bool(fine or motion), before=[round(overlap(a, t.outline), 4) for a, t in zip(before, targets)], after=[round(overlap(a, t.outline), 4) for a, t in zip(after, targets)],
         kept_back=None if checked is None else dict(before=round(checked[0], 4), after=round(checked[1], 4)),
-        parts=part_report(parts, points, owner, lead, solver, frame, scale, shift) if motion else [],
+        parts=part_report(parts, points, owner, lead, solver, frame, report_scale, report_shift) if motion else [],
+        size=sizes(solid, solver, now, targets, per_size, frame.size, scale, bool(pixel_mm or size)),
         missing=[dict(picture=t.number + 1, **p) for a, t in zip(after, targets) for p in patches(t.outline, a)],
         too_much=[dict(picture=t.number + 1, **p) for a, t in zip(after, targets) for p in patches(a, t.outline)], notes=notes)
     if picture is not None:
@@ -455,6 +545,10 @@ def tell(fit: Dict[str, Any]) -> None:
     for row in r["parts"]:
         if row["rebuild"]:
             print(f"REBUILD {row['part']}: {row['rebuild']}. The picture probably shows something there that the model lacks.")
+    size = r["size"]
+    print(f"Size in mm, width x depth x height: {' x '.join(f'{v:g}' for v in size['whole_mm'])}"
+          + ("" if size["is_measured"] else " (as built: outlines give proportions only. Set the real size with --pixel-mm or --size)"))
+    print("Width and height against the pictures, in percent:", "; ".join("{:+.1f}, {:+.1f}".format(*p["off_percent"]) for p in size["pictures"]))
     for title, key in (("MISSING", "missing"), ("TOO MUCH", "too_much")):
         for p in sorted(r[key], key=lambda p: -p["share"])[:6]:
             print(f"{title} in picture {p['picture']}: {100 * p['share']:.0f}% of the figure, box {p['box']}")
@@ -476,6 +570,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cli.add_argument("--turn", type=int, choices=(-1, 0, 1), default=0, help="1 if the angles go toward the model's +X side, -1 if the other way; 0 finds out")
     cli.add_argument("--straight", action="store_true", help="bend nothing: for furniture, machines, buildings and other hard things")
     cli.add_argument("--cameras-only", action="store_true", help="leave the shape alone and only find where the pictures were taken from")
+    known = cli.add_mutually_exclusive_group()
+    known.add_argument("--pixel-mm", type=float, help="how many millimetres a pixel of the pictures stands for: sets the real size")
+    known.add_argument("--size", help="one length that was measured, in metres: height=1.72, or Table.height=0.75 for a piece")
     words = list(sys.argv[1:] if argv is None else argv)
     if "--angles" in words[:-1]:  # "-,0,90" and "-45,45" look like options
         k = words.index("--angles")
@@ -488,12 +585,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise ValueError(f"{path} exists already")
         model = read_glb(args.model)
         if args.reuse:
+            if args.size or args.pixel_mm is not None:
+                raise ValueError("--reuse takes the size from the fit: leave out --size and --pixel-mm, or fit again with them")
             write_glb(apply_fit(model, json.loads(args.reuse.read_text())), args.output)
             print(f"Saved {args.output}")
             return 0
         masks = _masks(args)
         out, fit = fit_model(model, masks, angles_from(args.angles, len(masks)), bool(args.sheet), args.turn, args.straight,
-                             args.cameras_only, args.output.with_name(args.output.stem + "_fit.png"))
+                             args.cameras_only, args.output.with_name(args.output.stem + "_fit.png"), args.pixel_mm, size_from(args.size))
         fit["names"] = None if args.sheet else [p.name for p in args.pictures]
         write_glb(out, args.output)
         notes.write_text(json.dumps(fit, indent=1))

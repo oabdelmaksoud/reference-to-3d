@@ -21,9 +21,13 @@ import cutout
 import glb_shape
 import mask_tools
 import multiview_qa
+import photo_scan
+import reference_paint
+import scan_pieces
+import scan_plan
 import shape_error
 import shape_fit
-from pieces import Glb, list_pieces, read_glb, write_glb
+from pieces import Glb, list_pieces, read_glb, remove, write_glb
 from shape_solver import FIELD, Motion, Solver, View, nearest
 
 MATERIALS = ("Wool", "Leather")
@@ -588,6 +592,382 @@ class Reviewed(unittest.TestCase):
         found = outline_from_cover(cover)
         self.assertTrue(found[50, 30] and found[20:40, 25].all())
         self.assertFalse(found[20, 12] or found[5, 5])
+
+
+class RealSize(unittest.TestCase):
+    def fit(self, **more):
+        angles = [0.0, 90.0, 180.0, 270.0]
+        with quiet():
+            return shape_fit.fit_model(figure(False), outlines(figure(True), angles, off=0), angles, turn=1, **more)
+
+    def height(self, model):
+        low, high = glb_shape.limits(glb_shape.parts_of(model))
+        return float(high[2] - low[2]), float(low[2])
+
+    def test_one_measured_length_sets_the_size_of_everything(self):
+        out, fit = self.fit(size=shape_fit.size_from("height=1.72"))
+        self.assertAlmostEqual(self.height(out)[0], 1.72, places=3)
+        self.assertAlmostEqual(self.height(out)[1], self.height(figure(False))[1], places=4)
+        self.assertAlmostEqual(fit["report"]["size"]["whole_mm"][2], 1720, delta=1)
+        self.assertLess(max(p["most_stretched"] for p in fit["report"]["parts"]), 2.5)  # growing is not stretching
+        head, _ = self.fit(size=shape_fit.size_from("Head.width=0.5"))
+        part = next(p for p in glb_shape.parts_of(head) if p.name == "Head")
+        self.assertAlmostEqual(float(np.ptp(part.points[:, 0])), .5, places=3)
+
+    def test_the_size_of_a_pixel_sets_the_size(self):
+        tall = np.ptp(np.nonzero(outlines(figure(True), [0.0], off=0)[0])[0]) + 1
+        out, fit = self.fit(pixel_mm=2.0)
+        self.assertAlmostEqual(self.height(out)[0], .002 * tall, delta=.002 * tall * .03)
+        for row in fit["report"]["size"]["pictures"]:
+            self.assertLess(max(map(abs, row["off_percent"])), 8)
+
+    def test_fur_alone_gets_its_size_too(self):
+        fur = glb({"Fur.fibers": ball((0, 0, .5), (.2, .2, .5))})
+        with quiet():
+            out, _ = shape_fit.fit_model(fur, outlines(fur, [0.0]), [0.0], cameras_only=True, size=("height", 2.0))
+        self.assertAlmostEqual(self.height(out)[0], 2.0, places=3)
+
+    def test_a_fit_is_used_again_with_its_own_size(self):
+        with quiet():
+            self.assertEqual(shape_fit.main(["a.glb", "b.glb", "--reuse", "c.json", "--size", "height=1"]), 1)
+
+    def test_a_size_that_makes_no_sense_is_refused(self):
+        for text in ("1.72", "height=tall", "height=-1", "weight=3"):
+            with self.assertRaises(ValueError):
+                shape_fit.size_from(text)
+        for pixel in (-2, 0, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "pixel-mm"):
+                self.fit(pixel_mm=pixel)
+        with self.assertRaisesRegex(ValueError, "Hat"):
+            self.fit(size=("Hat.height", .2))
+
+
+class PaintThroughAFit(unittest.TestCase):
+    @staticmethod
+    def pattern(points):
+        """Dark and pale patches that belong to the surface, wherever and however large the part is."""
+        u = (points - (points.min(axis=0) + points.max(axis=0)) / 2) / np.ptp(points, axis=0) * 2
+        return .5 + .22 * np.sign(np.sin(7 * u[:, 2] + 1) * np.sin(4 * np.arctan2(u[:, 0], -u[:, 1])))
+
+    def test_details_land_where_they_belong(self):
+        truth, guess = (glb({"Head": ball((0, -.02, z), s, 120, 200), "Torso": ball((0, 0, .48), t, 120, 200)})
+                        for z, s, t in ((.82, (.15, .16, .17), (.17, .12, .22)), (.84, (.12, .13, .14), (.20, .15, .24))))
+        angles, true = [45.0 * i for i in range(8)], [45.0 * i + d for i, d in enumerate((0, 9, -8, 10, 0, -9, 8, -10))]
+        parts, size = glb_shape.parts_of(truth), 400
+        frame, pictures, masks = shape_fit.frame_of(parts), [], []
+        points, _, owner = glb_shape.spread(parts, 900_000)
+        shade = np.empty(len(points))
+        for k in range(2):
+            shade[owner == k] = self.pattern(points[owner == k])
+        at = (points - frame.middle) / frame.size
+        for azimuth in true:
+            cam = Solver(at[:50], np.zeros(50, int), [View(azimuth, 12.0, 0.0, 5.0)], [np.ones((8, 8), bool)], move=False, bend=False)
+            flat, near, _ = cam.project(at.astype(np.float32), 0)
+            i, j = np.floor((flat / FIELD + .5) * size).astype(int).T
+            order = np.argsort(near)  # the nearest is drawn last
+            picture = np.tile([.95, .75, .45], (size, size, 1))
+            picture[j[order], i[order]] = shade[order, None]
+            mask = np.zeros((size, size), bool)
+            mask[j, i] = True
+            pictures.append(picture)
+            masks.append(mask)
+        with quiet():
+            _, fit = shape_fit.fit_model(guess, masks, angles, turn=1)
+        made = glb_shape.parts_of(guess)
+
+        def agreement(cameras, shape):
+            painted, occluder = [], []
+            for part in made:
+                points = shape(part)
+                a, b, c = (points[part.faces[:, k]] for k in range(3))
+                normals = np.zeros_like(points)
+                for k in range(3):
+                    np.add.at(normals, part.faces[:, k], np.cross(b - a, c - a))
+                normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+                painted.append(reference_paint.Part(part.name, points, normals, (.5, .5, .5)))
+                occluder.append(points)
+            result = reference_paint.paint_parts(painted, pictures, np.concatenate(occluder), 1, cameras)
+            return np.mean([np.corrcoef(result.colors[p.name][:, 0], self.pattern(p.points))[0, 1] for p in made])
+        plain = agreement(None, lambda part: part.points)
+        fitted = agreement(fit["cameras"], lambda part: shape_fit.fitted_place(fit, part.points, part.name)[0])
+        # A fit cannot tell how far something slid along the surface, so it does not reach the painter's own best.
+        self.assertGreater(fitted, plain + .15)
+        made, half = parts, 200.0
+        exact = agreement([dict(azimuth=a, elevation=12.0, roll=0.0, distance=5 * frame.size, middle=frame.middle.tolist(),
+                                pixels=dict(per_size=size / FIELD, size=frame.size, zero=[half, half], picture=[size, size])) for a in true], lambda part: part.points)
+        self.assertGreater(exact, .75)
+
+    def test_the_place_after_the_fit_is_that_of_the_written_model(self):
+        angles = [0.0, 90.0]
+        with quiet():
+            out, fit = shape_fit.fit_model(figure(False), outlines(figure(True), angles), angles, turn=1, size=("height", 1.5))
+        for old, new in zip(glb_shape.parts_of(figure(False)), glb_shape.parts_of(out)):
+            np.testing.assert_allclose(shape_fit.fitted_place(fit, old.points, old.name)[0], new.points, atol=2e-5)
+
+    def test_a_part_that_is_joined_later_moves_with_the_one_around_it(self):
+        with quiet():
+            _, fit = shape_fit.fit_model(figure(False), outlines(figure(True), [0.0, 90.0]), [0.0, 90.0], turn=1)
+            head = next(p for p in glb_shape.parts_of(figure(False)) if p.name == "Head")
+            np.testing.assert_allclose(shape_fit.fitted_place(fit, head.points, "Scalp")[0], shape_fit.fitted_place(fit, head.points, "Head")[0])
+
+    def test_the_same_picture_may_be_larger(self):
+        points, _, normals = ball((0, 0, 0), (.05, .05, .05), 60, 90)
+        y, x = np.mgrid[0:240, 0:240]
+        picture = np.full((240, 240, 3), .92)
+        inside = np.hypot(x - 99.5, y - 119.5) < 80
+        picture[inside] = np.where((y < 120)[..., None], [.6] * 3, [.35] * 3)[inside]
+        camera = dict(azimuth=0.0, elevation=0.0, roll=0.0, distance=0.0, middle=[0, 0, 0], pixels=dict(per_size=160.0, size=.1, zero=[100.0, 120.0], picture=[240, 240]))
+        colors = [reference_paint.paint_parts([reference_paint.Part("Ball", points, normals, (.45,) * 3)], [im], points, cameras=[camera]).colors["Ball"]
+                  for im in (picture, picture.repeat(2, axis=0).repeat(2, axis=1))]
+        self.assertGreater(np.corrcoef(colors[0][:, 0], colors[1][:, 0])[0, 1], .97)
+        self.assertLess(abs(colors[0].mean() - colors[1].mean()), .02)
+        with self.assertRaisesRegex(ValueError, "240 x 240"):
+            reference_paint.paint_parts([reference_paint.Part("Ball", points, normals, (.45,) * 3)], [picture[:, :180]], points, cameras=[camera])
+
+    def test_every_picture_of_the_fit_is_needed(self):
+        with self.assertRaisesRegex(ValueError, "2 pictures"):
+            reference_paint.paint_parts([], [np.zeros((9, 9, 3))], np.zeros((1, 3)), cameras=[None, None])
+
+
+def scanned(model, turn=0.0, extra=()):
+    """One skin without names, at another size and place: what a scanner makes of a thing."""
+    parts = glb_shape.parts_of(model)
+    points = np.concatenate([p.points for p in parts] + [e[0] for e in extra])
+    faces, count = [], 0
+    for more, size in [(p.faces, len(p.points)) for p in parts] + [(e[1], len(e[0])) for e in extra]:
+        faces.append(more + count)
+        count += size
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+    points = 0.4 * points @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]).T + (2, 1, 0.3)
+    faces = np.concatenate(faces)
+    normals = np.zeros_like(points)
+    for k in range(3):
+        np.add.at(normals, faces[:, k], scan_pieces._across(points, faces))
+    return glb({"Scan": (points, faces, scan_pieces._unit(normals))})
+
+
+def around(angles, elevations, middle, far):
+    """Places of photos on rings around an object, all looking at its middle."""
+    out = []
+    for up in np.radians(elevations):
+        for a in np.radians(angles):
+            way = np.array([np.sin(a) * np.cos(up), -np.cos(a) * np.cos(up), np.sin(up)])
+            out.append(dict(eye=(middle + far * way).tolist(), toward=(-way).tolist()))
+    return out
+
+
+class ScanInPieces(unittest.TestCase):
+    def outside(self, model):
+        parts = [p for p in glb_shape.parts_of(model) if not p.fibers]
+        return glb_shape.spread(parts, 180_000, 0)[0]
+
+    def test_the_result_is_as_exact_as_the_scan_and_has_the_pieces_of_the_model(self):
+        truth, guess = figure(True), figure(False)
+        made, report = scan_pieces.cut(scanned(truth), guess, 0.0)
+        self.assertEqual(set(list_pieces(made)), set(list_pieces(guess)))
+        true = glb_shape.spread(glb_shape.parts_of(truth), 180_000, 1)[0]
+        before = shape_error.compare(self.outside(guess), true)["within_1_percent"]
+        after = shape_error.compare(self.outside(made), true)["within_1_percent"]
+        self.assertLess(before, 80)
+        self.assertGreater(after, 97)
+        self.assertEqual(report["not_in_scan"], [])
+        self.assertGreater(report["model_off_percent"]["nine_tenths_below"], 1)
+
+    def test_a_piece_comes_off_and_the_file_stays_sound(self):
+        made, _ = scan_pieces.cut(scanned(figure(True)), figure(False), 0.0)
+        name = sorted(list_pieces(made))[0]
+        with tempfile.TemporaryDirectory() as made_in:
+            path = Path(made_in) / "less.glb"
+            write_glb(remove(made, name), path)
+            left = read_glb(path)
+        self.assertNotIn(name, list_pieces(left))
+        for part in glb_shape.parts_of(left):
+            self.assertLess(part.faces.max(), len(part.points))
+            self.assertTrue(np.isfinite(part.points).all())
+
+    def test_a_scan_that_faces_another_way_is_turned(self):
+        _, report = scan_pieces.cut(scanned(figure(True), 90.0), figure(False))
+        self.assertAlmostEqual(report["turned"], 270.0)
+
+    def test_a_part_that_the_real_thing_lacks_is_left_out_and_named(self):
+        guess = figure(False)
+        parts = {p.name: (p.points, p.faces, np.tile([0, 0, 1.0], (len(p.points), 1))) for p in glb_shape.parts_of(guess)}
+        parts["Flag"] = ball((0, 0, 1.25), (.05, .05, .05))
+        made, report = scan_pieces.cut(scanned(figure(True)), glb(parts), 0.0)
+        self.assertEqual(report["not_in_scan"], ["Flag"])
+        self.assertNotIn("Flag", list_pieces(made))
+
+    def test_what_clothes_cover_stays_and_is_seen_when_they_come_off(self):
+        def person(true):
+            return glb({"Body": ball((0, 0, .5), (.10, .08, .40)), "Coat": ball((0, 0, .5), (.22, .18, .45) if true else (.20, .20, .47))})
+        skin = glb({"Coat": ball((0, 0, .5), (.22, .18, .45))})
+        made, report = scan_pieces.cut(scanned(skin), person(False), 0.0)
+        self.assertEqual(report["not_in_scan"], [])
+        body = [p for p in glb_shape.parts_of(remove(made, "Coat"))]
+        self.assertEqual([p.piece for p in body], ["Body"])
+        np.testing.assert_allclose(np.ptp(body[0].points, axis=0), (.20, .16, .80), atol=.01)
+
+    def test_bits_of_the_backdrop_go_and_a_loose_strand_stays(self):
+        whole = scanned(figure(True))
+        self.assertEqual(scan_pieces.without_strays(whole)[1:], (0, True))
+        strand = ball((.1, 0, .6), (.004, .004, .05))
+        spoiled = scanned(figure(True), extra=[ball((0, 0, -.6), (.15, .15, .05)), strand])
+        self.assertEqual(scan_pieces.without_strays(spoiled)[1:], (0, False))
+        clean, count, _ = scan_pieces.without_strays(spoiled, np.array([2, 1, .5]))
+        self.assertEqual(count, 1)
+        faces = sum(len(p.faces) for p in glb_shape.parts_of(clean))
+        self.assertEqual(faces, sum(len(p.faces) for p in glb_shape.parts_of(whole)) + len(strand[1]))
+
+
+    def test_nothing_goes_when_it_may_be_the_object(self):
+        whole = scanned(figure(True), extra=[box((0, 0, -.6), (.9, .9, .05))[:2]])
+        clean, count, is_sure = scan_pieces.without_strays(whole)
+        self.assertEqual((count, is_sure), (0, False))
+        self.assertIs(clean, whole)
+        photos = around(range(0, 360, 40), (10, 40), np.array([2, 1, .5]), 1.5)
+        clean, count, is_sure = scan_pieces.without_strays(whole, photo_scan._looked_at(photos))
+        self.assertEqual((count, is_sure), (0, False))
+        shoes = scanned(glb({"L": ball((-.3, 0, .1), (.12, .3, .1)), "R": ball((.3, 0, .1), (.12, .3, .1))}))
+        self.assertEqual(scan_pieces.without_strays(shoes, np.array([2, 1, .34]))[1:], (0, False))
+        plate = scanned(glb({"Plate": ball((0, 0, .03), (.5, .5, .03)), "Ball": ball((0, 0, .2), (.08, .08, .08))}))
+        self.assertEqual(scan_pieces.without_strays(plate, np.array([2, 1, .36]))[1:], (0, False))
+
+    def test_a_body_right_below_its_coat_stays_whole(self):
+        for gap in (.002, .006, .010, .02):
+            model = glb({"Body": ball((0, 0, .5), (.20, .16, .44)), "Coat": ball((0, 0, .5), (.20 + gap, .16 + gap, .44 + gap))})
+            made, report = scan_pieces.cut(scanned(glb({"Coat": ball((0, 0, .5), (.206, .166, .446))})), model, 0.0)
+            self.assertEqual(report["parts"][0]["part"], "Coat")
+            left = remove(made, "Coat")
+            kept, true = ([np.linalg.norm(scan_pieces._across(p.points, p.faces), axis=1).sum() for p in glb_shape.parts_of(m)] for m in (left, model))
+            self.assertGreater(kept[0], .9 * true[0], gap)
+
+    def test_a_thing_deep_in_a_box_comes_out_whole(self):
+        walls = {"Floor": box((0, 0, 0), (.4, .4, .02)), **{f"Wall_{i}": box(c, s) for i, (c, s) in enumerate((
+            ((.4, 0, .35), (.02, .4, .35)), ((-.4, 0, .35), (.02, .4, .35)), ((0, .4, .35), (.4, .02, .35)), ((0, -.4, .35), (.4, .02, .35))))}}
+        thing = glb({**walls, "Ball": ball((0, 0, .15), (.12, .12, .12))})
+        made, _ = scan_pieces.cut(scanned(thing), thing, 0.0)
+        ball_ = [p for p in glb_shape.parts_of(made) if p.name == "Ball"][0]
+        self.assertGreater(ball_.points[ball_.faces].mean(axis=1)[:, 2].max(), .24)
+        rest = np.concatenate([p.points[p.faces].mean(axis=1) for p in glb_shape.parts_of(remove(made, "Ball"))])
+        self.assertLess((np.abs(np.linalg.norm(rest - (0, 0, .15), axis=1) - .12) < .004).sum(), 60)
+
+    def test_no_bit_of_the_scan_is_lost_and_a_small_stud_stays(self):
+        tip = np.array([[.17, 0, .5], [.16, .02, .5], [.16, -.01, .52], [.16, -.01, .48]])
+        stud = (tip, np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]]), np.tile([1.0, 0, 0], (4, 1)))
+        thing = glb({"Body": ball((0, 0, .5), (.15, .15, .4)), "Stud": stud})
+        scan = scanned(thing)
+        made, report = scan_pieces.cut(scan, thing, 0.0)
+        self.assertEqual(report["not_in_scan"], [])
+        faces = sum(len(p.faces) for p in glb_shape.parts_of(made) if not p.name.endswith(".hidden"))
+        self.assertGreaterEqual(faces, sum(len(p.faces) for p in glb_shape.parts_of(scan)))
+
+    def test_colors_lines_and_mirrored_parts(self):
+        truth = figure(True)
+        scan = scanned(truth)
+        count = scan.doc["accessors"][0]["count"]
+        colors = np.tile(np.array([255, 128, 0, 255], np.uint8), (count, 1))
+        scan.doc["bufferViews"].append(dict(buffer=0, byteOffset=len(scan.data), byteLength=colors.nbytes))
+        scan.doc["accessors"].append(dict(bufferView=len(scan.doc["bufferViews"]) - 1, componentType=5121, normalized=True, count=count, type="VEC4"))
+        scan.doc["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = len(scan.doc["accessors"]) - 1
+        scan = Glb(scan.doc, scan.data + colors.tobytes())
+        scan.doc["nodes"][0]["scale"] = [-1, 1, 1]
+        model = figure(False)
+        line = [n["mesh"] for n in model.doc["nodes"] if n["name"] == "Tail"][0]
+        model.doc["meshes"][line]["primitives"][0]["mode"] = 1
+        made, report = scan_pieces.cut(scan, model, 0.0)
+        self.assertEqual(report["left_out"], ["Tail"])
+        for mesh in made.doc["meshes"]:
+            for prim in mesh["primitives"]:
+                if not mesh["name"].endswith(".hidden"):
+                    self.assertIn("COLOR_0", prim["attributes"])
+        for part in glb_shape.parts_of(made):
+            if part.name == "Head":
+                a, b, c = (part.points[part.faces[:, k]] - part.points.mean(axis=0) for k in range(3))
+                self.assertGreater(np.einsum("nj,nj->n", a, np.cross(b, c)).sum(), 0)
+
+
+class MorePhotos(unittest.TestCase):
+    def table(self, folder, name="table.v2.glb"):
+        path = Path(folder) / name
+        write_glb(glb({"Table": box((0, 0, .25), (1.0, .4, .25))}), path)
+        return path, np.array([0, 0, .25])
+
+    def test_photos_from_farther_away_see_as_much(self):
+        with tempfile.TemporaryDirectory() as made:
+            path = Path(made) / "a.glb"
+            write_glb(glb({"Scan": ball((0, 0, .5), (.5, .5, .5))}), path)
+            for far in (1.2, 2, 3, 5):
+                found = scan_plan.plan(path, around(range(0, 360, 30), (-50, -15, 15, 50), np.array([0, 0, .5]), far), 20)
+                self.assertGreater(found["seen_well_percent"], 95, far)
+
+    def test_a_thing_that_stands_is_not_photographed_from_below_the_floor(self):
+        with tempfile.TemporaryDirectory() as made:
+            path, middle = self.table(made)
+            photos = around(range(0, 360, 40), (10, 40), middle, 3.0)
+            self.assertTrue(all(p["eye"][2] > 0 for p in scan_plan.plan(path, photos, 20, stands=True)["new_photos"]))
+            free = scan_plan.plan(path, photos, 20)["new_photos"]
+        below = [p for p in free if p["eye"][2] < 0]
+        self.assertTrue(below)
+        self.assertTrue(all("turn it over" in p["say"] for p in below))
+
+    def test_heights_names_and_bad_files(self):
+        spot = scan_plan._spot(np.array([0, -1.0, 0]), np.array([0, .8, .125]), np.array([0, 0, .25]), 2.0, 0.0, .5)
+        self.assertIn("aimed at 100% of its height", spot["say"])
+        self.assertIn("from its front,", spot["say"])
+        with tempfile.TemporaryDirectory() as made, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            path, middle = self.table(made)
+            (Path(made) / "table.png").write_text("mine")
+            places = Path(made) / "p.json"
+            places.write_text(json.dumps(dict(photos=around(range(0, 360, 60), (20,), middle, 3.0))))
+            self.assertEqual(scan_plan.main([str(path), str(places), "--photos", "3"]), 0)
+            self.assertEqual((Path(made) / "table.png").read_text(), "mine")
+            self.assertTrue((Path(made) / "table.v2_plan.json").exists())
+            for bad in ("[]", '{"photos": null}', '{"photos": [{"eye": null, "toward": [0, 1, 0]}]}'):
+                places.write_text(bad)
+                self.assertEqual(scan_plan.main([str(path), str(places)]), 1)
+            self.assertEqual(scan_plan.main([str(path), str(Path(made) / "none.json")]), 1)
+
+    def test_new_photos_are_planned_where_the_first_ones_did_not_look(self):
+        with tempfile.TemporaryDirectory() as made:
+            path = Path(made) / "scan.glb"
+            write_glb(glb({"Scan": ball((0, 0, .5), (.3, .3, .5))}), path)
+            middle = np.array([0, 0, .5])
+            half = scan_plan.plan(path, around(range(-80, 81, 20), (-30, 0, 30), middle, 1.9), 30)
+            every = scan_plan.plan(path, around(range(0, 360, 20), (-50, -20, 10, 40, 70), middle, 1.9), 30)
+        self.assertLess(half["seen_well_percent"], 85)
+        self.assertGreater(half["after_new_photos_percent"], half["seen_well_percent"] + 10)
+        self.assertGreater(np.mean([p["eye"][1] > 0 for p in half["new_photos"]]), 0.8)
+        self.assertGreater(every["seen_well_percent"], 98)
+        self.assertLess(len(every["new_photos"]), len(half["new_photos"]))
+
+    def test_the_places_of_the_photos_get_the_axes_of_the_kit(self):
+        with tempfile.TemporaryDirectory() as made:
+            out = Path(made) / "a.json"
+            photo_scan._save_places([dict(file="b.jpg", eye=[0, 1, 2], toward=[0, 0, -1]), dict(file="a.jpg", eye=[1, 0, 0], toward=[-1, 0, 0])], out)
+            photos = json.loads(out.read_text())["photos"]
+        self.assertEqual([p["file"] for p in photos], ["a.jpg", "b.jpg"])
+        self.assertEqual((photos[1]["eye"], photos[1]["toward"]), ([0, -2, 1], [0, 1, 0]))
+
+    def test_only_the_working_files_of_this_scan_are_removed(self):
+        with tempfile.TemporaryDirectory() as made, contextlib.redirect_stdout(io.StringIO()) as said:
+            folder = Path(made) / "work"
+            (folder / "earlier").mkdir(parents=True)
+            with self.assertRaises(RuntimeError), photo_scan._cleaned(folder):
+                (folder / "mine").mkdir()
+                raise RuntimeError("the scan failed")
+            self.assertEqual({p.name for p in folder.iterdir()}, {"earlier", "mine"})  # it may be another program's
+            with photo_scan._cleaned(folder):
+                (folder / "second").mkdir()
+            self.assertEqual({p.name for p in folder.iterdir()}, {"earlier", "mine"})
+            with photo_scan._cleaned(folder):
+                (folder / "third").mkdir()
+                (folder / "of another program").mkdir()
+            self.assertEqual(len(list(folder.iterdir())), 4)
+        self.assertIn("were left in", said.getvalue())
+
+    def test_an_object_that_cannot_be_scanned_gets_advice(self):
+        with self.assertRaisesRegex(RuntimeError, "speckles"):
+            photo_scan._run([sys.executable, "-c", "import sys; sys.exit('ERROR processError')"], "The scan")
 
 
 class Commands(unittest.TestCase):
