@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -91,6 +92,10 @@ def main() -> int:
     if not shutil.which("ffmpeg"):
         notes.append("ffmpeg is missing: rigging works, but may make no video reel.")
 
+    from_system = sys.platform == "darwin" and int((platform.mac_ver()[0] or "0").split(".")[0]) >= 14
+    if from_system and not shutil.which("xcrun"):
+        notes.append("The Xcode command line tools are missing: objects are cut out of pictures by color, which is less exact on busy backdrops.")
+
     for text in problems:
         print("PROBLEM:", text)
     for text in notes:
@@ -101,7 +106,8 @@ def main() -> int:
         print(f"\nBlender {version[0]}.{version[1]}. Commands for this computer:")
         print("  build  ", command(*run, str(KIT / "studio.py"), "--", "my_builder.py", "out/v01", "--match-view", "0,0,50"))
         print("  check  ", command(sys.executable, str(KIT / "multiview_qa.py"), "reference.png", "out/v01/matched.png",
-                                   "out/v01/audit.png", "--minimum", "0.82"))
+                                   "out/v01/audit.png", "--minimum", "0.86"))
+        print("  fit    ", command(sys.executable, str(KIT / "shape_fit.py"), "out/v01/model.glb", "out/v01/fitted.glb", "--sheet", "sheet.jpg", "--grid", "2x4"))
         print("  tiles  ", command(sys.executable, str(KIT / "soft_tiles.py"), "tiles", "knit", "leather", "--size", "1024"))
         print("  rig    ", command(*run, str(KIT / "auto_rig.py"), "--", "out/v01/model.glb", "out/rigged.glb",
                                    "--clips", "idle,walk"))

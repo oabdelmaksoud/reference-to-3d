@@ -961,7 +961,10 @@ class DetailTests(unittest.TestCase):
         ref, ren = lamp(60).crop((0, 230, 200, 400)), lamp(250)
         plain = multiview_qa.compare_pair(ref, ren)[0]
         cut = multiview_qa.compare_pair(ref, multiview_qa.cut_like_reference(ref, ren, "top"))[0]
-        self.assertLess(plain, .6)
+        self.assertLess(plain, .8)
+        with tempfile.TemporaryDirectory() as folder:
+            extra = multiview_qa.audit_views([("lamp", ref, ren)], Path(folder) / "audit.png")["views"][0]["extra"]
+        self.assertGreater(extra[0]["share"], multiview_qa.MAX_PATCH)  # the longer cord is named, and fails the check
         self.assertGreater(cut, .95)
         figure = Image.new("RGB", (400, 600), "white")
         d = ImageDraw.Draw(figure)

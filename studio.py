@@ -8,6 +8,7 @@ from mathutils import Euler, Matrix, Vector
 LOW_DISK_GB = 2.0
 raw_args = sys.argv[sys.argv.index("--") + 1:]
 render_id_map = False
+shape_fit = None
 render_turntable8 = False
 render_light_sweep = False
 match_view_arg = None
@@ -42,6 +43,14 @@ while i < len(raw_args):
         missing = {"location", "azimuth", "elevation", "roll", "lens", "picture"} - set(scene_camera)
         if missing:
             raise ValueError(f"{camera_file} lacks {', '.join(sorted(missing))}")
+    elif tok == "--fit" or tok.startswith("--fit="):
+        if "=" not in tok:
+            i += 1
+        fit_file = Path(tok.split("=", 1)[1] if "=" in tok else (raw_args + [""])[i])
+        shape_fit = json.loads(fit_file.read_text())
+        if not {"id", "model", "cameras", "motion"} <= set(shape_fit):
+            raise ValueError(f"{fit_file} was not made by shape_fit.py")
+        render_turntable8 = True  # from the angles of the pictures, not in equal steps
     elif tok == "--auto-rig":
         if i + 1 < len(raw_args) and not raw_args[i + 1].startswith("-"):
             auto_rig_category = raw_args[i + 1]
@@ -255,6 +264,31 @@ def parse_match_view(arg, spec_cfg):
     return None
 
 
+def fitted_to(source_glb, target_glb, focus=None):
+    """Give a GLB the shape that shape_fit.py found. Return its new corners with everything in it, and where ``focus`` went."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from glb_shape import parts_of
+    from pieces import read_glb, write_glb
+    from shape_fit import apply_fit
+    model = read_glb(source_glb)
+    focus = None if focus is None else np.array(list(focus), dtype=float)
+    old = parts_of(model) if focus is not None else []
+    made = apply_fit(model, shape_fit)
+    write_glb(made, target_glb)
+    new = parts_of(made)
+    corners = [f(axis=0) for p in new for f in (p.points.min, p.points.max)]
+    nearest = None
+    for a, c in zip(old, new):  # the close-up follows the spot of the surface that it was aimed at
+        away = ((a.points - focus) ** 2).sum(axis=1)
+        if len(away) and (nearest is None or away.min() < nearest[0]):
+            nearest = away.min(), [float(v) for v in focus + c.points[away.argmin()] - a.points[away.argmin()]]
+    return *([float(fn(c[k] for c in corners)) for k in range(3)] for fn in (min, max)), nearest and nearest[1]
+
+
+if shape_fit and source.suffix == ".glb":
+    fitted_to(source, dest / "model.glb")
+    b.ops.wm.read_factory_settings(use_empty=True)
+    b.ops.import_scene.gltf(filepath=str(dest / "model.glb"))
 before = measure()
 mapped = {}
 if source.suffix == ".py":
@@ -268,14 +302,20 @@ if source.suffix == ".py":
         )
         for m in b.data.materials if "expected_tint" in m and m.name in worn  # meshes left over from a rebuild still count as users
     }
-    if keep_blend:
+    if keep_blend and not shape_fit:
         b.ops.wm.save_as_mainfile(filepath=str(dest / "master.blend"), compress=True)
     path = str(dest / "model.glb")
     b.ops.export_scene.gltf(filepath=path, export_apply=True, export_format="GLB", export_extras=True,
                             export_cameras=False, export_lights=False)
     mapped = inspect_export(path, expected)
+    if shape_fit:
+        before["low"], before["high"], focus_now = fitted_to(path, path, spec.get("focus"))
+        if focus_now:
+            spec = {**spec, "focus": focus_now}
     b.ops.wm.read_factory_settings(use_empty=True)
     b.ops.import_scene.gltf(filepath=path)
+    if keep_blend and shape_fit:  # the builder's own scene does not have the fitted shape
+        b.ops.wm.save_as_mainfile(filepath=str(dest / "master.blend"), compress=True)
 
 after = measure()
 delta = max(abs(a - c) for k in ("low", "high") for a, c in zip(before[k], after[k]))
@@ -286,6 +326,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pieces import check_pieces  # noqa: E402
 
 from scene_physics import check_support  # noqa: E402
+
+from blender_images import render_with_outline  # noqa: E402
 
 meshes = [o for o in b.context.scene.objects if o.type == "MESH"]
 pieces, piece_notes = check_pieces(meshes)
@@ -648,8 +690,7 @@ if mv is not None:
         dist_v = (size * 0.58) / math.tan(fov_h * 0.5)
         cam.location = center + vdir * dist_v
     aim(cam)
-    scene.render.filepath = str(dest / "matched.png")
-    b.ops.render.render(write_still=True)
+    render_with_outline(scene, dest / "matched.png")
     scene.world = softbox_world
     floor.hide_render = False
 
@@ -659,14 +700,30 @@ if scene_camera:
 if render_turntable8:
     floor.hide_render = True
     scene.world = white_world
+    if shape_fit:
+        from shape_solver import camera_axes
+        for idx_v, seen in enumerate(shape_fit["cameras"]):
+            if seen is None:
+                continue
+            toward, right, up = camera_axes(*(math.radians(seen[k]) for k in ("azimuth", "elevation", "roll")))[0]
+            cam.data.type = "PERSP" if seen["distance"] else "ORTHO"
+            # The fit works on a square: all of it has to fit into the picture's height as well.
+            wide = seen["width"] * max(1.0, scene.render.resolution_x / scene.render.resolution_y)
+            cam.data.sensor_fit, cam.data.ortho_scale = "HORIZONTAL", wide
+            far = seen["distance"] or 2.0 * size
+            cam.data.lens = cam.data.sensor_width * far / wide
+            cam.rotation_euler = Matrix((right, up, toward)).transposed().to_euler()
+            cam.location = Vector(seen["middle"]) + Vector(toward) * far
+            render_with_outline(scene, dest / f"v{idx_v}.png")
+        cam.data.sensor_fit = "AUTO"
+        (dest / "views.json").write_text(json.dumps(dict(pictures=[c is not None for c in shape_fit["cameras"]], names=shape_fit.get("names"))))
     cam.data.type = "ORTHO"
     cam.data.ortho_scale = size * 1.13
-    for idx_v in range(8):
+    for idx_v in range(0 if shape_fit else 8):
         ang = math.radians(idx_v * 45.0)
         cam.location = center + Vector((2.0 * math.sin(ang), -2.0 * math.cos(ang), 0.0)) * size
         aim(cam)
-        scene.render.filepath = str(dest / f"v{idx_v}.png")
-        b.ops.render.render(write_still=True)
+        render_with_outline(scene, dest / f"v{idx_v}.png")
     scene.world = softbox_world
     floor.hide_render = False
 
@@ -722,5 +779,5 @@ if auto_rig_category is not None:
         reel_samples=12,
     )
 
-if draft and source.suffix == ".py" and auto_rig_category is None:
+if draft and (source.suffix == ".py" or shape_fit) and auto_rig_category is None:
     (dest / "model.glb").unlink()  # a draft is for looking at, and ten of them would fill a disk

@@ -31,6 +31,7 @@ It finds Blender and prints the exact commands for this computer. Fix what it re
 | Only one picture, or a busy background | [Single-View Reference Protocol](docs/PRECISION.md#single-view-reference-protocol-1-photo-or-1-sketch): find the camera, cut the object out |
 | A room, shelf, street or other picture taken from inside a scene | [Scenes](docs/PRECISION.md#scenes-a-picture-taken-from-inside): find where the photographer stood, then use `--camera` instead of `--match-view` |
 | The result must look the same as a photo, or there are many photos or a video | [PHOTO_MATCH.md](docs/PHOTO_MATCH.md): exact camera, shapes cut along the outlines, the photo painted on, its lamps found, real materials, everything standing by itself, or a real scan. Say what one photo cannot show |
+| Pictures from two or more sides, a turnaround sheet, or a real object to measure | [ACCURACY.md](docs/ACCURACY.md): calculate sizes, places and camera angles instead of judging them by eye |
 | Close-up, production quality, complex or many-material object | [PRECISION.md](docs/PRECISION.md) |
 | Change, remove or replace a piece of a finished model | [PIECES.md](docs/PIECES.md#4-change-the-finished-model) |
 | Something the kit has no tool for | [TOOLBOX.md](docs/TOOLBOX.md): `toolbox.py list WORDS` first, then write, check and keep your own |
@@ -55,8 +56,8 @@ Arguments after the output folder go to `build()`, which can import the kit's mo
 ## 5. Check against the reference
 
 ```sh
-python3 KIT/multiview_qa.py reference.png out/v01/matched.png out/v01/audit.png --minimum 0.82
-python3 KIT/multiview_qa.py --sheet sheet.jpg --grid 2x4 out/v01/ out/v01/audit.png --minimum 0.80 --plan plan.json
+python3 KIT/multiview_qa.py reference.png out/v01/matched.png out/v01/audit.png --minimum 0.86
+python3 KIT/multiview_qa.py --sheet sheet.jpg --grid 2x4 out/v01/ out/v01/audit.png --minimum 0.84 --plan plan.json
 ```
 
 Add `--ref-mask mask.png` when the background is busy, and `--ref-cut top` (or another side) when the picture cuts the object off there. A sheet that turns the other way round is matched up for you, with a `NOTE`.
@@ -66,6 +67,8 @@ Add `--ref-mask mask.png` when the background is busy, and `--ref-cut top` (or a
 1. Open the `_closeups_1.png` to `_4.png` and, with `--plan`, the `_pieces.png` that it saves beside the audit picture: reference and render side by side, enlarged.
 2. Go through every pair and write down the differences: shape, tilt, thickness, edges, pattern size, surface, wear, missing parts.
 3. Fix the worst five and run again. Use the kit's tool where one fits ([how each kind of thing is made](docs/DETAIL.md#soft-characters-without-a-base-mesh)); where none does, [make that tool](docs/TOOLBOX.md), test it and keep it, instead of leaving the part plain.
+
+**Do not tune sizes and places by eye** when there are pictures from two or more sides. Once every part exists and the outlines agree to about 0.80, run `python3 KIT/shape_fit.py out/v03/model.glb out/v03/fitted.glb --sheet sheet.jpg --grid 2x4`. Rebuild the parts it names, run it again, and give its `fitted_fit.json` to the next studio run with `--fit`: then check with `--minimum 0.88`. See [ACCURACY.md](docs/ACCURACY.md).
 
 Do at least three such rounds after the outline fits, and stop when what is left is small. Fix every `ADVICE` about a piece, and open `hero.png`, `side.png` and `back.png`. In the end say what still differs.
 

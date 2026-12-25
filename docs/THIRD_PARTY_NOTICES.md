@@ -2,7 +2,7 @@
 
 This repository includes original Python/NumPy adaptations of selected MIT-licensed algorithms and workflow patterns from **Humanoit** ([github.com/azakhary/humanoit](https://github.com/azakhary/humanoit)):
 
-- `multiview_qa.py` — dual-margin adaptive backdrop follower, connected-component silhouette filtering, contact-shadow trimming, crown-to-baseline registered framing, and signed height-slice proportion diagnostics adapted from `src/wizard/silhouette.js`, `src/wizard/body-outline.js`, and `src/wizard/comparison.js`.
+- `multiview_qa.py`, `cutout.py` — dual-margin adaptive backdrop follower, connected-component silhouette filtering, contact-shadow trimming, crown-to-baseline registered framing, and signed height-slice proportion diagnostics adapted from `src/wizard/silhouette.js`, `src/wizard/body-outline.js`, and `src/wizard/comparison.js`.
 - `detail.py` — parametric ribbon bow geometry (`bow`), true 3-layer folded knife-pleat profile (`pleated_surface`), constant-arc-length gather/pleat solver (`gather_profile`), and separating-axis multi-chart UV shelf packer (`pack_uv_atlas`) adapted from `src/clothing/fitted-bow.js`, `src/clothing/pattern-pleats.js`, `src/clothing/pattern-gathers.js`, and `src/clothing/knit-atlas.js`.
 - `pack_swatch.py` — periodic repeat period search, cosine overlap feathering, and height-anchored normal alignment adapted from `skills/humanoit-clothing/scripts/pack-swatch.mjs`.
 - `studio.py`, `SKILL.md`, and `DETAIL.md` — grazing-light macro sweep (`--light-sweep`) and photographic material review checklist adapted from `skills/humanoit-clothing/references/materials.md` and `skills/humanoit-fitting/SKILL.md`.

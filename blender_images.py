@@ -69,6 +69,61 @@ def stitch_horizontal(paths: Sequence[Any], out_path: Any) -> Path:
     return out
 
 
+OUTLINES = "outlines"  # the folder beside the pictures that holds the exact outline of the model in each
+
+
+FAINT = 0.15  # less cover than this is loose fuzz or noise
+
+
+def outline_from_cover(cover: np.ndarray) -> np.ndarray:
+    """Return which pixels show the model, from how much of each it covers.
+
+    Half covered is the edge of a solid part. Glass, and a wire thinner than a pixel, never get that far: they count
+    too, unless they are only the soft rim between something solid and nothing.
+    """
+    def widened(mask: np.ndarray, by: int = 2) -> np.ndarray:
+        for _ in range(by):
+            wide = mask.copy()
+            wide[1:] |= mask[:-1]
+            wide[:-1] |= mask[1:]
+            wide[:, 1:] |= mask[:, :-1]
+            wide[:, :-1] |= mask[:, 1:]
+            mask = wide
+        return mask
+
+    solid, some = cover >= 0.5, cover > FAINT
+    core = ~widened(~solid)  # solid all around, not just a grain of glass
+    beside = widened(core, 6)  # as far as the rim of a corner
+    apart = some & ~beside
+    return solid | (some & (~widened(~some, 3) | apart | widened(apart, 6)))
+
+
+def render_with_outline(scene: Any, out_path: Any) -> Path:
+    """Render the model on white, and save its exact outline as outlines/NAME beside the picture.
+
+    Finding the outline again by color loses a pale model on a pale backdrop.
+    """
+    import bpy
+
+    out, render = Path(out_path), scene.render
+    files = render.image_settings
+    before = render.film_transparent, files.color_mode, render.filepath
+    render.film_transparent, files.color_mode, render.filepath = True, "RGBA", str(out)
+    try:
+        bpy.ops.render.render(write_still=True)
+    finally:
+        render.film_transparent, files.color_mode, render.filepath = before
+    pixels = _read_pixels(out)[::-1]  # from the top down
+    solid = pixels[..., 3:]
+    out.with_name(OUTLINES).mkdir(exist_ok=True)
+    for path, picture in ((out, pixels[..., :3] * solid + 1 - solid), (out.with_name(OUTLINES) / out.name, outline_from_cover(solid[..., 0])[..., None].repeat(3, axis=2))):
+        height, width = picture.shape[:2]
+        png = PngRows(path, width, height)
+        png.add((np.clip(picture, 0, 1) * 255 + 0.5).astype(np.uint8))
+        png.close()
+    return out
+
+
 def frame_tightly(low: Sequence[float], high: Sequence[float], margin: float = 0.05) -> Tuple[float, float, float, float]:
     """Fit a picture around a subject without moving the camera, which keeps its perspective.
 

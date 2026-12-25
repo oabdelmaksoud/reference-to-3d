@@ -1939,6 +1939,73 @@ def build():
             self.assertTrue(json.loads((folder / "out" / "camera_lit.json").read_text())["relit"])
 
 
+class FittedShape(unittest.TestCase):
+    """What shape_fit.py calculates outside Blender is what studio.py exports and shows."""
+
+    BUILDER = """
+import bpy
+from pieces import piece
+def build():
+    for name, at, size in (("Body", (0, 0, .5), (.2, .15, .5)), ("Arm", (.25, -.05, .6), (.16, .05, .05)), ("Tail", (0, .3, .3), (.05, .2, .05))):
+        with piece(name):
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, location=at, scale=size, rotation=(0, .3, 0))
+            bpy.context.object.name = name
+            bpy.ops.object.shade_smooth()
+"""
+
+    def test_the_studio_shows_the_fitted_shape_from_the_angles_of_the_pictures(self):
+        import photo_paint
+        import shape_fit
+        from glb_shape import parts_of, spread
+        from mask_tools import close_gaps, overlap
+        from pieces import list_pieces, read_glb
+        from shape_solver import FIELD, Solver, View
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "builder.py").write_text(self.BUILDER)
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            scope = {}
+            exec(compile(self.BUILDER, "builder", "exec"), scope)
+            scope["build"]()
+            bpy.ops.export_scene.gltf(filepath=str(folder / "made.glb"), export_apply=True, export_format="GLB", export_extras=True)
+            model = read_glb(folder / "made.glb")
+            yard = np.zeros((200, 200), bool)
+            yard[20:180, 60:150] = True  # broader than the model
+            with mock.patch.object(shape_fit, "POINTS", 40_000), mock.patch("shape_solver.COUNT", 3000), mock.patch.object(shape_fit, "UNLIKE", 0):
+                fitted, fit = shape_fit.fit_model(model, [yard, yard], [0.0, 90.0], turn=1)
+            self.assertIsNotNone(fit["motion"])
+            fit["cameras"][0].update(azimuth=25.0, elevation=15.0, roll=12.0)
+            fit["cameras"].append(None)
+            (folder / "fit.json").write_text(json.dumps(fit))
+            start = [bpy.app.binary_path, "-b", "--factory-startup", "--python-exit-code", "1", "-P"] if bpy.app.binary_path else [sys.executable]
+            done = subprocess.run([*start, str(Path(__file__).with_name("studio.py")), "--", str(folder / "builder.py"), str(folder / "out"), "--blend",
+                                   "--fit", str(folder / "fit.json")], capture_output=True, text=True)
+            out = folder / "out"
+            self.assertTrue((out / "v1.png").is_file() and (out / "views.json").is_file(), done.stdout[-1500:] + done.stderr[-1500:])
+            self.assertFalse((out / "v2.png").exists())
+            shown = read_glb(out / "model.glb")
+            self.assertEqual(sorted(list_pieces(shown)), ["Arm", "Body", "Tail"])
+            for a, b in zip(parts_of(shown), parts_of(fitted)):
+                np.testing.assert_allclose(a.points, b.points, atol=1e-5)
+            points = spread(parts_of(shown), 400_000)[0]
+            for k in (0, 1):
+                cam = fit["cameras"][k]
+                size = cam["width"] / FIELD
+                box = (points - cam["middle"]) / size
+                see = Solver(box[:50], np.zeros(50, int), [View(cam["azimuth"], cam["elevation"], cam["roll"], cam["distance"] / size)], [np.ones((8, 8), bool)], move=False, bend=False)
+                at = np.floor((see.project(box.astype(np.float32), 0)[0] / FIELD) * 720 + [400, 360]).astype(int)
+                calculated = np.zeros((720, 800), bool)
+                calculated[at[:, 1], at[:, 0]] = True
+                picture = photo_paint._read(out / f"v{k}.png")[..., :3]
+                outline = photo_paint._read(out / "outlines" / f"v{k}.png")[..., 0] > .5
+                self.assertGreater(overlap(close_gaps(calculated), outline), .98)
+                self.assertGreater(picture[~outline].min(), .4)  # the backdrop is white, but for the soft rim
+                self.assertEqual(picture[0, 0].round(3).tolist(), [1, 1, 1])
+            bpy.ops.wm.open_mainfile(filepath=str(out / "master.blend"))
+            tall = [(o.matrix_world @ v.co).x for o in bpy.data.objects if o.type == "MESH" and o.name in ("Body", "Arm", "Tail") for v in o.data.vertices]
+            self.assertAlmostEqual(max(tall), max(p.points[:, 0].max() for p in parts_of(fitted)), places=4)
+
+
 class LitPaint(unittest.TestCase):
     """A photo without its light is painted on as real materials."""
 

@@ -1,7 +1,7 @@
 {
   "name": "reference-to-3d",
   "displayName": "Reference to 3D",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "description": "Turn photos, sketches, turnaround sheets or a text brief into finished 3D models in Blender: real geometry, materials up to 8K, checks against the reference, and rigged animation.",
   "author": { "name": "Omar Abdelmaksoud" },
   "homepage": "https://github.com/oabdelmaksoud/reference-to-3d",

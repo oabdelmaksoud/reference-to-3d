@@ -18,17 +18,26 @@ three workflows:
        python multiview_qa.py refs/ out/ out/audit_8view.png --minimum 0.80
 """
 import argparse
-from collections import deque
+import hashlib
 import json
 from pathlib import Path
 import sys
 import numpy as np
 from PIL import Image, ImageDraw
 
+from cutout import extract_foreground_mask, load_binary_mask, outline_of  # noqa: F401
+from mask_tools import best_overlap, patches
+
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 # Largest accepted distance between the mean RGB colors of the subject in the reference and the
 # render (0-441). Good matches stay under about 40, and lighting alone can add some 50.
 MAX_COLOR_DELTA = 100.0
+# Largest single place, as a share of the figure, where one outline may lie away from the other. Good models measured 0.05
+# at most, and a missing head or leg 0.1 and more, though it hardly lowers the overlap.
+MAX_PATCH = 0.06
+# How far such a place may stick out, as a share of the figure's larger side: 0.1 at most for good models, 0.15 and more
+# for a missing limb. A thin arm has too little area for the rule above.
+MAX_REACH = 0.13
 # A block of plain, smoothly shaded surface varies by less than this share of its own brightness,
 # so a dark render is judged like a bright one. Half a level allows for 8-bit rounding.
 SMOOTH_BLOCK_VARIATION = 0.02
@@ -41,206 +50,6 @@ SMOOTH_MIN_HEIGHT = 256  # below this, fine cloth and a plain surface look alike
 # one built from bare shapes measured 0.07-0.12 in the overexposed studio light used before, and 0.024 in the
 # light that shows true colors.
 MAX_SMOOTH_EXCESS = 0.015
-
-
-def _largest_component(mask):
-    """Keep only the largest 4-connected foreground region to drop stray specks."""
-    h, w = mask.shape
-    visited = np.zeros((h, w), dtype=bool)
-    ys, xs = np.where(mask)
-    if len(ys) == 0:
-        return mask, 0, 0
-    best_pixels = []
-    second_count = 0
-    for sy, sx in zip(ys.tolist(), xs.tolist()):
-        if visited[sy, sx]:
-            continue
-        q = deque([(sy, sx)])
-        visited[sy, sx] = True
-        comp = []
-        while q:
-            y, x = q.popleft()
-            comp.append((y, x))
-            if x > 0 and mask[y, x - 1] and not visited[y, x - 1]:
-                visited[y, x - 1] = True; q.append((y, x - 1))
-            if x + 1 < w and mask[y, x + 1] and not visited[y, x + 1]:
-                visited[y, x + 1] = True; q.append((y, x + 1))
-            if y > 0 and mask[y - 1, x] and not visited[y - 1, x]:
-                visited[y - 1, x] = True; q.append((y - 1, x))
-            if y + 1 < h and mask[y + 1, x] and not visited[y + 1, x]:
-                visited[y + 1, x] = True; q.append((y + 1, x))
-        if len(comp) > len(best_pixels):
-            second_count = len(best_pixels)
-            best_pixels = comp
-        else:
-            second_count = max(second_count, len(comp))
-    out = np.zeros((h, w), dtype=bool)
-    if best_pixels:
-        by, bx = zip(*best_pixels)
-        out[np.array(by), np.array(bx)] = True
-    return out, len(best_pixels), second_count
-
-
-def _adaptive_row_backdrop_mask(arr_rgb):
-    """Dual-margin adaptive row follower (from Humanoit silhouette.js).
-
-    Follows smooth studio radial gradients independently from left and right
-    margins, freezing the estimate if an arm enters a margin, and bridges only
-    the occluded backdrop between first contrast boundaries.
-    """
-    h, w = arr_rgb.shape[:2]
-    if w < 20 or h < 20:
-        return np.zeros((h, w), dtype=bool)
-    top_rows = max(2, int(np.ceil(h * 0.12)))
-    m_span = min(7, max(2, w // 12))
-    left_edge = np.median(arr_rgb[:top_rows, 1:1 + m_span], axis=(0, 1)).astype(np.float32)
-    right_edge = np.median(arr_rgb[:top_rows, w - 1 - m_span:w - 1], axis=(0, 1)).astype(np.float32)
-    mask = np.zeros((h, w), dtype=bool)
-
-    for y in range(h):
-        row = arr_rgb[y]
-        ls = np.median(row[1:1 + m_span], axis=0)
-        rs = np.median(row[w - 1 - m_span:w - 1], axis=0)
-        if np.all(np.abs(ls - left_edge) <= 16.0):
-            left_edge = ls
-        if np.all(np.abs(rs - right_edge) <= 16.0):
-            right_edge = rs
-
-        # Follow smooth backdrop from left edge inward.
-        c_l = left_edge.copy()
-        start = w
-        for x in range(w):
-            px = row[x]
-            if np.max(np.abs(px - c_l)) > 14.0:
-                start = x
-                break
-            c_l += 0.25 * (px - c_l)
-        if start == w:
-            continue
-
-        # Follow smooth backdrop from right edge inward.
-        c_r = right_edge.copy()
-        end = -1
-        for x in range(w - 1, start - 1, -1):
-            px = row[x]
-            if np.max(np.abs(px - c_r)) > 14.0:
-                end = x
-                break
-            c_r += 0.25 * (px - c_r)
-        if end < start:
-            continue
-
-        span = max(1, end - start)
-        t = (np.arange(start, end + 1, dtype=np.float32) - start) / span
-        interp_bg = c_l[None, :] + t[:, None] * (c_r - c_l)[None, :]
-        delta = row[start:end + 1] - interp_bg
-        hi = np.max(delta, axis=1)
-        lo = np.min(delta, axis=1)
-        mask[y, start:end + 1] = (hi > 20.0) | ((hi - lo) > 18.0) | (lo < -20.0)
-    return mask
-
-
-def trim_contact_shadow(mask, arr_rgb):
-    """Trim abrupt wide floor contact shadows beneath shoes/feet (from Humanoit silhouette.js)."""
-    ys, xs = np.where(mask)
-    if len(ys) == 0:
-        return mask
-    top, end = int(ys.min()), int(ys.max()) + 1
-    height = end - top
-    if height < 40:
-        return mask
-    depth = max(2, int(np.ceil(height * 0.065)))
-    ref_y = end - depth - 1
-    if ref_y <= top:
-        return mask
-    row_xs = np.where(mask[ref_y])[0]
-    if len(row_xs) == 0:
-        return mask
-    legs_w = int(row_xs[-1] - row_xs[0] + 1)
-    cut_y = end
-    for y in range(end - depth, end):
-        rxs = np.where(mask[y])[0]
-        if len(rxs) == 0:
-            continue
-        rw = int(rxs[-1] - rxs[0] + 1)
-        if rw > max(legs_w * 1.8, height * 0.28):
-            before = y - 1
-            bxs = np.where(mask[before])[0]
-            if len(bxs) == 0:
-                cut_y = y
-                break
-            b_left, b_right = int(bxs[0]), int(bxs[-1]) + 1
-            b_w = max(1, b_right - b_left)
-            yy = y
-            while yy < end:
-                diff = np.max(np.abs(arr_rgb[before, b_left:b_right] - arr_rgb[yy, b_left:b_right]), axis=1)
-                matches = int(np.sum((diff < 12.0) & mask[yy, b_left:b_right]))
-                if matches < b_w * 0.15:
-                    break
-                yy += 1
-            cut_y = yy
-            break
-    if cut_y < end:
-        trimmed = mask.copy()
-        trimmed[cut_y:, :] = False
-        return trimmed
-    return mask
-
-
-def extract_foreground_mask(img, thresh_white=12.0, thresh_vignette=26.0, alpha_thresh=128,
-                            trim_shadow=True, keep_largest=True):
-    """Extract binary foreground mask from RGBA alpha, white background, or studio vignette."""
-    if "A" in img.getbands():
-        alpha = np.asarray(img.getchannel("A"), dtype=np.uint8)
-        if int(alpha.min()) < alpha_thresh and int(alpha.max()) >= alpha_thresh:
-            mask = alpha >= alpha_thresh
-            return _largest_component(mask)[0] if keep_largest else mask
-
-    arr = np.asarray(img.convert("RGB"), dtype=np.float32)
-    h, w = arr.shape[:2]
-    border = np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]], axis=0)
-    if float(np.median(border)) > 246.0:
-        mask = np.linalg.norm(arr - 255.0, axis=2) > thresh_white
-    else:
-        # Primary: Humanoit dual-margin adaptive row tracker for uneven studio/radial backdrops.
-        mask = _adaptive_row_backdrop_mask(arr)
-        area_frac = float(mask.mean())
-        if area_frac < 0.015 or area_frac > 0.90:
-            # Fallback: global 2D quadratic backdrop surface fit.
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            xn = (xx / max(w, 1)) * 2.0 - 1.0
-            yn = (yy / max(h, 1)) * 2.0 - 1.0
-            bmask = (xx < w * 0.14) | (xx > w * 0.86) | (yy < h * 0.03) | (yy > h * 0.97)
-            design = np.stack([np.ones_like(xn), xn, yn, xn * xn, yn * yn, xn * yn], axis=-1)
-            ab = design[bmask]
-            bg_fit = np.empty_like(arr)
-            for c in range(3):
-                coef, _, _, _ = np.linalg.lstsq(ab, arr[bmask, c], rcond=None)
-                bg_fit[:, :, c] = np.tensordot(design, coef, axes=([-1], [0]))
-            mask = np.linalg.norm(arr - bg_fit, axis=2) > thresh_vignette
-            mask[:2, :] = False; mask[-2:, :] = False
-            mask[:, :2] = False; mask[:, -2:] = False
-
-    if keep_largest and mask.any():
-        mask, _, _ = _largest_component(mask)
-    if trim_shadow and mask.any():
-        mask = trim_contact_shadow(mask, arr)
-    return mask
-
-
-def load_binary_mask(mask_src, target_size=None):
-    """Load an explicit binary foreground mask (white foreground, black background)."""
-    if isinstance(mask_src, np.ndarray):
-        arr = mask_src.astype(bool)
-        if target_size is not None and (arr.shape[1], arr.shape[0]) != target_size:
-            im = Image.fromarray((arr * 255).astype(np.uint8)).resize(target_size, Image.NEAREST)
-            return np.asarray(im) >= 128
-        return arr
-    im = mask_src if isinstance(mask_src, Image.Image) else Image.open(mask_src)
-    im = im.convert("L")
-    if target_size is not None and im.size != target_size:
-        im = im.resize(target_size, Image.NEAREST)
-    return np.asarray(im) >= 128
 
 
 def silhouette_marks(mask):
@@ -431,13 +240,26 @@ def parse_grid(grid_str):
     return int(parts[0]), int(parts[1])
 
 
-def compare_pair(ref_img, ren_img, size=256, ref_mask=None):
+_cut_outs = {}  # the same reference is asked for several times in a run
+
+
+def _cut_out(img):
+    key = img.mode, img.size, hashlib.sha256(img.tobytes()).digest()
+    if key not in _cut_outs:
+        _cut_outs[key] = outline_of(img)
+    return _cut_outs[key]
+
+
+def reference_mask(img, given=None):
+    """Return the outline of the object in a reference picture: the ``given`` one, or the best that can be found."""
+    return load_binary_mask(given, target_size=img.size) if given is not None else _cut_out(img)[0]
+
+
+def compare_pair(ref_img, ren_img, size=200, ref_mask=None):
     """Return (iou, mean_rgb_delta, diff_image) for one reference/render view pair."""
-    m_ref_raw = (load_binary_mask(ref_mask, target_size=ref_img.size)
-                 if ref_mask is not None else extract_foreground_mask(ref_img))
+    m_ref_raw = reference_mask(ref_img, ref_mask)
     m_ren_raw = extract_foreground_mask(ren_img)
-    m_ref = bbox_align_mask(m_ref_raw, size=size)
-    m_ren = bbox_align_mask(m_ren_raw, size=size)
+    m_ref, m_ren = best_overlap(m_ref_raw, m_ren_raw, size=size)
     inter = int((m_ref & m_ren).sum())
     union = int((m_ref | m_ren).sum())
     iou = float(inter / max(union, 1))
@@ -448,7 +270,7 @@ def compare_pair(ref_img, ren_img, size=256, ref_mask=None):
     mean_ren = ren_arr[m_ren_raw].mean(axis=0) if m_ren_raw.any() else np.zeros(3)
     color_delta = float(np.linalg.norm(mean_ref - mean_ren))
 
-    diff = np.zeros((size, size, 3), dtype=np.uint8)
+    diff = np.zeros((*m_ref.shape, 3), dtype=np.uint8)
     diff[m_ref & m_ren] = [215, 220, 220]   # overlap (gray)
     diff[m_ref & ~m_ren] = [245, 95, 55]    # missing in render (orange)
     diff[m_ren & ~m_ref] = [25, 185, 195]   # excess in render (cyan)
@@ -467,7 +289,7 @@ def cut_like_reference(ref_img, ren_img, side, ref_mask=None):
     if side not in CUT_SIDES:
         raise ValueError(f"the cut side must be one of {', '.join(CUT_SIDES)}")
     ref, ren = _open_preserve_alpha(ref_img), _open_preserve_alpha(ren_img)
-    m_ref = load_binary_mask(ref_mask, target_size=ref.size) if ref_mask is not None else extract_foreground_mask(ref)
+    m_ref = reference_mask(ref, ref_mask)
     m_ren = extract_foreground_mask(ren)
     if not m_ref.any() or not m_ren.any():
         return ren
@@ -509,8 +331,8 @@ def sheet_turn(refs, renders):
     count = len(refs)
     if count < 3 or count != len(renders):
         return 1
-    refs, renders = [[Image.open(i) if not isinstance(i, Image.Image) else i for i in group] for group in (refs, renders)]
-    ref_masks, ren_masks = ([extract_foreground_mask(i) for i in group] for group in (refs, renders))
+    refs, renders = [[_open_preserve_alpha(i) for i in group] for group in (refs, renders)]
+    ref_masks, ren_masks = [reference_mask(i) for i in refs], [extract_foreground_mask(i) for i in renders]
 
     def likeness(i, j):
         a, b = bbox_align_mask(ref_masks[i], 128, 4), bbox_align_mask(ren_masks[j], 128, 4)
@@ -536,7 +358,7 @@ def closeups(pairs, output_png, cell=300):
     output_png.parent.mkdir(parents=True, exist_ok=True)
     label_h, gap = 20, 10
     for number, item in enumerate(chosen, 1):
-        frames = [_figure_frame(item[1], item[3] if len(item) > 3 else None), _figure_frame(item[2])]
+        frames = [_figure_frame(item[1], item[3] if len(item) > 3 else None, True), _figure_frame(item[2])]
         if None in frames:
             continue
         wide = max(f[3] / f[4] for f in frames)  # in heights of the object
@@ -557,10 +379,10 @@ def closeups(pairs, output_png, cell=300):
     return saved
 
 
-def _figure_frame(source, given_mask=None):
+def _figure_frame(source, given_mask=None, is_reference=False):
     """Return the picture and its object's left, top, width and height, or None if there is no object."""
     img = _open_preserve_alpha(source)
-    mask = load_binary_mask(given_mask, target_size=img.size) if given_mask is not None else extract_foreground_mask(img)
+    mask = reference_mask(img, given_mask) if is_reference else extract_foreground_mask(img)
     ys, xs = np.where(mask)
     if not len(ys):
         return None
@@ -622,7 +444,7 @@ def piece_board(rows, pairs, output_png, cell=360):
             raise ValueError(f"{row['piece']} asks for view {view}, but there are {len(pairs)}")
         if view not in frames:
             given = pairs[view][3] if len(pairs[view]) > 3 else None
-            frames[view] = [_figure_frame(pairs[view][1], given), _figure_frame(pairs[view][2])]
+            frames[view] = [_figure_frame(pairs[view][1], given, True), _figure_frame(pairs[view][2])]
             if None in frames[view]:
                 raise ValueError(f"no object found in view {view}")
         x, y = (k % across) * (2 * cell + gap), (k // across) * (cell + label_h)
@@ -675,7 +497,15 @@ def smooth_area_share(img, mask, height=SMOOTH_FIGURE_HEIGHT):
 def _open_preserve_alpha(item):
     if isinstance(item, Image.Image):
         return item.convert("RGBA" if "A" in item.getbands() else "RGB")
+    outline = Path(item).parent / "outlines" / Path(item).name  # studio.py saves the exact one beside its pictures
     with Image.open(item) as im:
+        if outline.is_file():
+            with Image.open(outline) as mask:
+                # A picture that was replaced later has another outline.
+                if mask.size == im.size and Path(item).stat().st_mtime < outline.stat().st_mtime + 60:
+                    out = im.convert("RGB")
+                    out.putalpha(mask.convert("L"))
+                    return out
         return im.convert("RGBA" if "A" in im.getbands() else "RGB")
 
 
@@ -703,11 +533,13 @@ def audit_views(pairs, output_png, report_json=None):
             mask_src = None
         ref_im = _open_preserve_alpha(ref_src)
         ren_im = _open_preserve_alpha(ren_src)
-        m_ref_raw = (load_binary_mask(mask_src, target_size=ref_im.size)
-                     if mask_src is not None else extract_foreground_mask(ref_im))
+        m_ref_raw = reference_mask(ref_im, mask_src)
         m_ren_raw = extract_foreground_mask(ren_im)
         iou, cdelta, diff_im = compare_pair(ref_im, ren_im, ref_mask=m_ref_raw)
-        hints = diagnose_differences(m_ref_raw, m_ren_raw)
+        placed = best_overlap(m_ref_raw, m_ren_raw)
+        missing, extra = patches(*placed), patches(*placed[::-1])
+        hints = ([f"{word} {100 * p['share']:.0f}% at {p['box']}" for word, found in (("missing", missing), ("extra", extra)) for p in found[:1]]
+                 + diagnose_differences(m_ref_raw, m_ren_raw))
         lookdev = texture_and_contrast_metrics(ref_im, ren_im, m_ref_raw, m_ren_raw)
         color_warnings = [f"color_shift (delta={cdelta:.0f})"] if cdelta > MAX_COLOR_DELTA else []
         shared_height = min(SMOOTH_FIGURE_HEIGHT, _figure_height(m_ren_raw), _figure_height(m_ref_raw))
@@ -725,6 +557,8 @@ def audit_views(pairs, output_png, report_json=None):
         results.append(dict(
             view=label,
             iou=round(iou, 5),
+            cut_out="given" if mask_src is not None else _cut_out(ref_im)[1],
+            missing=missing, extra=extra,
             color_delta_rgb=round(cdelta, 2),
             texture_energy_ratio=lookdev["texture_energy_ratio"],
             contrast_ratio=lookdev["contrast_ratio"],
@@ -790,6 +624,25 @@ def _pick_single_render(ren_path):
     raise SystemExit(f"Could not pick a single render inside {ren_path}; pass an explicit image file.")
 
 
+def fitted_pictures(ren_dir, count, names=None):
+    """Return (picture, render number) for renders made from the pictures' own angles (studio.py --fit), or None.
+
+    ``names`` are the files of a folder of references: the fit may have had them in another order.
+    """
+    listed = Path(ren_dir) / "views.json"
+    if not listed.is_file():
+        return None
+    seen = json.loads(listed.read_text())
+    shown, given = seen["pictures"], seen.get("names")
+    if len(shown) != count:
+        raise SystemExit(f"{ren_dir} was rendered for {len(shown)} pictures, but the reference has {count}")
+    if names and given:
+        if sorted(names) != sorted(given):
+            raise SystemExit(f"{ren_dir} was rendered for other pictures: {', '.join(given)}")
+        return [(names.index(name), k) for k, name in enumerate(given) if shown[k]]
+    return [(i, i) for i, is_shown in enumerate(shown) if is_shown]
+
+
 def _collect_turnaround_renders(ren_dir, expected_count):
     """Prefer studio.py's v0..vN renders if present; otherwise fall back to sorted images."""
     numbered = [ren_dir / f"v{i}.png" for i in range(expected_count)]
@@ -816,7 +669,10 @@ if __name__ == "__main__":
                      help="Turnaround sheet grid as ROWSxCOLS when using --sheet (default: 2x4)")
     cli.add_argument("--ref-mask", type=Path, default=None,
                      help="Optional binary foreground mask (white=object) for cluttered single-view photos")
-    cli.add_argument("--minimum", type=float, default=0.75, help="Minimum required IoU in every view")
+    cli.add_argument("--minimum", type=float, default=0.80, help="Minimum required IoU in every view (default: %(default)s)")
+    cli.add_argument("--max-patch", type=float, default=MAX_PATCH,
+                     help="Largest single missing or extra place as a share of the figure (default: %(default)s). "
+                          f"One that sticks out by more than {MAX_REACH} of the figure's size fails whatever its share")
     cli.add_argument("--min-texture-ratio", type=float, default=0.0,
                      help="Optional minimum interior texture-energy ratio vs reference (e.g. 0.62 to block flat plastic)")
     cli.add_argument("--max-color-delta", type=float, default=MAX_COLOR_DELTA,
@@ -840,6 +696,8 @@ if __name__ == "__main__":
         ref_imgs = split_turnaround_sheet(args.sheet, rows=gr, cols=gc)
         if len(ref_imgs) == 1:
             pairs = [("v0_single", ref_imgs[0], _pick_single_render(args.ren_source), args.ref_mask)]
+        elif fitted_pictures(args.ren_source, len(ref_imgs)) is not None:
+            pairs = [(f"v{i}", ref_imgs[i], args.ren_source / f"v{k}.png") for i, k in fitted_pictures(args.ren_source, len(ref_imgs))]
         else:
             rens = _collect_turnaround_renders(args.ren_source, len(ref_imgs))
             if len(rens) != len(ref_imgs):
@@ -859,6 +717,9 @@ if __name__ == "__main__":
             refs = sorted(p for p in args.ref_source.iterdir() if p.suffix.lower() in IMAGE_EXTS)
             if len(refs) == 1:
                 pairs = [(f"single_{refs[0].stem}", refs[0], _pick_single_render(args.ren_source), args.ref_mask)]
+            elif fitted_pictures(args.ren_source, len(refs)) is not None:
+                pairs = [(f"v{k}_{refs[i].stem}", refs[i], args.ren_source / f"v{k}.png")
+                         for i, k in fitted_pictures(args.ren_source, len(refs), [r.name for r in refs])]
             else:
                 rens = _collect_turnaround_renders(args.ren_source, len(refs))
                 if not refs or len(refs) != len(rens):
@@ -885,6 +746,10 @@ if __name__ == "__main__":
     failed = [f"{v['view']} {v['iou']:.4f}" for v in summary["views"] if v["iou"] < args.minimum]
     if failed:
         raise SystemExit(f"IoU below minimum {args.minimum:.4f} in {', '.join(failed)}")
+    lacking = [f"{v['view']} {word} {100 * p['share']:.0f}% of the figure at box {p['box']}" for v in summary["views"]
+               for word in ("missing", "extra") for p in v[word] if p["share"] > args.max_patch or p["reach"] > MAX_REACH]
+    if lacking:
+        raise SystemExit("A part is missing, extra or in the wrong place: " + "; ".join(lacking))
     if args.min_texture_ratio > 0.0 and summary["mean_texture_energy_ratio"] < args.min_texture_ratio:
         raise SystemExit(
             f"Mean texture energy ratio {summary['mean_texture_energy_ratio']:.4f} "

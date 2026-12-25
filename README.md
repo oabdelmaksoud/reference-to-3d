@@ -70,7 +70,7 @@
 
 ## Quick Start
 
-**Requirements**: Blender 4.2–5.3, Python 3.11+, `numpy`, and `pillow`. Optional: `ffmpeg` (for H.264 MP4 animation reels) and `scipy` (accelerates `cKDTree` queries; pure-NumPy fallback is built in). `requirements.txt` installs into your system Python; scripts run inside Blender do not need Pillow, except `--optimize-realtime`. Without Pillow in Blender's own Python, that flag leaves the realtime GLB unchanged and says so in the report; run step 7 on the file instead.
+**Requirements**: Blender 4.2–5.3, Python 3.11+, `numpy`, and `pillow`. Optional: `ffmpeg` (for H.264 MP4 animation reels) and `scipy` (accelerates `cKDTree` queries; pure-NumPy fallback is built in). `requirements.txt` installs into your system Python; scripts run inside Blender do not need Pillow, except `--optimize-realtime`. Without Pillow in Blender's own Python, that flag leaves the realtime GLB unchanged and says so in the report; run step 8 on the file instead.
 
 **As a plugin.** In Claude Code, run this in a session, then start a new one:
 
@@ -115,10 +115,15 @@ blender -b --factory-startup --python-exit-code 1 -P studio.py -- \
   --auto-rig avian --clips idle,waddle,flap
 
 # 6. Quantitative QA: outline (IoU), color and plain-area share against the reference (single photo or turnaround sheet)
-python3 multiview_qa.py reference.png out/v01/matched.png out/v01/audit_1view.png --minimum 0.82
-python3 multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.80
+python3 multiview_qa.py reference.png out/v01/matched.png out/v01/audit_1view.png --minimum 0.86
+python3 multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/review/ out/review/audit_8view.png --minimum 0.84
 
-# 7. Optimize any GLB for 60-FPS realtime delivery (WebP EXT_texture_webp + compact 4-byte repack)
+# 7. Calculate the shape from the pictures, then render from their own angles (see docs/ACCURACY.md)
+python3 shape_fit.py out/review/model.glb out/review/fitted.glb --sheet turnaround.jpg --grid 2x4
+blender -b --factory-startup --python-exit-code 1 -P studio.py -- my_builder.py out/fitted --fit out/review/fitted_fit.json
+python3 multiview_qa.py --sheet turnaround.jpg --grid 2x4 out/fitted out/fitted/audit.png --minimum 0.88
+
+# 8. Optimize any GLB for 60-FPS realtime delivery (WebP EXT_texture_webp + compact 4-byte repack)
 python3 retopo_bake.py optimize character_rigged_realtime.glb character_webp.glb --max-dim 2048 --format webp  # viewer must support WebP; use --format png or jpeg otherwise
 ```
 
@@ -146,9 +151,10 @@ flowchart LR
 | **Removable Pieces** | [pieces.py](pieces.py), [docs/PIECES.md](docs/PIECES.md) | Models are built as named pieces over a complete core. List, remove, recolor or replace a coat, hat or lid in the finished GLB, without Blender. |
 | **Matching a Photo** | [scene_fit.py](scene_fit.py), [photo_shapes.py](photo_shapes.py), [photo_paint.py](photo_paint.py), [photo_light.py](photo_light.py), [scene_physics.py](scene_physics.py), [photo_scan.py](photo_scan.py), [docs/PHOTO_MATCH.md](docs/PHOTO_MATCH.md) | Solves the camera together with unknown sizes, cuts shapes along the outlines in the photo, paints the photo onto each piece and fills in what was hidden, so that pieces can still be moved. Scores shapes and colors separately, and renders from a step to the side. `photo_scan.py` turns many photos or a video into a real scan on a Mac, free and offline. |
 | **Soft Materials & Painting** | [detail.py](detail.py), [soft_shapes.py](soft_shapes.py), [filled_shapes.py](filled_shapes.py), [soft_details.py](soft_details.py), [soft_tiles.py](soft_tiles.py), [reference_paint.py](reference_paint.py) | `soft_surface()` builds a part as burlap, linen, knit, felt, leather or wool in one call, with threads, creases, wear and loose fibers in real sizes; `soft_tiles.py` adds matching 8K maps of single fibers, yarn twist and leather pores; `tufts()` adds thick combed locks for tails and manes; `yarn()` makes plied strands; `paint_from_reference()` puts the wear and stains of a turnaround sheet on the model |
-| **Studio & QA** | [studio.py](studio.py), [reference_view.py](reference_view.py), [scene_view.py](scene_view.py), [multiview_qa.py](multiview_qa.py), [compare_masks.py](compare_masks.py) | Headless Cycles renderer (`--id-map`, `--light-sweep`, `--match-view`, `--turntable8`, `--auto-rig`, `--final-size=8192` for 8K pictures); GLB round-trip parity (`< 0.1 mm` bound drift, linear tint, ORM, `BLEND` checks); 1-view / sheet Silhouette IoU (RGBA alpha, studio white, or `--ref-mask`), shadow trimming, signed proportion diagnostics, and tactile texture-energy grading |
+| **Calculated Shape** | [shape_fit.py](shape_fit.py), [shape_solver.py](shape_solver.py), [glb_shape.py](glb_shape.py), [shape_error.py](shape_error.py), [cutout.py](cutout.py), [mask_tools.py](mask_tools.py), [docs/ACCURACY.md](docs/ACCURACY.md) | From a turnaround sheet or two or more pictures, calculates the size, place and bend of every part and the angle of every picture, tested on pictures kept back. Names the parts to rebuild. `shape_error.py` measures the true 3D error against a scan or CAD file. NumPy only. |
+| **Studio & QA** | [studio.py](studio.py), [reference_view.py](reference_view.py), [scene_view.py](scene_view.py), [multiview_qa.py](multiview_qa.py), [compare_masks.py](compare_masks.py) | Headless Cycles renderer (`--id-map`, `--light-sweep`, `--match-view`, `--turntable8`, `--fit`, `--auto-rig`, `--final-size=8192` for 8K pictures); GLB round-trip parity (`< 0.1 mm` bound drift, linear tint, ORM, `BLEND` checks); 1-view / sheet Silhouette IoU (RGBA alpha, studio white, or `--ref-mask`), shadow trimming, signed proportion diagnostics, and tactile texture-energy grading |
 | **Rigging & Worker** | [auto_rig.py](auto_rig.py), [surface_pieces.py](surface_pieces.py), [stiff_parts.py](stiff_parts.py), [rig_utils.py](rig_utils.py) | 5 parametric skeletons, part-bounds seam fitting, Dual-Quaternion continuous 3D Gaussian or surface Laplacian heat-diffusion skinning (`--skinning capsule\|heat`), 2-bone sagittal leg IK foot grounding, damped-spring secondary physics (ears/tails), Umeyama alignment, $C^0$ soft top-4 glTF weights, deformation & physics QA (`audit_rig_deformation`, `audit_pose_physics`), AgX lookdev, and stdlib HTTP Blender worker |
-| **Examples, Tests & Guides** | [examples.py](examples.py), [examples_soft.py](examples_soft.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 117 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](docs/PRECISION.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
+| **Examples, Tests & Guides** | [examples.py](examples.py), [examples_soft.py](examples_soft.py), [studies.py](studies.py), [test_detail.py](test_detail.py), [test_shape.py](test_shape.py), [SKILL.md](SKILL.md), [docs/DETAIL.md](docs/DETAIL.md), [docs/BACKENDS.md](docs/BACKENDS.md) | 3 baseline builders, 3 high-detail studies, 159 pure-Python unit tests, agent-skill spec (including the [Single-View Reference Protocol](docs/PRECISION.md#single-view-reference-protocol-1-photo-or-1-sketch)), master build cookbook, and optional Tier-2 GPU plugins (`TripoSG`, `TripoSF`, `DetailGen3D`, `GeoSAM2`, `HoloPart`, `SkinTokens`, `MIDI-3D`) |
 
 ---
 
@@ -188,12 +194,12 @@ Running `auto_rig.py --deliverables-dir DIR` (or `studio.py --auto-rig`) outputs
 
 ## Testing & CI
 
-Run the 117 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
+Run the 159 pure-Python unit tests locally without Blender (also enforced in GitHub Actions on Python 3.11 and 3.12 on every push and PR):
 
 ```sh
 python3 -m pip install -r requirements.txt
 python3 -m py_compile *.py
-python3 -m unittest -v test_detail
+python3 -m unittest -v test_detail test_shape
 ```
 
 Run the rig, retopology, depth-render, pose-sheet and shader-swatch integration tests in real Blender (GitHub Actions runs them on Blender 4.2, 4.5 and 5.3, on Linux and Windows):
